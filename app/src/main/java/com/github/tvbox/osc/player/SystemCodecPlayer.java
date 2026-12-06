@@ -163,6 +163,20 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
     private int renderingStartPollCount;
     private static final long RENDERING_START_POLL_MS = 250L;
     private static final int MAX_RENDERING_START_POLLS = 240;
+    private int renderingStartPollGeneration;
+    private final Runnable renderingStartPoll = new Runnable() {
+        @Override
+        public void run() {
+            if (released || renderingStartNotified || player == null
+                    || renderingStartPollGeneration != seekGeneration) {
+                return;
+            }
+            maybeNotifyRenderingStart("position-poll");
+            if (!renderingStartNotified) {
+                scheduleRenderingStartPoll();
+            }
+        }
+    };
     private boolean passthroughVolumeLocked;
     private long pendingInitialSeekMs = C.TIME_UNSET;
     private long pendingSeekCompleteMs = C.TIME_UNSET;
@@ -725,6 +739,7 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
         released = true;
         mainHandler.removeCallbacks(bufferStallPoll);
         mainHandler.removeCallbacks(subtitleClockPoll);
+        mainHandler.removeCallbacks(renderingStartPoll);
         if (loopbackRangeFactory != null) {
             try {
                 // Wake a loader waiting on HTTP before waiting for Exo's release message.
@@ -811,12 +826,14 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
             if (bufferReady) {
                 rangeCacheAheadBytes = Math.max(rangeCacheAheadBytes, bufferProgressTargetBytes);
             }
-            // The byte gate is the progress contract for this route. ExoPlayer may still
-            // report BUFFERING while it hands the verified runway to the decoder; exposing
-            // that raw interval made a completed gate look like 71-72% immediately before
-            // playback. The UI reaches 100% when the gate is proven, then the state callback
-            // removes the overlay once the first frame is rendered.
-            boolean ready = bufferReady;
+            // The raw Range runway and Exo's decoded sample queue are separate gates. The
+            // overlay must not claim 100% while Exo is still buffering decoded samples; that
+            // made the player appear stuck at 100% with no transfer speed before playback.
+            int state = current.getPlaybackState();
+            boolean decodedPlaybackReady = state == Player.STATE_READY
+                    || state == Player.STATE_ENDED;
+            boolean ready = SystemCodecBufferPolicy.isRangeBufferDisplayComplete(
+                    bufferReady, decodedPlaybackReady);
             long sourceTarget = loopbackRangeFactory.getPlaybackStartBufferTargetBytes();
             sourceTarget = SystemCodecBufferPolicy.resolveProgressTargetBytes(
                     sourceTarget,
@@ -1484,6 +1501,8 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
         firstFramePositionMs = C.TIME_UNSET;
         lastObservedPositionMs = C.TIME_UNSET;
         renderingStartPollCount = 0;
+        renderingStartPollGeneration = seekGeneration;
+        mainHandler.removeCallbacks(renderingStartPoll);
         pendingInitialSeekMs = C.TIME_UNSET;
         pendingSeekCompleteMs = C.TIME_UNSET;
         seekGeneration++;
@@ -1832,16 +1851,9 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
             return;
         }
         renderingStartPollCount++;
-        final int generation = seekGeneration;
-        mainHandler.postDelayed(() -> {
-            if (released || generation != seekGeneration || renderingStartNotified || player == null) {
-                return;
-            }
-            maybeNotifyRenderingStart("position-poll");
-            if (!renderingStartNotified) {
-                scheduleRenderingStartPoll();
-            }
-        }, RENDERING_START_POLL_MS);
+        renderingStartPollGeneration = seekGeneration;
+        mainHandler.removeCallbacks(renderingStartPoll);
+        mainHandler.postDelayed(renderingStartPoll, RENDERING_START_POLL_MS);
     }
 
     /** A first frame can be rendered before the vendor clock starts. */

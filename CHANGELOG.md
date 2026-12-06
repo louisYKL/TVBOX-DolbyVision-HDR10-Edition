@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.8
+
+### 中文
+
+- 修复系统播放器首读与后台 Range 预取竞争导致的缓冲抖动：首个播放窗口改为前台连续填充，达到启播门槛后才开启单一、有界的后台续填通道。
+- Seek、重新缓冲和切换视频时暂停旧续填任务，避免旧窗口与新播放位置争抢连接、重复下载或错误释放尚未播放的数据。
+- 缓冲进度同时等待已提交的连续字节窗口和 Exo 播放器进入 READY，避免显示 `100%` 后速度归零但画面仍未开始；播放器释放时取消所有渲染轮询回调。
+- 三端统一为 `0.3.8` / `versionCode 30008`，沿用既有正式签名。
+
+### English
+
+- Fix Range contention between the system player's first read and background prefetch. The initial playback runway is filled sequentially in the foreground; one bounded refill lane starts only after the startup gate is committed.
+- Pause old refill work during seek, rebuffer, and source switches so stale windows cannot compete for the connection, download duplicate data, or evict the new playback runway.
+- Buffer progress now waits for both a committed contiguous byte runway and ExoPlayer `READY`, preventing a zero-speed `100%` overlay before the first frame. Rendering poll callbacks are cancelled on player release.
+- Unify all three variants under `0.3.8` / `versionCode 30008` with the existing release certificate.
+
 ## 0.3.7
 
 ### 中文

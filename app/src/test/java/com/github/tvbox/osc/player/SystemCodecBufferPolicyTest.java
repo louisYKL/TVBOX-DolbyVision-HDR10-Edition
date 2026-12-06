@@ -204,6 +204,20 @@ public class SystemCodecBufferPolicyTest {
     }
 
     @Test
+    public void rangeBufferIsNotDisplayedCompleteUntilDecodedPlaybackIsReady() {
+        assertTrue(!SystemCodecBufferPolicy.isRangeBufferDisplayComplete(false, false));
+        assertTrue(!SystemCodecBufferPolicy.isRangeBufferDisplayComplete(true, false));
+        assertTrue(!SystemCodecBufferPolicy.isRangeBufferDisplayComplete(false, true));
+        assertTrue(SystemCodecBufferPolicy.isRangeBufferDisplayComplete(true, true));
+        assertEquals(99, SystemCodecBufferPolicy.bufferingProgressPercent(
+                0L, 15_000L, 64L * MB, 64L * MB,
+                SystemCodecBufferPolicy.isRangeBufferDisplayComplete(true, false)));
+        assertEquals(100, SystemCodecBufferPolicy.bufferingProgressPercent(
+                0L, 15_000L, 0L, 64L * MB,
+                SystemCodecBufferPolicy.isRangeBufferDisplayComplete(true, true)));
+    }
+
+    @Test
     public void forwardSeekRetainsEpisodeOnlyInsideReadyBufferedInterval() {
         assertTrue(SystemCodecBufferPolicy.shouldRetainForwardSeek(
                 true, true, 10_000L, 20_000L, 30_000L));

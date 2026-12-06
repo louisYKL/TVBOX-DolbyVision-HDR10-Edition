@@ -25,6 +25,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 
 public class HttpRangePlaybackSessionTest {
     private static final long CONTENT_LENGTH = 512L * 1024L * 1024L;
@@ -120,6 +121,20 @@ public class HttpRangePlaybackSessionTest {
         session.close();
     }
 
+    @Test
+    public void systemSessionStartsWithForegroundGateAndNoCompetingPrefetch() throws Exception {
+        HttpRangePlaybackSession session = new HttpRangePlaybackSession();
+        try {
+            HttpRangeMediaDataSource source = session.acquire(
+                    "http://127.0.0.1:" + serverSocket.getLocalPort() + "/video",
+                    null, 0L, null);
+            assertTrue(readBooleanField(source, "foregroundStartupGateEnabled"));
+            assertTrue(!readBooleanField(source, "prefetchEnabled"));
+        } finally {
+            session.close();
+        }
+    }
+
     private void serveRanges(AtomicInteger requestCount) {
         try {
             while (!Thread.currentThread().isInterrupted() && requestCount.get() < 2) {
@@ -171,5 +186,11 @@ public class HttpRangePlaybackSessionTest {
         } catch (IOException ignored) {
             // ServerSocket is closed by tearDown after the client has finished.
         }
+    }
+
+    private static boolean readBooleanField(Object target, String name) throws Exception {
+        java.lang.reflect.Field field = target.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.getBoolean(target);
     }
 }

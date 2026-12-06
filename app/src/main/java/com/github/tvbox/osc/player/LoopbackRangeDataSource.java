@@ -45,6 +45,9 @@ final class LoopbackRangeDataSource extends BaseDataSource {
         private final ConcurrentHashMap<String, Long> verifiedContentLengths = new ConcurrentHashMap<>();
         // Container header/index/sample opens are leases on the same bounded cache. Closing an
         // Exo DataSource must not discard the runway that the next open is about to consume.
+        // ExoPlayer is the only loading owner on the system-codec route. The source performs
+        // bounded startup fill synchronously from that foreground read instead of competing
+        // with it through an asynchronous prefetch lane.
         private final xyz.doikki.videoplayer.player.HttpRangePlaybackSession playbackSession =
                 new xyz.doikki.videoplayer.player.HttpRangePlaybackSession();
         private volatile Map<String, String> defaultRequestHeaders = Collections.emptyMap();
@@ -241,7 +244,6 @@ final class LoopbackRangeDataSource extends BaseDataSource {
             if (source != null) {
                 source.setContainerMetadataMode(false);
                 source.onExtractorSeekStarted(position);
-                source.setPlaybackFillAheadEnabled(true);
                 playbackSeekPending = false;
             }
         }
@@ -279,7 +281,6 @@ final class LoopbackRangeDataSource extends BaseDataSource {
             HttpRangeMediaDataSource source = playbackSession.getSource();
             if (source != null) {
                 source.setContainerMetadataMode(false);
-                source.setPlaybackFillAheadEnabled(true);
             }
         }
 

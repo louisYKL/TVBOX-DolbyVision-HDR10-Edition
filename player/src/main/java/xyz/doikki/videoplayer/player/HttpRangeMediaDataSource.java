@@ -104,6 +104,9 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
     // Only the system ExoPlayer route may commit a verified contiguous short prefix. Legacy
     // MediaDataSource paths keep strict entity-length validation and retry incomplete bodies.
     private final boolean allowVerifiedShortPayload;
+    // Enabled only by LoopbackRangeDataSource for the production Exo route. Unit-level and
+    // legacy system-source callers can still test a single response without forcing 96 MiB IO.
+    private volatile boolean foregroundStartupGateEnabled;
     /** Shared heap-aware Range cache limit; never exceeds 192 MiB. */
     private final long cacheLimitBytes;
     private final long startBufferBytes;
@@ -383,6 +386,11 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                 }
                 notePlaybackReadLocked(position, size);
             }
+            // Keep one owner for the system-codec Range path. The first decoder read establishes
+            // the anchor, then fills contiguous windows in order until the verified startup
+            // runway is ready. This prevents a background request from racing the decoder and
+            // avoids READY/BUFFERING oscillation caused by holes between cached windows.
+            ensureForegroundStartupRunway();
             while (remaining > 0) {
                 WindowData active = ensureWindowLoaded(cursor, requestedSize);
                 synchronized (this) {
@@ -448,6 +456,53 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
         }
     }
 
+    private void ensureForegroundStartupRunway() throws IOException {
+        if (!allowVerifiedShortPayload || !foregroundStartupGateEnabled || prefetchEnabled) {
+            return;
+        }
+        while (true) {
+            long anchor;
+            long nextStart;
+            long target;
+            synchronized (this) {
+                if (closed || containerMetadataMode || playbackSeekAnchorPending
+                        || playbackSeekInProgress || startupBufferGateSatisfied) {
+                    return;
+                }
+                anchor = effectiveStartupAnchorLocked();
+                // Startup must reach the verified gate, not the full rolling-cache cap. The
+                // latter is reserved for steady-state fill-ahead and would unnecessarily hold
+                // a low-memory decoder in its first read for several extra windows.
+                target = playbackStartBufferTargetSnapshot > 0L
+                        ? playbackStartBufferTargetSnapshot
+                        : PlaybackPrebufferPolicy.resolveRequiredBytes(
+                                startBufferBytes, totalSize, anchor);
+                if (target <= 0L || getBufferedAheadBytesLocked(anchor) >= target) {
+                    refreshBufferSnapshotsLocked();
+                    if (startupBufferGateSatisfied) {
+                        // Re-enable one bounded serial refill lane only after the foreground
+                        // startup runway is committed. It cannot compete with the initial
+                        // decoder read, and seek/rebuffer paths disable it before rebuilding.
+                        if (foregroundStartupGateEnabled) {
+                            setPlaybackFillAheadEnabled(true);
+                        }
+                        return;
+                    }
+                }
+                nextStart = getNextMissingWindowStartLocked(anchor);
+                if (totalSize > 0L && nextStart >= totalSize) {
+                    refreshBufferSnapshotsLocked();
+                    return;
+                }
+            }
+            WindowData loaded = loadWindow(nextStart, prefetchWindowSize, nextStart);
+            if (loaded == null || loaded.length <= 0 || loaded.end < nextStart) {
+                throw new IOException("Startup Range runway made no forward progress at "
+                        + nextStart);
+            }
+        }
+    }
+
     @Override
     public long getSize() throws IOException {
         blockingReadLock.lock();
@@ -498,6 +553,11 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
      */
     public void setInitialDataSourcePosition(long position) {
         initialDataSourcePosition = Math.max(0L, position);
+    }
+
+    /** Enables the synchronous startup gate used by the production system-codec session. */
+    public void setForegroundStartupGateEnabled(boolean enabled) {
+        foregroundStartupGateEnabled = enabled;
     }
 
     public long getInitialDataSourcePosition() {
@@ -1093,6 +1153,9 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
             playbackRebufferEpisodeActive = true;
             playbackRebufferEpisodeCount++;
             playbackOutputObserved = false;
+            if (foregroundStartupGateEnabled) {
+                setPlaybackFillAheadEnabled(false);
+            }
             startupBufferAnchorPosition = anchor;
             startupBufferGateSatisfied = false;
             refreshBufferSnapshotsLocked();
@@ -1118,6 +1181,9 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                     && !playbackSeekAnchorPending && startupBufferGateSatisfied) {
                 playbackOutputObserved = true;
                 playbackRebufferEpisodeActive = false;
+                if (foregroundStartupGateEnabled) {
+                    setPlaybackFillAheadEnabled(true);
+                }
             }
         }
     }
@@ -1142,6 +1208,9 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
             playbackPrebufferRequested = false;
             playbackPrebufferActive = false;
             playbackPrebufferAnchorPosition = -1L;
+            if (foregroundStartupGateEnabled) {
+                setPlaybackFillAheadEnabled(false);
+            }
             bufferedAheadBytesSnapshot = 0L;
             playbackStartBufferTargetSnapshot = startBufferBytes;
             inFlightRangeStart = -1L;

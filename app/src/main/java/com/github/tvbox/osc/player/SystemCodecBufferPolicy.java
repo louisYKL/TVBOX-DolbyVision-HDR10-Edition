@@ -85,6 +85,11 @@ final class SystemCodecBufferPolicy {
         return (int) Math.max(0L, Math.min(99L, timePercent));
     }
 
+    static boolean isRangeBufferDisplayComplete(boolean byteRunwayReady,
+                                                boolean decodedPlaybackReady) {
+        return byteRunwayReady && decodedPlaybackReady;
+    }
+
     /**
      * Returns whether a seek can reuse the current sample/Range episode.
      *

@@ -20,19 +20,36 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class HttpRangePlaybackSession implements Closeable {
     private final ReentrantLock rangeReadLock = new ReentrantLock(true);
     private final boolean prefetchEnabled;
+    private final boolean foregroundStartupGate;
 
     private SessionKey currentKey;
     private HttpRangeMediaDataSource currentSource;
     private boolean closed;
 
-    /** Creates the normal session with bounded background fill-ahead enabled. */
+    /**
+     * Creates a session for the system-codec path.
+     *
+     * <p>The system player already owns the foreground loading loop. Starting a second
+     * asynchronous fill lane makes Range requests compete, especially on TV proxies that only
+     * support one sequential connection. The source now fills its startup runway from that
+     * foreground lane before returning the first decoder read.</p>
+     */
     public HttpRangePlaybackSession() {
-        this(true);
+        this(false, true);
     }
 
-    /** Package-private hook for deterministic JVM tests that isolate foreground Range reads. */
-    HttpRangePlaybackSession(boolean prefetchEnabled) {
+    /**
+     * Creates a session with explicit fill-ahead policy. SystemCodecPlayer uses the
+     * foreground-only mode so ExoPlayer's loader remains the sole network owner on low-memory
+     * devices; tests also use it to isolate deterministic foreground reads.
+     */
+    public HttpRangePlaybackSession(boolean prefetchEnabled) {
+        this(prefetchEnabled, false);
+    }
+
+    private HttpRangePlaybackSession(boolean prefetchEnabled, boolean foregroundStartupGate) {
         this.prefetchEnabled = prefetchEnabled;
+        this.foregroundStartupGate = foregroundStartupGate;
     }
 
     /**
@@ -64,6 +81,7 @@ public final class HttpRangePlaybackSession implements Closeable {
                         listener,
                         prefetchEnabled,
                         rangeReadLock);
+        source.setForegroundStartupGateEnabled(foregroundStartupGate);
         source.setInitialDataSourcePosition(initialPosition);
         currentKey = requestedKey;
         currentSource = source;
