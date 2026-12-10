@@ -5,15 +5,15 @@
 > 面向 Android TV、手机和平板的 TVBox 分支，重点维护设备硬解、HDR、字幕和有界流式缓存。
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.8"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.8-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.9"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.9-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Android%20TV%20%2F%20Android-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
   <img alt="HDR" src="https://img.shields.io/badge/HDR-HDR10%20%7C%20HDR10%2B%20%7C%20Dolby%20Vision-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
 </p>
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.8">下载 0.3.8</a> ·
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.9">下载 0.3.9</a> ·
   <a href="README.en.md">English</a> ·
-  <a href="0.3.8/RELEASE_NOTES.md">本次更新说明</a>
+  <a href="0.3.9/RELEASE_NOTES.md">本次更新说明</a>
 </p>
 
 </div>
@@ -24,19 +24,18 @@
 
 | 安装包 | ABI | 适用设备 |
 | --- | --- | --- |
-| [TVBox_v0.3.8_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.8/TVBox_v0.3.8_java32.apk) | `armeabi-v7a` | 32 位 Android TV、智慧屏与盒子 |
-| [TVBox_v0.3.8_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.8/TVBox_v0.3.8_java64.apk) | `arm64-v8a` | 64 位手机、平板与盒子 |
-| [TVBox_v0.3.8_hisense32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.8/TVBox_v0.3.8_hisense32.apk) | `armeabi-v7a` | 海信 32 位电视 |
+| [TVBox_v0.3.9_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.9/TVBox_v0.3.9_java32.apk) | `armeabi-v7a` | 32 位 Android TV、智慧屏与盒子 |
+| [TVBox_v0.3.9_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.9/TVBox_v0.3.9_java64.apk) | `arm64-v8a` | 64 位手机、平板与盒子 |
+| [TVBox_v0.3.9_hisense32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.9/TVBox_v0.3.9_hisense32.apk) | `armeabi-v7a` | 海信 32 位电视 |
 
-版本号为 `0.3.8`，`versionCode` 为 `30008`。发布目录同时提供校验文件；历史更新保留在 [CHANGELOG](CHANGELOG.md)。
+版本号为 `0.3.9`，`versionCode` 为 `30009`。发布目录同时提供校验文件；历史更新保留在 [CHANGELOG](CHANGELOG.md)。
 
-## 0.3.8 更新重点
+## 0.3.9 更新重点
 
-- 系统播放器首个 Range 播放窗口由前台读取连续填充，达到启播门槛后才开启一个有界的后台续填任务，避免加载器与预取线程争抢连接。
-- Seek、重新缓冲和切换视频会停止旧续填任务并从新的播放锚点建立连续窗口，避免重复下载、错误释放和反复卡顿。
-- 缓冲进度同时等待已提交的连续缓存和播放器 `READY`，避免 `100%`、速度归零但画面尚未开始；释放时取消渲染轮询回调。
+- 修复播放一段时间后的重缓冲会关闭续填通道、却没有重新安排下一段 Range 的问题；播放器没有继续发起前台读取时也会自动恢复单一续填。
+- 保留有效的连续缓存和播放锚点，避免重缓冲时速度/进度永久归零；Seek 和切换视频仍会取消旧任务。
 
-实现细节与验证范围见 [0.3.8 更新说明](0.3.8/RELEASE_NOTES.md)。
+实现细节与验证范围见 [0.3.9 更新说明](0.3.9/RELEASE_NOTES.md)。
 
 ## 界面预览
 

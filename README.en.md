@@ -5,15 +5,15 @@
 > A TVBox branch for Android TV, phones, and tablets, focused on hardware decoding, HDR, subtitles, and bounded streaming caches.
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.8"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.8-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.9"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.9-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Android%20TV%20%2F%20Android-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
   <img alt="HDR" src="https://img.shields.io/badge/HDR-HDR10%20%7C%20HDR10%2B%20%7C%20Dolby%20Vision-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
 </p>
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.8">Download 0.3.8</a> ·
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.9">Download 0.3.9</a> ·
   <a href="README.md">简体中文</a> ·
-  <a href="0.3.8/RELEASE_NOTES.md">Release notes</a>
+  <a href="0.3.9/RELEASE_NOTES.md">Release notes</a>
 </p>
 
 </div>
@@ -24,19 +24,18 @@ All three variants share playback code and buffering policy, with separate ABI b
 
 | Package | ABI | Devices |
 | --- | --- | --- |
-| [TVBox_v0.3.8_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.8/TVBox_v0.3.8_java32.apk) | `armeabi-v7a` | 32-bit Android TVs, smart screens, and boxes |
-| [TVBox_v0.3.8_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.8/TVBox_v0.3.8_java64.apk) | `arm64-v8a` | 64-bit phones, tablets, and boxes |
-| [TVBox_v0.3.8_hisense32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.8/TVBox_v0.3.8_hisense32.apk) | `armeabi-v7a` | Hisense 32-bit TVs |
+| [TVBox_v0.3.9_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.9/TVBox_v0.3.9_java32.apk) | `armeabi-v7a` | 32-bit Android TVs, smart screens, and boxes |
+| [TVBox_v0.3.9_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.9/TVBox_v0.3.9_java64.apk) | `arm64-v8a` | 64-bit phones, tablets, and boxes |
+| [TVBox_v0.3.9_hisense32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.9/TVBox_v0.3.9_hisense32.apk) | `armeabi-v7a` | Hisense 32-bit TVs |
 
-Version: `0.3.8`; `versionCode`: `30008`. Checksums accompany the release. Previous changes remain in the [changelog](CHANGELOG.md).
+Version: `0.3.9`; `versionCode`: `30009`. Checksums accompany the release. Previous changes remain in the [changelog](CHANGELOG.md).
 
-## Changes in 0.3.8
+## Changes in 0.3.9
 
-- Fill the system player's first Range runway sequentially in the foreground, then start one bounded refill lane only after the startup gate is committed, preventing loader and prefetch contention.
-- Stop stale refill work during seek, rebuffer, and source switches, then rebuild from the new playback anchor to avoid duplicate downloads, incorrect eviction, and repeated stalls.
-- Wait for both committed contiguous bytes and player `READY` before completing buffer progress, preventing a zero-speed `100%` overlay before video starts; cancel rendering polls on release.
+- Fix post-startup rebuffering that disabled the refill lane without scheduling the next Range window. The single refill lane now resumes automatically even when the player does not issue another foreground read.
+- Preserve valid contiguous data and the playback anchor during rebuffering, avoiding permanently zero speed/progress; seek and source switches still cancel stale work.
 
-See the [0.3.8 release notes](0.3.8/RELEASE_NOTES.md) for implementation and validation scope.
+See the [0.3.9 release notes](0.3.9/RELEASE_NOTES.md) for implementation and validation scope.
 
 ## Preview
 

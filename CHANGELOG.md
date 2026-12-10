@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.9
+
+### 中文
+
+- 修复播放一段时间后真实重缓冲会关闭后台续填、但没有重新安排下一段 Range 的问题；在播放器没有继续发起前台读取时，也会自动恢复单一续填通道。
+- 保留已提交的连续缓存和当前播放锚点，避免重缓冲时重复下载、错误释放或速度/进度永久归零；Seek 和切换视频仍会独立取消旧任务。
+- 三端统一为 `0.3.9` / `versionCode 30009`，沿用既有正式签名。
+
+### English
+
+- Fix a post-startup rebuffer path that disabled the background refill lane without scheduling the next Range window. The single refill lane is now restored automatically even when the player does not issue another foreground read.
+- Preserve committed contiguous data and the current playback anchor during rebuffering, avoiding duplicate downloads, incorrect eviction, and permanently zero speed/progress. Seek and source switches still cancel stale work independently.
+- Unify all three variants under `0.3.9` / `versionCode 30009` with the existing release certificate.
+
 ## 0.3.8
 
 ### 中文

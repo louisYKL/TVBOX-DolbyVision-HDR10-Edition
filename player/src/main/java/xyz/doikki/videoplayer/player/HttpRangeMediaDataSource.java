@@ -1153,14 +1153,18 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
             playbackRebufferEpisodeActive = true;
             playbackRebufferEpisodeCount++;
             playbackOutputObserved = false;
-            if (foregroundStartupGateEnabled) {
-                setPlaybackFillAheadEnabled(false);
-            }
             startupBufferAnchorPosition = anchor;
             startupBufferGateSatisfied = false;
             refreshBufferSnapshotsLocked();
-            // Do not cancel an active request. If it is the next contiguous window it is
-            // precisely the data needed to satisfy this rebuffer episode.
+            // Keep the single refill lane alive. Rebuffering is a post-startup episode: turning
+            // the lane off here cancels the active request, and scheduleFillAheadLocked() then
+            // refuses to submit a replacement while prefetchEnabled is false. If Exo does not
+            // issue another foreground read, that leaves the player permanently stalled with no
+            // speed or progress until the video is reopened. An active request can already be
+            // the next contiguous window; otherwise this schedules exactly one replacement.
+            if (!prefetchEnabled) {
+                prefetchEnabled = true;
+            }
             scheduleFillAheadLocked(anchor);
             notifyAll();
             logInfo("echo-range-source rebuffer-anchor begin anchor=" + anchor

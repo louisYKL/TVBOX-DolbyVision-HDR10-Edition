@@ -95,9 +95,8 @@ public class HttpRangeRollingCacheTest {
                 assertEquals(pinnedAnchor, source.getPlaybackAnchorPositionSnapshot());
                 assertEquals(1L, longField(source, "playbackRebufferEpisodeCount"));
 
-                source.setPlaybackFillAheadEnabled(true);
                 awaitFullCache(source, origin, START,
-                        "rebuffering must preserve valid bytes and refill the bounded runway");
+                        "rebuffering must restart the bounded runway without a foreground read");
                 assertTrue("the retained range plus one adjacent response must restore the gate",
                         source.isStartupBufferGateSatisfied());
                 assertEquals("only retired slots may be downloaded", 10 + retiredWindows,
