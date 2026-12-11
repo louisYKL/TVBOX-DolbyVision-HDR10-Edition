@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.10
+
+### 中文
+
+- 点播和 WebDAV 的 Range 缓存引入 C++，与 Java 播放链协作。
+- 三端使用 Android 10（API 29）作为最低安装版本。设备和系统验证范围见 [发布说明](0.3.10/RELEASE_NOTES.md)。
+
+### English
+
+- Integrate C++ into the Range cache for on-demand and WebDAV playback alongside the Java playback pipeline.
+- Set Android 10 (API 29) as the minimum installation version for all three variants. See the [release notes](0.3.10/RELEASE_NOTES.md) for device and OS validation coverage.
+
+
 ## 0.3.9
 
 ### 中文

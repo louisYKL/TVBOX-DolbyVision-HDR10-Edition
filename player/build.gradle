@@ -4,9 +4,17 @@ plugins {
 
 android {
     compileSdkVersion 34
+    ndkVersion '26.3.11579264'
+
+    externalNativeBuild {
+        cmake {
+            path file('src/main/cpp/CMakeLists.txt')
+            version '3.22.1'
+        }
+    }
 
     defaultConfig {
-        minSdkVersion 19
+        minSdkVersion 29
         targetSdkVersion 34
     }
 

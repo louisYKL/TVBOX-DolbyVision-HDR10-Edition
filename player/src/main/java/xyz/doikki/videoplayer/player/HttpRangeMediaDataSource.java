@@ -9,6 +9,7 @@ import android.util.Log;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -33,6 +34,7 @@ import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
 import okhttp3.Request;
 import okhttp3.Response;
+import okio.BufferedSource;
 
 @SuppressLint("NewApi")
 public final class HttpRangeMediaDataSource extends MediaDataSource {
@@ -61,6 +63,7 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
     private static final byte[] EBML_SIGNATURE = new byte[]{
             0x1A, 0x45, (byte) 0xDF, (byte) 0xA3
     };
+    private static final int DIAGNOSTIC_PREFIX_BYTES = 16;
     private static final long RETRY_DELAY_MS = 150L;
     // Bound recovery of one logical range. A proxy that repeats the same 416 or short body
     // must yield to the player-level retry path instead of holding the decoder at 99% forever.
@@ -392,7 +395,7 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
             // avoids READY/BUFFERING oscillation caused by holes between cached windows.
             ensureForegroundStartupRunway();
             while (remaining > 0) {
-                WindowData active = ensureWindowLoaded(cursor, requestedSize);
+                ensureWindowLoaded(cursor, requestedSize);
                 synchronized (this) {
                     if (closed) {
                         throw new IOException("MediaDataSource already closed");
@@ -400,9 +403,14 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                     if (totalSize >= 0L && cursor >= totalSize) {
                         break;
                     }
-                    if (active == null || active.length == 0
-                            || cursor < active.start || cursor > active.end) {
-                        break;
+                    if (isForegroundReadSuperseded(-1L)) {
+                        throw new PlaybackReadSupersededException(cursor, readGeneration);
+                    }
+                    // Look up and copy under the same monitor so an eviction or close
+                    // cannot unmap a window while the decoder is reading from it.
+                    WindowData active = findCachedWindowLocked(cursor);
+                    if (active == null) {
+                        continue;
                     }
                     int startIndex = (int) (cursor - active.start);
                     int available = active.length - startIndex;
@@ -411,9 +419,6 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                     }
                     int copyLength = Math.min(remaining, available);
                     active.payload.copyTo(startIndex, buffer, offset, copyLength);
-                    // Do not pin this response on the read stack while the next window waits
-                    // on network I/O after the cache has already released it.
-                    active = null;
                     offset += copyLength;
                     remaining -= copyLength;
                     totalCopied += copyLength;
@@ -588,6 +593,9 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
     }
 
     private void releaseContainerMetadataWindowLocked() {
+        if (containerMetadataWindow != null) {
+            containerMetadataWindow.payload.close();
+        }
         containerMetadataWindow = null;
         foregroundReservationBytes = Math.max(0L,
                 foregroundReservationBytes - containerMetadataReservationBytes);
@@ -605,29 +613,29 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
         }
         int copied = 0;
         while (copied < size) {
-            WindowData window;
+            boolean needWindow;
             synchronized (this) {
                 if (closed || !containerMetadataMode || isForegroundReadSuperseded(-1L)) {
                     throw new IOException("Container metadata read superseded");
                 }
-                window = findCachedWindowLocked(position);
+                WindowData window = findCachedWindowLocked(position);
                 if (window == null && containerMetadataWindow != null
                         && position >= containerMetadataWindow.start
                         && position <= containerMetadataWindow.end) {
                     window = containerMetadataWindow;
                 }
+                needWindow = window == null;
+                if (window != null) {
+                    int index = (int) (position - window.start);
+                    int count = Math.min(size - copied, window.length - index);
+                    window.payload.copyTo(index, buffer, offset + copied, count);
+                    copied += count;
+                    position += count;
+                }
             }
-            if (window == null) {
-                window = loadContainerMetadataWindow(position);
-            }
-            if (window.length == 0 || position < window.start || position > window.end) {
+            if (needWindow && loadContainerMetadataWindow(position).length == 0) {
                 break;
             }
-            int index = (int) (position - window.start);
-            int count = Math.min(size - copied, window.length - index);
-            window.payload.copyTo(index, buffer, offset + copied, count);
-            copied += count;
-            position += count;
             if (totalSize >= 0L && position >= totalSize) {
                 break;
             }
@@ -668,8 +676,9 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
             reserveForegroundRawBytesLocked(reservationBytes);
         }
         boolean transferred = false;
+        WindowData loaded = null;
         try {
-            WindowData loaded = requestWindowData(position, reservationBytes);
+            loaded = requestWindowData(position, reservationBytes);
             synchronized (this) {
                 if (closed || !containerMetadataMode || isForegroundReadSuperseded(-1L)) {
                     throw new IOException("Container metadata response superseded");
@@ -688,6 +697,9 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
             }
         } finally {
             if (!transferred) {
+                if (loaded != null) {
+                    loaded.payload.close();
+                }
                 synchronized (this) {
                     foregroundReservationBytes = Math.max(0L,
                             foregroundReservationBytes - reservationBytes);
@@ -714,6 +726,9 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
             // the foreground network read lock before dropping committed arrays: a session
             // replacement can start a new cache while the cancelled old read is unwinding.
             hasLoadedWindow = false;
+            for (WindowData window : cachedWindows.values()) {
+                window.payload.close();
+            }
             cachedWindows.clear();
             cachedBytes = 0L;
             releaseContainerMetadataWindowLocked();
@@ -824,7 +839,7 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
         }
     }
 
-    private WindowData ensureWindowLoaded(long position, int requestedSize) throws IOException {
+    private void ensureWindowLoaded(long position, int requestedSize) throws IOException {
         long alignedStart;
         long windowSize;
         synchronized (this) {
@@ -835,13 +850,13 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
             if (cached != null) {
                 applyWindowLocked(cached);
                 maybeSchedulePrefetchLocked(position, requestedSize);
-                return cached;
+                return;
             }
             cached = awaitPrefetchWindowLocked(position);
             if (cached != null) {
                 applyWindowLocked(cached);
                 maybeSchedulePrefetchLocked(position, requestedSize);
-                return cached;
+                return;
             }
             if (prefetchEnabled) {
                 RangeWindowPolicy.Window foregroundWindow = RangeWindowPolicy.resolveForegroundWindow(
@@ -856,11 +871,10 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                         Math.max(defaultWindowSize, (long) requestedSize * 2L));
             }
         }
-        WindowData loaded = loadWindow(alignedStart, windowSize, position);
+        loadWindow(alignedStart, windowSize, position);
         synchronized (this) {
             maybeSchedulePrefetchLocked(position, requestedSize);
         }
-        return loaded;
     }
 
     private WindowData loadWindow(long start, long minWindowSize, long requestedPosition) throws IOException {
@@ -921,8 +935,12 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
             reserveForegroundRawBytesLocked(reservationBytes);
             reservationHeld = true;
         }
+        WindowData loaded = null;
         try {
-            WindowData loaded = requestWindowData(start, minWindowSize);
+            // The size probe may use an open wire range, but only its admitted bytes can
+            // become payload. A large origin response must not allocate outside the budget.
+            loaded = requestWindowData(start, minWindowSize, -1L, reservationBytes);
+            WindowData response = loaded;
             WindowData active;
             synchronized (this) {
                 if (closed) {
@@ -932,21 +950,30 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                     throw new PlaybackReadSupersededException(requestedPosition,
                             playbackSeekGeneration.get());
                 }
+                active = findCachedWindowLocked(requestedPosition);
+                if (active != null || response.length == 0) {
+                    // A concurrent window can satisfy the read while our request unwinds.
+                    // Release the redundant payload before making its reservation reusable.
+                    response.payload.close();
+                    loaded = null;
+                }
                 // Atomically transfer the foreground reservation to committed cache bytes.
                 // No background admission can observe the response as both reserved and cached.
                 foregroundReservationBytes = Math.max(0L,
                         foregroundReservationBytes - reservationBytes);
                 reservationHeld = false;
-                active = findCachedWindowLocked(requestedPosition);
-                if (active == null) {
-                    storeWindowLocked(loaded);
+                if (active == null && response.length > 0) {
+                    storeWindowLocked(response, requestedPosition);
+                    loaded = null;
                     active = findCachedWindowLocked(requestedPosition);
                 }
-                if (active == null && requestedPosition >= loaded.start
-                        && requestedPosition <= loaded.end) {
-                    active = loaded;
-                }
                 if (active == null) {
+                    reconcileRawBudgetLocked();
+                    if (response.totalSize > 0L && requestedPosition >= response.totalSize) {
+                        totalSize = response.totalSize;
+                        refreshBufferSnapshotsLocked();
+                        return response;
+                    }
                     throw new IOException("Range response did not cover requested position "
                             + requestedPosition);
                 }
@@ -955,15 +982,18 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
             }
             if (debugLoadCount < 12) {
                 debugLoadCount++;
-                logInfo("echo-range-source loadWindow start=" + loaded.start
-                        + " end=" + loaded.requestedEnd
-                        + " payload=" + loaded.payloadStart + "-" + loaded.payloadEnd
-                        + " read=" + loaded.length
-                        + " total=" + loaded.totalSize
-                        + " code=" + loaded.responseCode);
+                logInfo("echo-range-source loadWindow start=" + response.start
+                        + " end=" + response.requestedEnd
+                        + " payload=" + response.payloadStart + "-" + response.payloadEnd
+                        + " read=" + response.length
+                        + " total=" + response.totalSize
+                        + " code=" + response.responseCode);
             }
             return active;
         } finally {
+            if (loaded != null) {
+                loaded.payload.close();
+            }
             if (reservationHeld) {
                 synchronized (this) {
                     foregroundReservationBytes = Math.max(0L,
@@ -1555,6 +1585,10 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
     }
 
     private void storeWindowLocked(WindowData loaded) {
+        storeWindowLocked(loaded, -1L);
+    }
+
+    private void storeWindowLocked(WindowData loaded, long requestedPosition) {
         if (loaded == null || loaded.length <= 0) {
             return;
         }
@@ -1565,7 +1599,7 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
         if (loaded.totalSize > 0L) {
             totalSize = loaded.totalSize;
         }
-        trimCacheLocked();
+        trimCacheLocked(requestedPosition);
         reconcileRawBudgetLocked();
         refreshBufferSnapshotsLocked();
     }
@@ -1577,19 +1611,26 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
             if (existing.end < start) {
                 break;
             }
-            cachedWindows.remove(floor.getKey());
-            cachedBytes -= existing.payload.capacityBytes;
+            removeWindowLocked(floor.getKey());
             floor = cachedWindows.floorEntry(end);
         }
     }
 
     private void trimCacheLocked() {
+        trimCacheLocked(-1L);
+    }
+
+    private void trimCacheLocked(long requestedPosition) {
         long anchor = effectiveStartupAnchorLocked();
         long keepBehind = anchor >= 0L ? Math.max(0L, anchor - STREAMING_BACK_BUFFER_SIZE) : -1L;
         while (!cachedWindows.isEmpty()) {
             Map.Entry<Long, WindowData> first = cachedWindows.firstEntry();
             Map.Entry<Long, WindowData> last = cachedWindows.lastEntry();
-            boolean removeBehind = anchor >= 0L && first.getValue().end < keepBehind;
+            // A synchronous read can legitimately request data behind a pinned playback
+            // anchor. Keep that freshly loaded window until the decoder copies its bytes.
+            boolean removeBehind = anchor >= 0L && first.getValue().end < keepBehind
+                    && (requestedPosition < first.getValue().start
+                    || requestedPosition > first.getValue().end);
             if (removeBehind) {
                 removeWindowLocked(first.getKey());
                 continue;
@@ -1882,6 +1923,7 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
         }
         WindowData removed = cachedWindows.remove(key);
         if (removed != null) {
+            removed.payload.close();
             cachedBytes -= removed.payload.capacityBytes;
         }
     }
@@ -2319,7 +2361,7 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                     return;
                 }
             }
-            loaded = requestWindowData(start, prefetchWindowSize, id);
+            loaded = requestWindowData(start, prefetchWindowSize, id, reservation.bytes);
             synchronized (this) {
                 if (closed || id != siblingPrefetchId) {
                     return;
@@ -2335,7 +2377,9 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
             failure = th;
         } finally {
             // Drop a cancelled/completed response before making its reserved bytes reusable.
-            loaded = null;
+            if (loaded != null) {
+                loaded.payload.close();
+            }
             synchronized (this) {
                 boolean releasedReservation = releasePrefetchReservationLocked(reservation);
                 if (id == siblingPrefetchId) {
@@ -2467,7 +2511,7 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                     // scheduleSiblingPrefetchLocked().
                     scheduleSiblingPrefetchLocked(resolvePrefetchAnchorLocked(nextStart));
                 }
-                loaded = requestWindowData(nextStart, requestSize, prefetchId);
+                loaded = requestWindowData(nextStart, requestSize, prefetchId, reservation.bytes);
                 synchronized (this) {
                     if (closed || prefetchId != activePrefetchId) {
                         return;
@@ -2505,7 +2549,9 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
         } catch (Throwable th) {
             failure = th;
         } finally {
-            loaded = null;
+            if (loaded != null) {
+                loaded.payload.close();
+            }
             synchronized (this) {
                 boolean releasedReservation = releasePrefetchReservationLocked(reservation);
                 if (failure != null && prefetchId == activePrefetchId && debugPrefetchCount < 16) {
@@ -2581,12 +2627,11 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
     }
 
     private WindowData requestWindowData(long start, long minWindowSize) throws IOException {
-        return requestWindowData(start, minWindowSize, -1L);
+        return requestWindowData(start, minWindowSize, -1L, minWindowSize);
     }
 
-    private WindowData requestWindowData(long start,
-                                         long minWindowSize,
-                                         long prefetchId) throws IOException {
+    private WindowData requestWindowData(long start, long minWindowSize, long prefetchId,
+                                         long reservationBytes) throws IOException {
         if (isForegroundReadSuperseded(prefetchId)) {
             throw new PlaybackReadSupersededException(start, playbackSeekGeneration.get());
         }
@@ -2603,7 +2648,7 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                 directRangeSlots.acquire();
                 directSlot = true;
             }
-            return requestWindowDataLocked(start, minWindowSize, prefetchId);
+            return requestWindowDataLocked(start, minWindowSize, prefetchId, reservationBytes);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new IOException("Range request interrupted before network read", interrupted);
@@ -2619,7 +2664,8 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
 
     private WindowData requestWindowDataLocked(long start,
                                                long minWindowSize,
-                                               long prefetchId) throws IOException {
+                                               long prefetchId,
+                                               long reservationBytes) throws IOException {
         long knownTotalSize = getKnownTotalSizeSnapshot();
         if (knownTotalSize >= 0L && start >= knownTotalSize) {
             return new WindowData(start, start - 1L, new byte[0], knownTotalSize,
@@ -2780,106 +2826,104 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                         long skipBytes = Math.max(0L, start - payloadStart);
                         long availableAfterSkip = payloadEnd - start + 1L;
                         long targetLength = desiredEnd >= start ? desiredEnd - start + 1L : availableAfterSkip;
-                        long bytesToRead = targetLength > 0L ? Math.min(targetLength, availableAfterSkip) : availableAfterSkip;
+                        long bytesToRead = Math.min(reservationBytes, Math.min(targetLength,
+                                availableAfterSkip));
 
-                        InputStream stream = response.body().byteStream();
-                        ReadResult payload;
-                        beginInFlightRange(start, prefetchId);
+                        ReadResult payload = null;
                         try {
-                            discardFully(stream, skipBytes);
-                            payload = readUpTo(stream, bytesToRead, this);
+                            payload = readRangeBody(response.body().source(), skipBytes,
+                                    bytesToRead, start, prefetchId);
+                            byte[] prefix = loopbackProxy && start > 0L
+                                    ? payload.prefix() : null;
+                            if (isCorruptLoopbackPayload(url, start, prefix,
+                                    Math.min(payload.length, DIAGNOSTIC_PREFIX_BYTES))) {
+                                // A 6677 overrun request can return eight bytes from an image
+                                // response followed by the video's EBML header. The Content-Range
+                                // metadata still looks usable, so accepting this body would feed a
+                                // PNG prefix into Matroska and leave ExoPlayer permanently buffering
+                                // at zero. Discard the whole response and retry the same logical
+                                // range; never trim the prefix because the following bytes are from a
+                                // different entity, not a shifted video window.
+                                lastPayloadFailure = new IOException(
+                                        "Loopback range returned image-prefixed payload at " + start);
+                                logError("echo-range-source reject-corrupt-payload start=" + start
+                                        + " bytes=" + payload.length
+                                        + " prefix=" + hexPrefix(prefix));
+                            } else if (payload.length > 0) {
+                                long expectedBytes = bytesToRead;
+                                boolean completePayload = payload.length >= expectedBytes;
+                                boolean reachedKnownEnd = resolvedTotalSize > 0L
+                                        && start <= Long.MAX_VALUE - payload.length
+                                        && start + payload.length >= resolvedTotalSize;
+                                boolean toleratedBareLoopbackShortPayload = bareLoopbackRangeStart
+                                        && isExpectedLoopbackShortPayload(expectedBytes, payload.length);
+                                // Some range proxies omit the entity total (`bytes a-b/*`) while
+                                // still returning a complete, bounded window. The body may be
+                                // shorter than the requested 24 MiB because the proxy chose its
+                                // own window, but it is valid when it covers the advertised range.
+                                // Accept that window and continue from its exact end; do not infer
+                                // that the entity ends here.
+                                boolean completeUnknownTotalWindow = rangeInfo != null
+                                        && rangeInfo.total <= 0L
+                                        && payload.length >= Math.max(1L, payloadEnd - start + 1L);
+                                // The loopback endpoint can keep a valid Range connection open while
+                                // it fills the remote-drive entity. For the ExoPlayer route, commit a
+                                // verified contiguous prefix immediately and let the next decoder
+                                // read continue at its exact end. This exception is limited to the
+                                // local proxy's exact +8 header signature; ordinary origins and
+                                // ordinary short responses still require the advertised window.
+                                boolean verifiedShortPrefix = allowVerifiedShortPayload
+                                        && loopbackProxy
+                                        && !completePayload
+                                        && payload.length > 0
+                                        && shiftedLoopbackRange;
+                                if (completePayload || reachedKnownEnd || toleratedBareLoopbackShortPayload
+                                        || completeUnknownTotalWindow
+                                        || verifiedShortPrefix) {
+                                    if (debugLoadCount < 12) {
+                                        long elapsedNanos = System.nanoTime() - attemptStartedAtNanos;
+                                        logInfo("echo-range-source body start=" + start
+                                                + " bytes=" + payload.length
+                                                + " elapsedMs=" + TimeUnit.NANOSECONDS.toMillis(
+                                                elapsedNanos)
+                                                + " bytesPerSec=" + bytesPerSecond(payload.length,
+                                                elapsedNanos)
+                                                + " attempt=" + payloadAttempt
+                                                + " prefetch=" + prefetch
+                                                + " prefix=" + hexPrefix(prefix == null
+                                                        ? payload.prefix() : prefix));
+                                    }
+                                    long resolvedEnd = start + payload.length - 1L;
+                                    WindowData result = new WindowData(start, resolvedEnd, payload,
+                                            resolvedTotalSize,
+                                            payloadStart,
+                                            verifiedShortPrefix ? resolvedEnd : payloadEnd,
+                                            desiredEnd, response.code());
+                                    payload = null; // Ownership transferred to the returned window.
+                                    return result;
+                                }
+                                // A Range response can advertise an 8 MiB entity while the proxy
+                                // closes the body after a much smaller prefix. Returning that prefix as
+                                // a valid window moves ExoPlayer to a false boundary and eventually
+                                // stalls on an interrupted follow-up request. Reopen the same Range
+                                // until the advertised payload is complete (or the known file end is
+                                // reached).
+                                lastPayloadFailure = new IOException(
+                                        "Range payload short at " + start + ": expected "
+                                                + expectedBytes + " bytes, received " + payload.length);
+                            } else {
+                                lastPayloadFailure = new IOException(
+                                        "Empty range payload before EOF at " + start + "/" + resolvedTotalSize);
+                            }
                         } catch (IOException bodyFailure) {
                             lastPayloadFailure = new IOException(
                                     "Range payload ended early at " + start + "-" + desiredEnd,
                                     bodyFailure);
-                            payload = null;
                         } finally {
-                            endInFlightRange(start, prefetchId);
-                        }
-                        if (payload != null && payload.length > 0
-                                && isCorruptLoopbackPayload(url, start, payload.data,
-                                Math.min(payload.length, payload.data.length))) {
-                            // A 6677 overrun request can return eight bytes from an image
-                            // response followed by the video's EBML header. The Content-Range
-                            // metadata still looks usable, so accepting this body would feed a
-                            // PNG prefix into Matroska and leave ExoPlayer permanently buffering
-                            // at zero. Discard the whole response and retry the same logical
-                            // range; never trim the prefix because the following bytes are from a
-                            // different entity, not a shifted video window.
-                            lastPayloadFailure = new IOException(
-                                    "Loopback range returned image-prefixed payload at " + start);
-                            logError("echo-range-source reject-corrupt-payload start=" + start
-                                    + " bytes=" + payload.length
-                                    + " prefix=" + hexPrefix(payload.data));
-                            payload = null;
-                        }
-                        if (payload != null && payload.length > 0) {
-                            long expectedBytes = bytesToRead;
-                            boolean completePayload = payload.length >= expectedBytes;
-                            boolean reachedKnownEnd = resolvedTotalSize > 0L
-                                    && start <= Long.MAX_VALUE - payload.length
-                                    && start + payload.length >= resolvedTotalSize;
-                            boolean toleratedBareLoopbackShortPayload = bareLoopbackRangeStart
-                                    && isExpectedLoopbackShortPayload(expectedBytes, payload.length);
-                            // Some range proxies omit the entity total (`bytes a-b/*`) while
-                            // still returning a complete, bounded window. The body may be
-                            // shorter than the requested 24 MiB because the proxy chose its
-                            // own window, but it is valid when it covers the advertised range.
-                            // Accept that window and continue from its exact end; do not infer
-                            // that the entity ends here.
-                            boolean completeUnknownTotalWindow = rangeInfo != null
-                                    && rangeInfo.total <= 0L
-                                    && payload.length >= Math.max(1L, payloadEnd - start + 1L);
-                            // The loopback endpoint can keep a valid Range connection open while
-                            // it fills the remote-drive entity. For the ExoPlayer route, commit a
-                            // verified contiguous prefix immediately and let the next decoder
-                            // read continue at its exact end. This exception is limited to the
-                            // local proxy's exact +8 header signature; ordinary origins and
-                            // ordinary short responses still require the advertised window.
-                            boolean verifiedShortPrefix = allowVerifiedShortPayload
-                                    && loopbackProxy
-                                    && !completePayload
-                                    && payload.length > 0
-                                    && shiftedLoopbackRange;
-                            if (completePayload || reachedKnownEnd || toleratedBareLoopbackShortPayload
-                                    || completeUnknownTotalWindow
-                                    || verifiedShortPrefix) {
-                                if (debugLoadCount < 12) {
-                                    long elapsedNanos = System.nanoTime() - attemptStartedAtNanos;
-                                    logInfo("echo-range-source body start=" + start
-                                            + " bytes=" + payload.length
-                                            + " elapsedMs=" + TimeUnit.NANOSECONDS.toMillis(
-                                            elapsedNanos)
-                                            + " bytesPerSec=" + bytesPerSecond(payload.length,
-                                            elapsedNanos)
-                                            + " attempt=" + payloadAttempt
-                                            + " prefetch=" + prefetch
-                                            + " prefix=" + hexPrefix(payload.data));
-                                }
-                                long resolvedEnd = start + payload.length - 1L;
-                                return new WindowData(start, resolvedEnd, payload,
-                                        resolvedTotalSize,
-                                        payloadStart,
-                                        verifiedShortPrefix ? resolvedEnd : payloadEnd,
-                                        desiredEnd, response.code());
+                            if (payload != null) {
+                                payload.close();
                             }
-                            // A Range response can advertise an 8 MiB entity while the proxy
-                            // closes the body after a much smaller prefix. Returning that prefix as
-                            // a valid window moves ExoPlayer to a false boundary and eventually
-                            // stalls on an interrupted follow-up request. Reopen the same Range
-                            // until the advertised payload is complete (or the known file end is
-                            // reached).
-                            lastPayloadFailure = new IOException(
-                                    "Range payload short at " + start + ": expected "
-                                            + expectedBytes + " bytes, received " + payload.length);
                         }
-                        if (payload != null && payload.length == 0) {
-                            lastPayloadFailure = new IOException(
-                                    "Empty range payload before EOF at " + start + "/" + resolvedTotalSize);
-                        }
-                        // Drop rejected backing arrays before another response is opened or a
-                        // retry sleeps. Only the admitted response may keep its reservation alive.
-                        payload = null;
                     }
                 }
             } finally {
@@ -3363,19 +3407,69 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
         return lower.contains("dalvik") || lower.contains("art");
     }
 
-    private static void discardFully(InputStream stream, long bytesToSkip) throws IOException {
-        long remaining = bytesToSkip;
-        byte[] scratch = new byte[8192];
-        while (remaining > 0L) {
-            int read = stream.read(scratch, 0, (int) Math.min(scratch.length, remaining));
-            if (read < 0) {
-                throw new IOException("Unexpected EOF while skipping " + bytesToSkip + " bytes");
+    private ReadResult readRangeBody(BufferedSource source, long skipBytes, long maxBytes,
+                                     long start, long prefetchId) throws IOException {
+        beginInFlightRange(start, prefetchId);
+        try {
+            if (skipBytes > 0L) {
+                source.skip(skipBytes);
             }
-            remaining -= read;
+            if (maxBytes > ReadResult.SEGMENT_BYTES && maxBytes <= Integer.MAX_VALUE) {
+                ReadResult payload = readNativePayload(source, (int) maxBytes);
+                if (payload != null) {
+                    return payload;
+                }
+            }
+            return readUpTo(source.inputStream(), maxBytes, this);
+        } finally {
+            endInFlightRange(start, prefetchId);
         }
     }
 
-    static final class ReadResult {
+    private ReadResult readNativePayload(BufferedSource source, int maxBytes) throws IOException {
+        NativeRangeBuffer storage = NativeRangeBuffer.allocate(maxBytes);
+        if (storage == null) {
+            return null;
+        }
+        try {
+            ByteBuffer target = storage.writableBuffer();
+            while (target.hasRemaining()) {
+                int read = source.read(target);
+                if (read < 0) {
+                    break;
+                }
+                if (read == 0) {
+                    if (source.exhausted()) {
+                        break;
+                    }
+                    target.put(source.readByte());
+                    read = 1;
+                }
+                recordPayloadBytes(read);
+            }
+            int length = target.position();
+            if (length == 0) {
+                return new ReadResult(new byte[0], 0);
+            }
+            ReadResult result = new ReadResult(storage, length);
+            storage = null; // The validated response or retry now owns the allocation.
+            return result;
+        } finally {
+            if (storage != null) {
+                storage.close();
+            }
+        }
+    }
+
+    private void recordPayloadBytes(int count) {
+        recordNetworkBytes(count);
+        RangeTransferListener listener = rangeTransferListener;
+        if (listener != null) {
+            listener.onBytesTransferred(count);
+        }
+    }
+
+    static final class ReadResult implements AutoCloseable {
         // Keep segmented payloads below one large contiguous allocation while avoiding the
         // thousands of 64 KiB large-object allocations that a 24 MiB window used to create.
         // Fewer segments materially reduce ART LOS bookkeeping and GC pressure on the TV32
@@ -3386,6 +3480,7 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
         final int length;
         final long capacityBytes;
         final byte[][] segments;
+        private final NativeRangeBuffer nativeStorage;
 
         ReadResult(byte[] data, int length) {
             this(new byte[][]{data}, length);
@@ -3395,6 +3490,7 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
             this.segments = segments;
             this.data = segments.length == 0 ? new byte[0] : segments[0];
             this.length = length;
+            this.nativeStorage = null;
             long capacity = 0L;
             for (byte[] segment : segments) {
                 capacity += segment.length;
@@ -3405,9 +3501,31 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
             this.capacityBytes = capacity;
         }
 
+        ReadResult(NativeRangeBuffer storage, int length) {
+            this.segments = null;
+            this.data = null;
+            this.length = length;
+            this.nativeStorage = storage;
+            this.capacityBytes = storage.seal(length);
+        }
+
+        byte[] prefix() {
+            if (nativeStorage == null) {
+                return data;
+            }
+            int count = Math.min(length, DIAGNOSTIC_PREFIX_BYTES);
+            byte[] prefix = new byte[count];
+            nativeStorage.copyTo(0, prefix, 0, count);
+            return prefix;
+        }
+
         void copyTo(int sourceOffset, byte[] target, int targetOffset, int count) {
             if (sourceOffset < 0 || count < 0 || sourceOffset > length - count) {
                 throw new IndexOutOfBoundsException("Read past valid Range payload");
+            }
+            if (nativeStorage != null) {
+                nativeStorage.copyTo(sourceOffset, target, targetOffset, count);
+                return;
             }
             if (segments.length == 1) {
                 System.arraycopy(data, sourceOffset, target, targetOffset, count);
@@ -3421,6 +3539,13 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                 sourceOffset += copied;
                 targetOffset += copied;
                 count -= copied;
+            }
+        }
+
+        @Override
+        public void close() {
+            if (nativeStorage != null) {
+                nativeStorage.close();
             }
         }
     }
@@ -3455,11 +3580,7 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                 break;
             }
             if (read > 0 && owner != null) {
-                owner.recordNetworkBytes(read);
-                RangeTransferListener listener = owner.rangeTransferListener;
-                if (listener != null) {
-                    listener.onBytesTransferred(read);
-                }
+                owner.recordPayloadBytes(read);
             }
             total += read;
         }
@@ -3501,11 +3622,7 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                 filled += read;
                 total += read;
                 if (owner != null) {
-                    owner.recordNetworkBytes(read);
-                    RangeTransferListener listener = owner.rangeTransferListener;
-                    if (listener != null) {
-                        listener.onBytesTransferred(read);
-                    }
+                    owner.recordPayloadBytes(read);
                 }
             }
             if (filled == 0) {
@@ -3547,7 +3664,7 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
         if (data == null || data.length == 0) {
             return "";
         }
-        int count = Math.min(16, data.length);
+        int count = Math.min(DIAGNOSTIC_PREFIX_BYTES, data.length);
         StringBuilder result = new StringBuilder(count * 3);
         for (int i = 0; i < count; i++) {
             if (i > 0) {

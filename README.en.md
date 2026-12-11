@@ -5,15 +5,15 @@
 > A TVBox branch for Android TV, phones, and tablets, focused on hardware decoding, HDR, subtitles, and bounded streaming caches.
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.9"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.9-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.10"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.10-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Android%20TV%20%2F%20Android-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
   <img alt="HDR" src="https://img.shields.io/badge/HDR-HDR10%20%7C%20HDR10%2B%20%7C%20Dolby%20Vision-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
 </p>
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.9">Download 0.3.9</a> ·
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.10">Download 0.3.10</a> ·
   <a href="README.md">简体中文</a> ·
-  <a href="0.3.9/RELEASE_NOTES.md">Release notes</a>
+  <a href="0.3.10/RELEASE_NOTES.md">Release notes</a>
 </p>
 
 </div>
@@ -24,18 +24,18 @@ All three variants share playback code and buffering policy, with separate ABI b
 
 | Package | ABI | Devices |
 | --- | --- | --- |
-| [TVBox_v0.3.9_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.9/TVBox_v0.3.9_java32.apk) | `armeabi-v7a` | 32-bit Android TVs, smart screens, and boxes |
-| [TVBox_v0.3.9_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.9/TVBox_v0.3.9_java64.apk) | `arm64-v8a` | 64-bit phones, tablets, and boxes |
-| [TVBox_v0.3.9_hisense32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.9/TVBox_v0.3.9_hisense32.apk) | `armeabi-v7a` | Hisense 32-bit TVs |
+| [TVBox_v0.3.10_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.10/TVBox_v0.3.10_java32.apk) | `armeabi-v7a` | 32-bit Android TVs, smart screens, and boxes |
+| [TVBox_v0.3.10_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.10/TVBox_v0.3.10_java64.apk) | `arm64-v8a` | 64-bit phones, tablets, and boxes |
+| [TVBox_v0.3.10_hisense32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.10/TVBox_v0.3.10_hisense32.apk) | `armeabi-v7a` | Hisense 32-bit TVs |
 
-Version: `0.3.9`; `versionCode`: `30009`. Checksums accompany the release. Previous changes remain in the [changelog](CHANGELOG.md).
+Version: `0.3.10`; `versionCode`: `30010`. Checksums accompany the release. Previous changes remain in the [changelog](CHANGELOG.md).
 
-## Changes in 0.3.9
+## Changes in 0.3.10
 
-- Fix post-startup rebuffering that disabled the refill lane without scheduling the next Range window. The single refill lane now resumes automatically even when the player does not issue another foreground read.
-- Preserve valid contiguous data and the playback anchor during rebuffering, avoiding permanently zero speed/progress; seek and source switches still cancel stale work.
+- The Range cache for on-demand and WebDAV playback uses C++ alongside the Java player. The system hardware decoder handles video output.
+- All three variants require Android 10 (API 29) or later. See the release notes for Android 17 validation coverage.
 
-See the [0.3.9 release notes](0.3.9/RELEASE_NOTES.md) for implementation and validation scope.
+See the [0.3.10 release notes](0.3.10/RELEASE_NOTES.md) for implementation and validation scope.
 
 ## Preview
 

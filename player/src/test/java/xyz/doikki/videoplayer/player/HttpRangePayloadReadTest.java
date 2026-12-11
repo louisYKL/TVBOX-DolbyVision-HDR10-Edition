@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 
 import static org.junit.Assert.assertArrayEquals;
@@ -17,8 +18,43 @@ import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.junit.Assume.assumeNotNull;
 
 public class HttpRangePayloadReadTest {
+    @Test
+    public void nativeWindowClampsItsReadableBytesAndCanBeClosedTwice() {
+        int requested = 24 * 1024 * 1024;
+        NativeRangeBuffer storage = NativeRangeBuffer.allocate(requested);
+        assumeNotNull(storage);
+        try (NativeRangeBuffer ownedStorage = storage) {
+            int length = 257 * 1024 + 5;
+            ByteBuffer target = ownedStorage.writableBuffer();
+            for (int index = 0; index < length; index++) {
+                target.put((byte) index);
+            }
+            try (HttpRangeMediaDataSource.ReadResult payload =
+                         new HttpRangeMediaDataSource.ReadResult(ownedStorage, length)) {
+                assertTrue(payload.capacityBytes >= length);
+                assertTrue(payload.capacityBytes < requested);
+                byte[] out = new byte[8];
+                payload.copyTo(length - 4, out, 2, 4);
+                for (int index = 0; index < 4; index++) {
+                    assertEquals((byte) (length - 4 + index), out[2 + index]);
+                }
+                try {
+                    payload.copyTo(length - 4, out, 2, 5);
+                    fail("unused pages must not be readable as video");
+                } catch (IndexOutOfBoundsException expected) {
+                }
+            }
+            try {
+                ownedStorage.copyTo(0, new byte[1], 0, 1);
+                fail("a released native mapping must not be readable");
+            } catch (IllegalStateException expected) {
+            }
+        }
+    }
+
     @Test
     public void fullProductionWindowUsesBoundedSegmentsAndCopiesAcrossBoundaries()
             throws Exception {

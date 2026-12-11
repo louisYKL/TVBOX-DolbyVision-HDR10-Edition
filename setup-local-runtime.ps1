@@ -67,7 +67,7 @@ if (-not $SkipSdk) {
     $sdkManager = Join-Path $cmdlineRoot 'latest\bin\sdkmanager.bat'
     $licenseInput = ("y`n" * 30)
     $licenseInput | & $sdkManager --sdk_root=$sdkRoot --licenses | Out-Null
-    & $sdkManager --sdk_root=$sdkRoot 'platform-tools' 'platforms;android-34' 'build-tools;34.0.0'
+    & $sdkManager --sdk_root=$sdkRoot 'platform-tools' 'platforms;android-34' 'build-tools;34.0.0' 'ndk;26.3.11579264' 'cmake;3.22.1'
     if ($LASTEXITCODE -ne 0) { throw "sdkmanager failed with exit code $LASTEXITCODE" }
 }
 
