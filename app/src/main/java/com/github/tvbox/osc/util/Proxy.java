@@ -1724,39 +1724,7 @@ public class Proxy {
     }
 
     private static String normalizePassthroughContentType(String url, String upstreamContentType) {
-        if (!TextUtils.isEmpty(upstreamContentType)) {
-            String normalized = upstreamContentType.trim().toLowerCase();
-            if (!normalized.isEmpty()
-                    && !"application/octet-stream".equals(normalized)
-                    && !"application/oct-stream".equals(normalized)
-                    && !"binary/octet-stream".equals(normalized)
-                    && !"video/*".equals(normalized)) {
-                return upstreamContentType.trim();
-            }
-        }
-        String lowerUrl = url == null ? "" : url.toLowerCase();
-        if (lowerUrl.contains(".mp4")) {
-            return "video/mp4";
-        }
-        if (lowerUrl.contains(".mkv")) {
-            return "video/x-matroska";
-        }
-        if (lowerUrl.contains(".webm")) {
-            return "video/webm";
-        }
-        if (lowerUrl.contains(".ts")) {
-            return "video/mp2t";
-        }
-        if (lowerUrl.contains(".m3u8")) {
-            return "application/vnd.apple.mpegurl";
-        }
-        if (lowerUrl.contains(".mp3")) {
-            return "audio/mpeg";
-        }
-        if (lowerUrl.contains(".aac")) {
-            return "audio/aac";
-        }
-        return "video/*";
+        return MediaContentTypePolicy.normalizePassthroughContentType(url, upstreamContentType);
     }
 
     private static final class ResponseClosingInputStream extends InputStream {

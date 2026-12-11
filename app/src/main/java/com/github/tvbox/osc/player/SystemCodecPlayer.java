@@ -2226,11 +2226,12 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
             super(context);
             this.context = context.getApplicationContext();
             this.owner = owner;
-            // Let the TV's MediaCodec audio decoder run first. The affected NVT hardware can
-            // decode this route without starving the video clock; FFmpeg remains the fallback
-            // for formats the platform does not expose. Both paths feed the stereo-PCM sink
-            // below, so no encoded bitstream passthrough is enabled.
-            setExtensionRendererMode(EXTENSION_RENDERER_MODE_ON);
+            // Some Android 10 TV codecs advertise DTS/TrueHD support but produce a silent
+            // decoder clock. Prefer the bundled FFmpeg audio renderer whenever it is available;
+            // formats it does not support still fall through to MediaCodec. Both paths feed the
+            // same bounded stereo PCM sink and encoded passthrough remains disabled.
+            setExtensionRendererMode(FfmpegLibrary.isAvailable()
+                    ? EXTENSION_RENDERER_MODE_PREFER : EXTENSION_RENDERER_MODE_ON);
             setMediaCodecSelector(DeviceCodecSelector.INSTANCE);
             setEnableDecoderFallback(true);
             setEnableAudioFloatOutput(false);
@@ -2256,14 +2257,17 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
             //      multichannel through. (Encoded passthrough is intentionally disabled here; every
             //      compressed track is decoded to PCM and downmixed to stereo.)
             AudioCapabilities deviceCapabilities = AudioCapabilities.getCapabilities(context);
-            // Keep the device's PCM input channel limit so MediaCodec/FFmpeg multichannel tracks
-            // remain supported, but advertise no encoded formats. The processor below converts
-            // every decoded PCM frame to stereo before AudioTrack, so optical/ARC receives only
-            // 16-bit two-channel PCM. Limiting the capability object itself to two channels makes
-            // ExoPlayer reject an 8-channel decoder output before the processor can downmix it.
-            int pcmInputChannelCount = Math.max(2, deviceCapabilities.getMaxChannelCount());
+            // Advertise no encoded formats. The processor below converts every decoded PCM frame
+            // to stereo before AudioTrack, so optical/ARC receives only 16-bit two-channel PCM.
+            // The processor consumes the decoder's multichannel PCM and emits stereo. The
+            // capability therefore describes decoder input, not the final AudioTrack output.
+            // Advertising only the physical speaker count would reject 5.1/7.1 tracks before
+            // StereoPcmAudioProcessor gets a chance to downmix them.
+            int pcmInputChannelCount = Math.max(8, deviceCapabilities.getMaxChannelCount());
             AudioCapabilities pcmOnlyCaps = new AudioCapabilities(
-                    new int[]{C.ENCODING_PCM_16BIT}, pcmInputChannelCount);
+                    new int[]{C.ENCODING_PCM_8BIT, C.ENCODING_PCM_16BIT,
+                            C.ENCODING_PCM_24BIT, C.ENCODING_PCM_32BIT,
+                            C.ENCODING_PCM_FLOAT}, pcmInputChannelCount);
             String capsLog = "echo-system-codec audio-caps forced=stereo-pcm"
                     + " inputMaxChannels=" + pcmInputChannelCount
                     + " deviceMaxChannels=" + deviceCapabilities.getMaxChannelCount();

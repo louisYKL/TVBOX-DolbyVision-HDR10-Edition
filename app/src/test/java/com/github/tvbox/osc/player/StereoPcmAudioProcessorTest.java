@@ -46,11 +46,30 @@ public class StereoPcmAudioProcessorTest {
         assertEquals(0, processor.getOutput().remaining());
     }
 
+    @Test
+    public void floatMultichannelInputIsConvertedToStereoPcm16() throws Exception {
+        StereoPcmAudioProcessor processor = configuredProcessor(3, C.ENCODING_PCM_FLOAT);
+        ByteBuffer input = ByteBuffer.allocateDirect(3 * 4).order(ByteOrder.nativeOrder());
+        input.putFloat(1.0f).putFloat(-1.0f).putFloat(0.5f).flip();
+
+        processor.queueInput(input);
+
+        ByteBuffer output = processor.getOutput().order(ByteOrder.nativeOrder());
+        assertEquals(4, output.remaining());
+        assertEquals(Short.MAX_VALUE, output.getShort());
+        assertEquals((short) -21183, output.getShort());
+    }
+
     private StereoPcmAudioProcessor configuredProcessor(int channels)
+            throws AudioProcessor.UnhandledAudioFormatException {
+        return configuredProcessor(channels, C.ENCODING_PCM_16BIT);
+    }
+
+    private StereoPcmAudioProcessor configuredProcessor(int channels, int encoding)
             throws AudioProcessor.UnhandledAudioFormatException {
         StereoPcmAudioProcessor processor = new StereoPcmAudioProcessor();
         AudioProcessor.AudioFormat output = processor.configure(
-                new AudioProcessor.AudioFormat(48_000, channels, C.ENCODING_PCM_16BIT));
+                new AudioProcessor.AudioFormat(48_000, channels, encoding));
         assertEquals(2, output.channelCount);
         processor.flush();
         return processor;

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.11
+
+### 中文
+
+- `.mp3`、`.iso` 等伪装后缀交给容器字节嗅探，避免真实视频被提前按 MP3 音频路由。
+- FFmpeg 音频扩展可用时优先解码压缩音频，系统 MediaCodec 作为不支持格式的回退。
+- PCM 8/16/24/32 位和浮点多声道统一下混到 16 位立体声，避免低端电视因声道布局不匹配而无声。
+- 三端统一为 `0.3.11` / `versionCode 30011`，沿用既有正式签名。
+
+### English
+
+- Route misleading `.mp3` and `.iso` suffixes through container byte sniffing so real video is not locked to the MP3 path.
+- Prefer the bundled FFmpeg audio extension for compressed audio when available, with MediaCodec as the fallback for unsupported formats.
+- Downmix PCM 8/16/24/32-bit and float multichannel audio to 16-bit stereo to avoid silent output on low-end stereo devices.
+- Unify all three variants under `0.3.11` / `versionCode 30011` with the existing release certificate.
+
 ## 0.3.10
 
 ### 中文
