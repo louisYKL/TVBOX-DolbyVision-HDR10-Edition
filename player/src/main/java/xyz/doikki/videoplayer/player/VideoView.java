@@ -659,14 +659,13 @@ public class VideoView<P extends AbstractPlayer> extends FrameLayout
                 runReleaseStep("leave tiny screen", this::stopTinyScreen);
             }
             if (playerToRelease != null) {
-                runReleaseStep("detach display", () -> playerToRelease.setDisplay(null));
+                // Release cancels blocked loading before tearing down the decoder output.
+                // A separate display detach can wait on that loader and time out first.
+                runReleaseStep("release player", playerToRelease::release);
             }
             if (renderToRelease != null) {
                 runReleaseStep("remove render", () -> mPlayerContainer.removeView(renderToRelease.getView()));
                 runReleaseStep("release render", renderToRelease::release);
-            }
-            if (playerToRelease != null) {
-                runReleaseStep("release player", playerToRelease::release);
             }
             if (assetToClose != null) {
                 runReleaseStep("close asset", assetToClose::close);

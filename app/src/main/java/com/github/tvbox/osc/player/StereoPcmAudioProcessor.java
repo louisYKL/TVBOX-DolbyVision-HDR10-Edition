@@ -7,6 +7,8 @@ import com.google.android.exoplayer2.audio.BaseAudioProcessor;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
+import xyz.doikki.videoplayer.player.NativePcmAudio;
+
 /** Converts decoded mono or multichannel PCM to stereo PCM16 for optical/ARC output. */
 final class StereoPcmAudioProcessor extends BaseAudioProcessor {
     private short[] inputFrame = new short[0];
@@ -41,6 +43,11 @@ final class StereoPcmAudioProcessor extends BaseAudioProcessor {
         inputBuffer.order(ByteOrder.nativeOrder());
         ByteBuffer outputBuffer = replaceOutputBuffer(frameCount * 2 * 2);
         outputBuffer.order(ByteOrder.nativeOrder());
+        if (NativePcmAudio.downmix(inputBuffer, outputBuffer, channelCount,
+                inputAudioFormat.encoding, frameCount)) {
+            outputBuffer.flip();
+            return;
+        }
         for (int frame = 0; frame < frameCount; frame++) {
             for (int channel = 0; channel < channelCount; channel++) {
                 inputFrame[channel] = readPcm16Sample(inputBuffer, inputAudioFormat.encoding);

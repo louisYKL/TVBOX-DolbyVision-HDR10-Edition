@@ -5,15 +5,15 @@
 > 面向 Android TV、手机和平板的 TVBox 分支，重点维护设备硬解、HDR、字幕和有界流式缓存。
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.11"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.11-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.12"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.12-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Android%20TV%20%2F%20Android-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
   <img alt="HDR" src="https://img.shields.io/badge/HDR-HDR10%20%7C%20HDR10%2B%20%7C%20Dolby%20Vision-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
 </p>
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.11">下载 0.3.11</a> ·
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.12">下载 0.3.12</a> ·
   <a href="README.en.md">English</a> ·
-  <a href="0.3.11/RELEASE_NOTES.md">本次更新说明</a>
+  <a href="0.3.12/RELEASE_NOTES.md">本次更新说明</a>
 </p>
 
 </div>
@@ -24,19 +24,19 @@
 
 | 安装包 | ABI | 适用设备 |
 | --- | --- | --- |
-| [TVBox_v0.3.11_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.11/TVBox_v0.3.11_java32.apk) | `armeabi-v7a` | 32 位 Android TV、智慧屏与盒子 |
-| [TVBox_v0.3.11_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.11/TVBox_v0.3.11_java64.apk) | `arm64-v8a` | 64 位手机、平板与盒子 |
-| [TVBox_v0.3.11_hisense32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.11/TVBox_v0.3.11_hisense32.apk) | `armeabi-v7a` | 海信 32 位电视 |
+| [TVBox_v0.3.12_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.12/TVBox_v0.3.12_java32.apk) | `armeabi-v7a` | 32 位 Android TV、智慧屏与盒子 |
+| [TVBox_v0.3.12_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.12/TVBox_v0.3.12_java64.apk) | `arm64-v8a` | 64 位手机、平板与盒子 |
+| [TVBox_v0.3.12_hisense32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.12/TVBox_v0.3.12_hisense32.apk) | `armeabi-v7a` | 海信 32 位电视 |
 
-版本号为 `0.3.11`，`versionCode` 为 `30011`。发布目录同时提供校验文件；历史更新保留在 [CHANGELOG](CHANGELOG.md)。
+版本号为 `0.3.12`，`versionCode` 为 `30012`。发布目录同时提供校验文件；历史更新保留在 [CHANGELOG](CHANGELOG.md)。
 
-## 0.3.11 更新重点
+## 0.3.12 更新重点
 
-- `.mp3`、`.iso` 等可能与真实内容不一致的后缀交给容器字节嗅探，实际是视频的文件不会被提前锁定为 MP3。
-- FFmpeg 音频扩展可用时优先处理压缩音频，系统解码器作为格式不支持时的回退；PCM 8/16/24/32 位和浮点多声道统一下混为 16 位立体声。
-- 保留 C++ Range 缓存和 Java 播放生命周期协作，三端继续使用 Android 10（API 29）作为最低版本。
+- 修复 HLS 音视频分片共用单文件 Range 会话而互相取消请求的问题，取消预取时同步关闭实际连接，并限制等待和重试。
+- 停止、退出和切换视频时先取消旧 Range 加载，再释放播放器和画面资源，同时移除待执行的旧播放重试。
+- 多声道 PCM 下混新增 C++ 批量处理，保留 Java 回退与原有输出算法。音轨选择允许多声道输入，缺少可选音轨时记录错误诊断。
 
-实现细节与验证范围见 [0.3.11 更新说明](0.3.11/RELEASE_NOTES.md)。
+实现细节与验证范围见 [0.3.12 更新说明](0.3.12/RELEASE_NOTES.md)。
 
 ## 界面预览
 
@@ -51,7 +51,7 @@
 - HDR 判断结合视频轨道、PQ/HLG、HDR 元数据和 Dolby Vision/HDR10+ 标记，避免仅凭标题、位深或广色域猜测。播放控制栏显示时，角标显示当前已识别的视频分辨率与 HDR/SDR 状态。
 - 具备相应解码与显示能力的设备保留原生 Dolby Vision；其他设备仅在源视频具备实际兼容基础层时使用 HDR10/HLG/SDR 路径。应用请求相应输出模式，是否实际输出仍受系统、解码器、显示设备和格式配置限制。
 - HDR 播放亮度由设备控制。无自定义样式的 HDR 文本字幕使用浅灰字与黑色描边；ASS/SSA、带样式的文本和 PGS/VobSub 位图保留源设计，SDR 保留原字幕样式。
-- 音频优先使用系统解码器，必要时使用 FFmpeg 后备，保持现有双声道 PCM 输出和 Android 音频路由；本次内存优化不降低音频质量来掩盖缓冲问题。
+- 音频在 FFmpeg 扩展可用时优先解码，格式不支持时回退到系统解码器。PCM 下混可通过 C++ 批量处理，并保留 Java 回退和原有 16 位双声道输出算法。
 - 触屏单击显示或隐藏播放栏，双击切换播放/暂停；播放栏按钮和电视遥控器也可操作播放。
 
 ## WebDAV 与外挂字幕

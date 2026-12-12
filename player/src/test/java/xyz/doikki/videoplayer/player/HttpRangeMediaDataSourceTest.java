@@ -33,6 +33,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class HttpRangeMediaDataSourceTest {
     private static final int ADVERTISED_LENGTH = 512 * 1024;
@@ -55,6 +56,56 @@ public class HttpRangeMediaDataSourceTest {
         if (serverExecutor != null) {
             serverExecutor.shutdownNow();
         }
+    }
+
+    @Test
+    public void repeatedHeaderFailuresReturnAndTheSameSourceCanRecover() throws Exception {
+        AtomicInteger requests = new AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean failRequests =
+                new java.util.concurrent.atomic.AtomicBoolean(true);
+        Future<?> server = serverExecutor.submit(() -> {
+            try {
+                while (!serverSocket.isClosed()) {
+                    try (Socket socket = serverSocket.accept()) {
+                        readRangeHeader(socket);
+                        requests.incrementAndGet();
+                        if (failRequests.get()) continue;
+                        OutputStream output = socket.getOutputStream();
+                        output.write(("HTTP/1.1 206 Partial Content\r\n"
+                                + "Content-Range: bytes 0-3/4\r\n"
+                                + "Content-Length: 4\r\nConnection: close\r\n\r\n")
+                                .getBytes(StandardCharsets.US_ASCII));
+                        output.write(new byte[]{11, 22, 33, 44});
+                        output.flush();
+                    }
+                }
+            } catch (IOException error) {
+                if (!serverSocket.isClosed()) throw new AssertionError(error);
+            }
+        });
+        ExecutorService reader = Executors.newSingleThreadExecutor();
+        HttpRangeMediaDataSource source = new HttpRangeMediaDataSource(
+                "http://127.0.0.1:" + serverSocket.getLocalPort() + "/video", null);
+        try {
+            Future<Integer> failedRead = reader.submit(() -> source.readAt(0, new byte[4], 0, 4));
+            try {
+                failedRead.get(12, TimeUnit.SECONDS);
+                fail("repeated header failures must return an I/O error");
+            } catch (java.util.concurrent.ExecutionException expected) {
+                assertTrue(expected.getCause() instanceof IOException);
+            }
+            assertTrue(requests.get() >= 6);
+            assertTrue("the failed call must stop retrying", requests.get() <= 12);
+            failRequests.set(false);
+            byte[] recovered = new byte[4];
+            assertEquals(4, source.readAt(0, recovered, 0, recovered.length));
+            assertArrayEquals(new byte[]{11, 22, 33, 44}, recovered);
+        } finally {
+            source.close();
+            reader.shutdownNow();
+            serverSocket.close();
+        }
+        server.get(3, TimeUnit.SECONDS);
     }
 
     @Test

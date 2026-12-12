@@ -53,6 +53,7 @@ import com.google.android.exoplayer2.mediacodec.MediaCodecInfo;
 import com.google.android.exoplayer2.mediacodec.MediaCodecSelector;
 import com.google.android.exoplayer2.mediacodec.MediaCodecUtil;
 import com.google.android.exoplayer2.source.DefaultMediaSourceFactory;
+import com.google.android.exoplayer2.source.MediaSource;
 import com.google.android.exoplayer2.source.TrackGroup;
 import com.google.android.exoplayer2.text.Cue;
 import com.google.android.exoplayer2.text.CueGroup;
@@ -64,6 +65,7 @@ import com.google.android.exoplayer2.upstream.DefaultDataSource;
 import com.google.android.exoplayer2.upstream.DefaultHttpDataSource;
 import com.google.android.exoplayer2.upstream.HttpDataSource;
 import com.google.android.exoplayer2.util.MimeTypes;
+import com.google.android.exoplayer2.util.Util;
 import com.google.android.exoplayer2.video.ColorInfo;
 import com.google.android.exoplayer2.video.MediaCodecVideoRenderer;
 import com.google.android.exoplayer2.video.VideoRendererEventListener;
@@ -219,6 +221,10 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
     private String lastRuntimeOutputMode = "sdr";
     private String lastRuntimeReason = "init";
     private String playbackErrorMessage;
+    private DefaultMediaSourceFactory progressiveSourceFactory;
+    private DefaultMediaSourceFactory streamingSourceFactory;
+    private Runnable pendingSourceRetry;
+    private boolean missingAudioReported;
 
     public SystemCodecPlayer(Context context) {
         appContext = context.getApplicationContext();
@@ -237,6 +243,9 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
         trackSelector = new DefaultTrackSelector(appContext);
         trackSelector.setParameters(trackSelector.buildUponParameters()
                 .setTunnelingEnabled(false)
+                // The PCM processor accepts multichannel input and emits stereo. Speaker
+                // capabilities must not reject the input track before it can be downmixed.
+                .setConstrainAudioChannelCountToDeviceCapabilities(false)
                 .build());
 
         bandwidthMeter = new DefaultBandwidthMeter.Builder(appContext)
@@ -274,6 +283,10 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
                         }
                     });
                 }, rangeFactory::onSeekMapResolved));
+        progressiveSourceFactory = mediaSourceFactory;
+        streamingSourceFactory = new DefaultMediaSourceFactory(
+                new DefaultDataSource.Factory(appContext, httpFactory)
+                        .setTransferListener(networkSpeedMeter));
 
         ActivityManager activityManager = (ActivityManager) appContext.getSystemService(Context.ACTIVITY_SERVICE);
         int memoryClassMb = activityManager == null ? 256 : activityManager.getMemoryClass();
@@ -540,6 +553,7 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
 
     @Override
     public void setDataSource(String path, Map<String, String> headers) {
+        cancelPendingSourceRetry();
         PlaybackUrlNormalizer.UrlWithHeaders parsed = PlaybackUrlNormalizer.splitUrlAndHeaders(path, headers);
         dataSource = PlaybackUrlNormalizer.normalizeHttpUrl(parsed.url);
         currentSourceRangeBacked = LoopbackRangeDataSource.shouldHandleVodUrl(dataSource);
@@ -598,10 +612,13 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
 
     @Override
     public void stop() {
+        resetPlaybackFlags();
+        if (loopbackRangeFactory != null) {
+            loopbackRangeFactory.resetPlaybackBufferSnapshot();
+        }
         if (player != null && !released) {
             player.stop();
         }
-        resetPlaybackFlags();
     }
 
     @Override
@@ -640,9 +657,9 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
                 // ExoPlayer creates the Range DataSource after setMediaItem(), and may replace
                 // it while probing a resumed stream. Mark the factory first so every replacement
                 // treats its first decoder read as the new playback anchor.
-                player.setMediaItem(mediaItemBuilder.build(), initialPositionMs);
+                player.setMediaSource(createMediaSource(mediaItemBuilder.build()), initialPositionMs);
             } else {
-                player.setMediaItem(mediaItemBuilder.build());
+                player.setMediaSource(createMediaSource(mediaItemBuilder.build()));
             }
             player.prepare();
             if (isByteGatedVod()) {
@@ -659,12 +676,15 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
 
     @Override
     public void reset() {
+        resetPlaybackFlags();
+        if (loopbackRangeFactory != null) {
+            loopbackRangeFactory.resetPlaybackBufferSnapshot();
+        }
         if (player != null && !released) {
             player.setPlayWhenReady(false);
             player.stop();
             player.clearMediaItems();
         }
-        resetPlaybackFlags();
     }
 
     @Override
@@ -737,6 +757,7 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
             return;
         }
         released = true;
+        cancelPendingSourceRetry();
         mainHandler.removeCallbacks(bufferStallPoll);
         mainHandler.removeCallbacks(subtitleClockPoll);
         mainHandler.removeCallbacks(renderingStartPoll);
@@ -752,10 +773,8 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
         }
         SimpleExoPlayer playerToRelease = player;
         if (playerToRelease != null) {
-            try {
-                clearBoundVideoOutput();
-            } catch (Throwable ignored) {
-            }
+            // ExoPlayer release detaches its output. A separate synchronous surface detach
+            // waits behind the same blocked loader and can produce a second teardown timeout.
             try {
                 playerToRelease.release();
             } catch (Throwable throwable) {
@@ -766,6 +785,8 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
         trackSelector = null;
         httpFactory = null;
         loopbackRangeFactory = null;
+        progressiveSourceFactory = null;
+        streamingSourceFactory = null;
         bandwidthMeter = null;
         networkSpeedMeter = null;
         allocator = null;
@@ -1175,6 +1196,7 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
         Format selectedVideoFormat = null;
         boolean hasVideoTrack = false;
         boolean hasMp3Track = false;
+        StringBuilder audioSupport = new StringBuilder();
         if (tracks != null) {
             int audioId = 0;
             int subtitleId = 1000;
@@ -1186,6 +1208,10 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
                     Format format = mediaGroup.getFormat(i);
                     boolean selected = group.isTrackSelected(i);
                     if (trackType == C.TRACK_TYPE_AUDIO) {
+                        audioSupport.append(" mime=").append(format.sampleMimeType)
+                                .append(" channels=").append(format.channelCount)
+                                .append(" rate=").append(format.sampleRate)
+                                .append(" support=").append(group.getTrackSupport(i));
                         hasMp3Track |= MimeTypes.AUDIO_MPEG.equals(format.sampleMimeType);
                         TrackInfoBean bean = buildTrackBean("音轨", audioId++, format, selected, i, 0, 2);
                         info.addAudio(bean);
@@ -1201,6 +1227,13 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
                     }
                 }
             }
+        }
+        if (hasVideoTrack && !audioTargets.isEmpty()
+                && !selectedAudioTrackPresent && !missingAudioReported) {
+            missingAudioReported = true;
+            log("echo-system-codec audio-selection-error ffmpeg=" + FfmpegLibrary.isAvailable()
+                    + " audioTracks=" + audioTargets.size()
+                    + audioSupport);
         }
         if (!hasVideoTrack && hasMp3Track && loopbackRangeFactory != null && loadControl != null) {
             loopbackRangeFactory.onMp3OnlySourceResolved();
@@ -1479,6 +1512,8 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
     }
 
     private void resetPlaybackFlags() {
+        cancelPendingSourceRetry();
+        missingAudioReported = false;
         playbackErrorMessage = null;
         nativeDolbyVisionCodecActive = false;
         videoCodecInitialized = false;
@@ -1628,6 +1663,7 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
             return "player=none";
         }
         Format video = current.getVideoFormat();
+        Format audio = current.getAudioFormat();
         return "state=" + stateName(current.getPlaybackState())
                 + " posMs=" + current.getCurrentPosition()
                 + " durationMs=" + current.getDuration()
@@ -1642,6 +1678,8 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
                 + " speed=" + getTcpSpeed()
                 + " video=" + (video == null ? "none" : video.width + "x" + video.height
                     + "/" + video.frameRate + "/avg=" + video.averageBitrate)
+                + " audio=" + (audio == null ? "none" : audio.sampleMimeType
+                    + "/channels=" + audio.channelCount + "/rate=" + audio.sampleRate)
                 + " " + (loadControl == null ? "loadControl=none" : loadControl.getBufferDiagnostics())
                 + " " + (loopbackRangeFactory == null ? "range=none"
                     : loopbackRangeFactory.getBufferDiagnostics());
@@ -1943,7 +1981,9 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
                 + SystemCodecRetryPolicy.MAX_SOURCE_RETRIES
                 + " resumeMs=" + resumeMs + " code=" + code);
         notifyBufferingStart();
-        mainHandler.postDelayed(() -> {
+        cancelPendingSourceRetry();
+        pendingSourceRetry = () -> {
+            pendingSourceRetry = null;
             if (released || player == null) {
                 return;
             }
@@ -1966,7 +2006,7 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
                 if (loopbackRangeFactory != null) {
                     loopbackRangeFactory.setInitialResumePosition(resumeMs);
                 }
-                player.setMediaItem(mediaItemBuilder.build(), resumeMs);
+                player.setMediaSource(createMediaSource(mediaItemBuilder.build()), resumeMs);
                 player.prepare();
                 if (isByteGatedVod()) {
                     scheduleBufferStallPoll();
@@ -1978,8 +2018,30 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
                 notifyBufferingEnd();
                 notifyError();
             }
-        }, SOURCE_RETRY_BACKOFF_MS * attempt);
+        };
+        mainHandler.postDelayed(pendingSourceRetry, SOURCE_RETRY_BACKOFF_MS * attempt);
         return true;
+    }
+
+    private void cancelPendingSourceRetry() {
+        if (pendingSourceRetry != null) {
+            mainHandler.removeCallbacks(pendingSourceRetry);
+            pendingSourceRetry = null;
+        }
+    }
+
+    private MediaSource createMediaSource(MediaItem item) {
+        MediaItem.LocalConfiguration configuration = item.localConfiguration;
+        int type = configuration == null ? C.CONTENT_TYPE_OTHER
+                : Util.inferContentTypeForUriAndMimeType(configuration.uri, configuration.mimeType);
+        if (type != C.CONTENT_TYPE_OTHER && currentSourceRangeBacked) {
+            currentSourceRangeBacked = false;
+            configureSourceBufferPolicy();
+        }
+        // Each adaptive audio/video segment and key needs its own HTTP connection. A shared
+        // single-file Range session would replace the other stream's source and cancel it.
+        return (type == C.CONTENT_TYPE_OTHER ? progressiveSourceFactory : streamingSourceFactory)
+                .createMediaSource(item);
     }
 
     private boolean isControlledHlsProxySource() {

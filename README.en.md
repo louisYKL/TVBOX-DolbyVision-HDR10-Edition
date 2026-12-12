@@ -5,15 +5,15 @@
 > A TVBox branch for Android TV, phones, and tablets, focused on hardware decoding, HDR, subtitles, and bounded streaming caches.
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.11"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.11-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.12"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.12-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Android%20TV%20%2F%20Android-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
   <img alt="HDR" src="https://img.shields.io/badge/HDR-HDR10%20%7C%20HDR10%2B%20%7C%20Dolby%20Vision-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
 </p>
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.11">Download 0.3.11</a> ·
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.12">Download 0.3.12</a> ·
   <a href="README.md">简体中文</a> ·
-  <a href="0.3.11/RELEASE_NOTES.md">Release notes</a>
+  <a href="0.3.12/RELEASE_NOTES.md">Release notes</a>
 </p>
 
 </div>
@@ -24,19 +24,19 @@ All three variants share playback code and buffering policy, with separate ABI b
 
 | Package | ABI | Devices |
 | --- | --- | --- |
-| [TVBox_v0.3.11_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.11/TVBox_v0.3.11_java32.apk) | `armeabi-v7a` | 32-bit Android TVs, smart screens, and boxes |
-| [TVBox_v0.3.11_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.11/TVBox_v0.3.11_java64.apk) | `arm64-v8a` | 64-bit phones, tablets, and boxes |
-| [TVBox_v0.3.11_hisense32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.11/TVBox_v0.3.11_hisense32.apk) | `armeabi-v7a` | Hisense 32-bit TVs |
+| [TVBox_v0.3.12_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.12/TVBox_v0.3.12_java32.apk) | `armeabi-v7a` | 32-bit Android TVs, smart screens, and boxes |
+| [TVBox_v0.3.12_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.12/TVBox_v0.3.12_java64.apk) | `arm64-v8a` | 64-bit phones, tablets, and boxes |
+| [TVBox_v0.3.12_hisense32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.12/TVBox_v0.3.12_hisense32.apk) | `armeabi-v7a` | Hisense 32-bit TVs |
 
-Version: `0.3.11`; `versionCode`: `30011`. Checksums accompany the release. Previous changes remain in the [changelog](CHANGELOG.md).
+The version is `0.3.12` with `versionCode 30012`. Checksums accompany the release. Previous changes remain in the [changelog](CHANGELOG.md).
 
-## Changes in 0.3.11
+## Changes in 0.3.12
 
-- Ambiguous `.mp3` and `.iso` responses are passed to byte sniffing so a video with a misleading suffix is not locked to the MP3 extractor.
-- When available, the FFmpeg audio extension is preferred for compressed audio, with MediaCodec as the fallback for unsupported formats. PCM 8/16/24/32-bit and float multichannel input is downmixed to 16-bit stereo.
-- The C++ Range cache and Java playback lifecycle remain integrated; all three variants continue to require Android 10 (API 29) or later.
+- Give adaptive audio/video segments independent HTTP sources, close the actual connection when cancelling prefetch, and bound header waits and retries.
+- Cancel old Range loading before releasing the player and render surface on stop, exit, and source switches. Remove pending retries from the old playback session.
+- Add batch C++ PCM downmixing with the existing output algorithm and Java fallback. Accept multichannel audio input for stereo output and report unavailable audio selections in error diagnostics.
 
-See the [0.3.11 release notes](0.3.11/RELEASE_NOTES.md) for implementation and validation scope.
+See the [0.3.12 release notes](0.3.12/RELEASE_NOTES.md) for implementation and validation scope.
 
 ## Preview
 
@@ -51,7 +51,7 @@ See the [0.3.11 release notes](0.3.11/RELEASE_NOTES.md) for implementation and v
 - HDR classification combines video-track information, PQ/HLG, HDR metadata, and Dolby Vision/HDR10+ markers rather than relying on a filename, bit depth, or wide gamut alone. With playback controls visible, the badge shows the identified video resolution and HDR/SDR state.
 - Devices with the necessary decoding and display capabilities retain native Dolby Vision. Other devices use HDR10/HLG/SDR fallback only when the source supplies that compatible base layer. The app requests the appropriate output mode; actual output also depends on firmware, codec, display, and the format profile.
 - HDR display brightness remains device-controlled. Unstyled HDR text uses light-gray glyphs and a black outline; ASS/SSA, styled text, and PGS/VobSub bitmap subtitles retain their source presentation. SDR keeps the original subtitle style.
-- Audio prefers platform decoders with FFmpeg fallback where needed, retaining stereo PCM output and Android audio routing. These memory changes do not lower audio quality to conceal buffering issues.
+- Audio prefers the available FFmpeg extension, with platform decoders handling unsupported formats. Batch C++ PCM downmixing retains the Java fallback and the existing 16-bit stereo output algorithm.
 - On touch devices, a single tap shows or hides the controls, and a double tap toggles playback. Transport buttons and TV remotes also control playback.
 
 ## WebDAV and external subtitles

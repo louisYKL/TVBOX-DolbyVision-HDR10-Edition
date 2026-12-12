@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.12
+
+### 中文
+
+- HLS、DASH 和 SmoothStreaming 使用独立 HTTP 数据源，避免音视频分片与密钥互相替换单文件 Range 会话。
+- HLS 取消预取同步取消网络 Call，预取队列有界，刷新播放列表保留有效任务。密钥、初始化映射和 BYTERANGE 资源避开整段预取。
+- Range 打开和短响应恢复采用有界重试，响应头超时后交回播放器恢复。健康且持续传输的响应保留读取超时机制。
+- 停止、退出和切换视频先取消旧 Range 加载，再释放播放器和渲染资源，同时取消待执行的旧播放重试。
+- 多声道 PCM 下混新增 C++ 批量处理，保留 Java 回退和原有输出算法。允许多声道音轨输入，并补充音轨选择与缓存错误诊断。
+- 三端统一为 `0.3.12` / `versionCode 30012`，沿用既有正式签名。
+
+### English
+
+- Use independent HTTP sources for HLS, DASH, and SmoothStreaming so audio/video segments and keys cannot replace a shared single-file Range session.
+- Cancel the actual network Call with HLS prefetch, bound the queue, and preserve valid tasks across playlist refreshes. Exclude keys, initialization maps, and BYTERANGE resources from whole-segment prefetch.
+- Bound Range header and short-body recovery so persistent failures reach player recovery. Healthy continuous transfers retain their read inactivity timeout.
+- Cancel old Range loading before player and surface teardown on stop, exit, and source switches, and remove pending retries from the old session.
+- Add batch C++ PCM downmixing with Java fallback and the existing output algorithm. Accept multichannel audio input and add audio-selection and cache-error diagnostics.
+- Unify all three variants under `0.3.12` / `versionCode 30012` with the existing release certificate.
+
 ## 0.3.11
 
 ### 中文

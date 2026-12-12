@@ -67,15 +67,15 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
     private static final long RETRY_DELAY_MS = 150L;
     // Bound recovery of one logical range. A proxy that repeats the same 416 or short body
     // must yield to the player-level retry path instead of holding the decoder at 99% forever.
-    private static final long RANGE_RECOVERY_DEADLINE_MS = 30_000L;
+    private static final long RANGE_RECOVERY_DEADLINE_MS =
+            RangePayloadRetryPolicy.RECOVERY_DEADLINE_MS;
     private static final String HEADER_PROBE_CONTAINER = "x-tvbox-probe-container";
     private static final String HEADER_PROBE_DOLBY_VISION = "x-tvbox-probe-dolbyvision";
     private static final OkHttpClient CLIENT = new OkHttpClient.Builder()
             .retryOnConnectionFailure(true)
             .connectTimeout(15, TimeUnit.SECONDS)
-            // Bound inactivity of one response. The range retry loop has no total elapsed-time
-            // limit, so a continuously slow transfer remains valid while a dead connection can
-            // recover instead of blocking the decoder forever.
+            // Bound inactivity of one response. A continuously transferring response is allowed
+            // to take longer; only a failed/short response enters the bounded retry policy.
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .build();
@@ -85,7 +85,7 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
     // If the endpoint closes the connection, OkHttp transparently opens a replacement.
     private static final OkHttpClient LOOPBACK_CLIENT = new OkHttpClient.Builder()
             .protocols(Collections.singletonList(Protocol.HTTP_1_1))
-            .connectionPool(new ConnectionPool(1, 5, TimeUnit.SECONDS))
+            .connectionPool(new ConnectionPool(1, 30, TimeUnit.SECONDS))
             .retryOnConnectionFailure(true)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
@@ -1457,6 +1457,10 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                     + ";siblingInflight=" + siblingInFlightStart + "-" + siblingInFlightEnd
                     + ";reserved=" + reservedPrefetchBytes
                     + ";foregroundReserved=" + foregroundReservationBytes
+                    + ";fillEnabled=" + prefetchEnabled
+                    + ";budgetRetry=" + budgetRetryScheduled
+                    + ";processOwned=" + RawRangeCacheBudget.PROCESS.chargedBytes()
+                    + ";cacheError=" + playbackCacheError
                     + ";metadataMode=" + containerMetadataMode
                     + ";metadataBytes=" + containerMetadataReservationBytes
                     + ";generation=" + playbackSeekGeneration.get()
@@ -2684,7 +2688,8 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
             if (isForegroundReadSuperseded(prefetchId)) {
                 throw new IOException("Playback range read superseded by seek");
             }
-            Response response = openRangeResponse(start, desiredEnd, prefetchId);
+            Response response = openRangeResponse(start, desiredEnd, prefetchId,
+                    recoveryStartedAtNanos);
             try {
                 long resolvedTotalSize = knownTotalSize;
                 if (response.code() == 416) {
@@ -3064,8 +3069,8 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
         }
     }
 
-    private Response openRangeResponse(long start, long end, long prefetchId) throws IOException {
-        IOException lastError = null;
+    private Response openRangeResponse(long start, long end, long prefetchId,
+                                       long recoveryStartedAtNanos) throws IOException {
         int attempt = 0;
         while (true) {
             attempt++;
@@ -3115,14 +3120,27 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                 if (call != null) {
                     clearRangeCall(prefetchId);
                 }
-                lastError = e;
                 if (isRangeRequestCancelled(prefetchId)) {
                     throw e;
                 }
-                logError("echo-range-source retry " + attempt + "/unlimited"
-                        + " start=" + start + " end=" + end + " err=" + e.getMessage());
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(
+                        System.nanoTime() - recoveryStartedAtNanos);
+                if (!RangePayloadRetryPolicy.shouldRetryOpen(attempt, elapsedMs,
+                        prefetchId >= 0L)) {
+                    logError("echo-range-source open-failed attempts=" + attempt
+                            + " start=" + start + " end=" + end
+                            + " elapsedMs=" + elapsedMs
+                            + " err=" + e.getMessage());
+                    throw e;
+                }
+                logError("echo-range-source open-retry attempt=" + attempt
+                        + " start=" + start + " end=" + end
+                        + " elapsedMs=" + elapsedMs + " err=" + e.getMessage());
                 try {
-                    Thread.sleep(RangePayloadRetryPolicy.retryDelayMs(attempt));
+                    long remainingMs = RANGE_RECOVERY_DEADLINE_MS - elapsedMs;
+                    long delayMs = Math.min(RangePayloadRetryPolicy.retryDelayMs(attempt),
+                            Math.max(1L, remainingMs));
+                    Thread.sleep(delayMs);
                 } catch (InterruptedException interruptedException) {
                     Thread.currentThread().interrupt();
                     throw e;

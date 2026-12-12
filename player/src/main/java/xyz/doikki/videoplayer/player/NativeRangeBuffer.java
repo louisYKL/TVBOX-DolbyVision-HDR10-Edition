@@ -24,6 +24,10 @@ final class NativeRangeBuffer implements AutoCloseable {
     private ByteBuffer buffer;
     private int mappedBytes;
 
+    static boolean isAvailable() {
+        return AVAILABLE;
+    }
+
     static NativeRangeBuffer allocate(int capacity) {
         if (!AVAILABLE || capacity <= 0 || capacity > MAX_ALLOCATION) {
             return null;

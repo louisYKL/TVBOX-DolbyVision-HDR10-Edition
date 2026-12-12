@@ -8,18 +8,26 @@ import static org.junit.Assert.assertTrue;
 
 public class RangePayloadRetryPolicyTest {
     @Test
-    public void foregroundShortPayloadRecoveryHasNoTimeOrAttemptLimit() {
+    public void foregroundShortPayloadRecoveryIsBounded() {
         assertTrue(RangePayloadRetryPolicy.shouldRetry(1, 100L, false));
         assertTrue(RangePayloadRetryPolicy.shouldRetry(7, 5_000L, false));
-        assertTrue(RangePayloadRetryPolicy.shouldRetry(8, 20_000L, false));
-        assertTrue(RangePayloadRetryPolicy.shouldRetry(1_000_000, Long.MAX_VALUE, false));
+        assertFalse(RangePayloadRetryPolicy.shouldRetry(8, 20_000L, false));
+        assertFalse(RangePayloadRetryPolicy.shouldRetry(1, RangePayloadRetryPolicy.RECOVERY_DEADLINE_MS, false));
     }
 
     @Test
-    public void prefetchShortPayloadRecoveryAlsoWaitsUntilCancelled() {
-        assertTrue(RangePayloadRetryPolicy.shouldRetry(5, 2_000L, true));
-        assertTrue(RangePayloadRetryPolicy.shouldRetry(6, 2_000L, true));
+    public void prefetchShortPayloadRecoveryUsesShorterAttemptLimit() {
+        assertTrue(RangePayloadRetryPolicy.shouldRetry(1, 2_000L, true));
+        assertFalse(RangePayloadRetryPolicy.shouldRetry(4, 2_000L, true));
         assertTrue(RangePayloadRetryPolicy.shouldRetry(2, 8_000L, true));
+    }
+
+    @Test
+    public void failedRangeOpenIsBoundedSeparatelyFromBodyTransfer() {
+        assertTrue(RangePayloadRetryPolicy.shouldRetryOpen(1, 100L, false));
+        assertFalse(RangePayloadRetryPolicy.shouldRetryOpen(6, 100L, false));
+        assertFalse(RangePayloadRetryPolicy.shouldRetryOpen(1,
+                RangePayloadRetryPolicy.RECOVERY_DEADLINE_MS, false));
     }
 
     @Test

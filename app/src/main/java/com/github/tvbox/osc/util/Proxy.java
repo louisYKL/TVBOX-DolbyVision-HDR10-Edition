@@ -20,15 +20,20 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import okhttp3.ConnectionPool;
+import okhttp3.Call;
 import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
 import okhttp3.Request;
@@ -50,15 +55,15 @@ public class Proxy {
             "Referer",
             "Origin",
             "Cookie",
+            "Authorization",
+            "Accept",
             "Accept-Language"
     };
     private static final int HLS_PREFETCH_LOOKAHEAD_SEGMENTS = resolveHlsPrefetchLookaheadSegments();
     private static final int HLS_PREFETCH_MAX_PLAYLISTS = 6;
     private static final long HLS_PREFETCH_MAX_CACHE_BYTES = 64L * 1024L * 1024L;
-    private static final long HLS_PREFETCH_WAIT_MS = 500L;
-    private static final int HLS_PREFETCH_STARTUP_SEGMENTS = resolveHlsPrefetchStartupSegments();
-    private static final long HLS_PREFETCH_STARTUP_WAIT_MS = 900L;
-    private static final long HLS_PREFETCH_FUTURE_POLL_WAIT_MS = 120L;
+    private static final long HLS_PREFETCH_WAIT_MS = 10_000L;
+    private static final long HLS_HEADER_RECOVERY_MS = 12_000L;
     private static final int HLS_PREFETCH_MAX_SEGMENT_BYTES = 10 * 1024 * 1024;
     private static final int HLS_SEGMENT_REQUEST_MAX_ATTEMPTS = 3;
     private static final long HLS_SEGMENT_REQUEST_RETRY_DELAY_MS = 180L;
@@ -68,15 +73,58 @@ public class Proxy {
     private static volatile OkHttpClient boundedStreamClient;
     private static volatile OkHttpClient hlsSegmentClient;
     private static volatile OkHttpClient hlsSystemDnsSegmentClient;
-    private static final ExecutorService HLS_PREFETCH_EXECUTOR = Executors.newFixedThreadPool(HLS_PREFETCH_THREADS);
+    private static final ThreadPoolExecutor HLS_PREFETCH_EXECUTOR = new ThreadPoolExecutor(
+            HLS_PREFETCH_THREADS, HLS_PREFETCH_THREADS, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(12));
+    private static final ScheduledThreadPoolExecutor HLS_HEADER_TIMEOUT_EXECUTOR =
+            createHlsHeaderTimeoutExecutor();
+
+    private static ScheduledThreadPoolExecutor createHlsHeaderTimeoutExecutor() {
+        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1);
+        executor.setRemoveOnCancelPolicy(true);
+        return executor;
+    }
     private static final Object HLS_PREFETCH_LOCK = new Object();
     private static final LinkedHashMap<String, HlsSegmentCacheEntry> HLS_SEGMENT_CACHE =
             new LinkedHashMap<>(16, 0.75f, true);
     private static final LinkedHashMap<String, HlsPlaylistState> HLS_PLAYLISTS =
             new LinkedHashMap<>(8, 0.75f, true);
     private static final Map<String, HlsSegmentRef> HLS_SEGMENT_INDEX = new HashMap<>();
-    private static final Map<String, String> HLS_SEGMENT_URL_ALIAS = new HashMap<>();
-    private static final Map<String, Future<?>> HLS_PREFETCH_INFLIGHT = new HashMap<>();
+    private static final Map<String, HlsPrefetchTask> HLS_PREFETCH_INFLIGHT = new HashMap<>();
+
+    private static final class HlsPrefetchTask {
+        final String key;
+        final FutureTask<Void> future;
+        private Call call;
+
+        HlsPrefetchTask(HlsPlaylistState playlist, int index, String url, String key) {
+            this.key = key;
+            future = new FutureTask<>(() -> {
+                prefetchHlsSegment(playlist, index, url, key, this);
+                return null;
+            });
+        }
+
+        synchronized void attach(Call nextCall) throws IOException {
+            if (future.isCancelled()) {
+                nextCall.cancel();
+                throw new IOException("HLS prefetch cancelled");
+            }
+            call = nextCall;
+        }
+
+        void cancel() {
+            // All callers acquire the cache lock before the task lock.
+            synchronized (HLS_PREFETCH_LOCK) {
+                HLS_PREFETCH_INFLIGHT.remove(key, this);
+                future.cancel(true);
+                HLS_PREFETCH_EXECUTOR.remove(future);
+                synchronized (this) {
+                    if (call != null) call.cancel();
+                }
+            }
+        }
+    }
     private static volatile boolean hlsPrefetchConfigLogged;
     private static int hlsPrefetchDebugLogCount;
     private static int hlsSegmentSuccessLogCount;
@@ -641,8 +689,24 @@ public class Proxy {
 
     private static Response executeHlsSegmentRequest(String url,
                                                      Map<String, String> requestHeaders) throws IOException {
+        return executeHlsSegmentRequest(url, requestHeaders, null);
+    }
+
+    private static Response executeHlsSegmentRequest(String url,
+                                                     Map<String, String> requestHeaders,
+                                                     HlsPrefetchTask prefetch) throws IOException {
         IOException lastException = null;
+        long startedNanos = System.nanoTime();
         for (int attempt = 1; attempt <= HLS_SEGMENT_REQUEST_MAX_ATTEMPTS; attempt++) {
+            if (Thread.currentThread().isInterrupted()
+                    || (prefetch != null && prefetch.future.isCancelled())) {
+                throw new IOException("HLS request cancelled");
+            }
+            long remainingMs = HLS_HEADER_RECOVERY_MS - TimeUnit.NANOSECONDS.toMillis(
+                    System.nanoTime() - startedNanos);
+            if (remainingMs <= 0L) {
+                break;
+            }
             boolean systemDns = attempt == 1 || attempt == HLS_SEGMENT_REQUEST_MAX_ATTEMPTS;
             Response response = null;
             boolean keepResponse = false;
@@ -656,7 +720,11 @@ public class Proxy {
                 // useful for API calls but can pin a short-lived CDN hostname to an edge that
                 // returns a stale 404/5xx for only some objects. The configured resolver remains
                 // the bounded alternate path on the next attempt.
-                response = executeRequest(getHlsSegmentClient(systemDns), request);
+                Call call = getHlsSegmentClient(systemDns).newCall(request);
+                if (prefetch != null) {
+                    prefetch.attach(call);
+                }
+                response = executeHlsHeaders(call, remainingMs);
                 int code = response.code();
                 long length = response.body() == null ? -1L : response.body().contentLength();
                 if (response.isSuccessful() && response.body() != null) {
@@ -676,6 +744,9 @@ public class Proxy {
                         + " length=" + length
                         + " url=" + abbreviateUrl(url));
             } catch (IOException e) {
+                if (prefetch != null && prefetch.future.isCancelled()) {
+                    throw e;
+                }
                 lastException = e;
                 LOG.e("echo-hls-proxy segment-io-failure attempt=" + attempt
                         + " dns=" + (systemDns ? "system" : "configured")
@@ -700,6 +771,26 @@ public class Proxy {
                 : lastException;
     }
 
+    static Response executeHlsHeaders(Call call, long timeoutMs) throws IOException {
+        // OkHttp's call timeout stays armed through response-body reads. Cancel a separate
+        // header timer instead so a healthy, slow segment body retains its read timeout.
+        Object headerLock = new Object();
+        boolean[] finished = new boolean[1];
+        ScheduledFuture<?> timeout = HLS_HEADER_TIMEOUT_EXECUTOR.schedule(() -> {
+            synchronized (headerLock) {
+                if (!finished[0]) call.cancel();
+            }
+        }, timeoutMs, TimeUnit.MILLISECONDS);
+        try {
+            return call.execute();
+        } finally {
+            synchronized (headerLock) {
+                finished[0] = true;
+                timeout.cancel(false);
+            }
+        }
+    }
+
     private static Response openChunkResponse(String url, Map<String, String> requestHeaders, long start, long end) throws IOException {
         HashMap<String, String> chunkHeaders = new HashMap<>();
         if (requestHeaders != null) {
@@ -721,6 +812,7 @@ public class Proxy {
         StringBuilder processedM3u8 = new StringBuilder();
         List<String> mediaSegmentUrls = new ArrayList<>();
         boolean expectVariantPlaylistUri = false;
+        boolean byteRangePlaylist = m3u8Content.contains("#EXT-X-BYTERANGE");
 
         for (String rawLine : m3u8Lines) {
             String line = rawLine == null ? "" : rawLine.trim();
@@ -729,7 +821,7 @@ public class Proxy {
                 continue;
             }
             if (line.startsWith("#")) {
-                processedM3u8.append(rewriteM3u8DirectiveLine(rawLine, m3u8Url, headers, mediaSegmentUrls)).append("\n");
+                processedM3u8.append(rewriteM3u8DirectiveLine(rawLine, m3u8Url, headers)).append("\n");
                 // A master playlist may use a relative variant URI without an .m3u8 suffix.
                 // Remember the marker so the following URI is routed as a playlist, not as a
                 // media segment. This keeps disguised/extensionless HLS sources playable.
@@ -746,14 +838,14 @@ public class Proxy {
                 expectVariantPlaylistUri = false;
             }
         }
-        registerHlsPlaylist(m3u8Url, headers, mediaSegmentUrls);
+        registerHlsPlaylist(m3u8Url, headers,
+                byteRangePlaylist ? Collections.emptyList() : mediaSegmentUrls);
         return processedM3u8.toString();
     }
 
     private static String rewriteM3u8DirectiveLine(String rawLine,
                                                    String baseUrl,
-                                                   Map<String, String> headers,
-                                                   List<String> mediaSegmentUrls) {
+                                                   Map<String, String> headers) {
         if (TextUtils.isEmpty(rawLine) || !rawLine.contains("URI=")) {
             return rawLine;
         }
@@ -767,9 +859,7 @@ public class Proxy {
             String target = matcher.group(2) != null ? matcher.group(2) : matcher.group(3);
             String resolvedUrl = resolveUrl(baseUrl, target);
             boolean childPlaylist = playlistDirective || looksLikeM3u8(resolvedUrl);
-            if (!TextUtils.isEmpty(resolvedUrl) && !childPlaylist && mediaSegmentUrls != null) {
-                mediaSegmentUrls.add(resolvedUrl);
-            }
+            // Keys and initialization resources are fetched on demand with their own ranges.
             String rewritten = rewriteResolvedUrl(target, resolvedUrl, headers, childPlaylist);
             String quote = matcher.group(1) != null && matcher.group(1).startsWith("'") ? "'" : "\"";
             matcher.appendReplacement(buffer, Matcher.quoteReplacement("URI=" + quote + rewritten + quote));
@@ -1014,25 +1104,29 @@ public class Proxy {
             return false;
         }
         String segmentKey = resolveHlsSegmentLookupKey(url, requestHeaders);
-        Future<?> future;
+        HlsPrefetchTask task;
         synchronized (HLS_PREFETCH_LOCK) {
-            future = HLS_PREFETCH_INFLIGHT.get(segmentKey);
+            task = HLS_PREFETCH_INFLIGHT.get(segmentKey);
         }
-        if (future == null) {
+        if (task == null) {
             return false;
         }
         logHlsPrefetchDetail("hls-prefetch wait"
                 + " timeoutMs=" + HLS_PREFETCH_WAIT_MS
                 + " url=" + abbreviateUrl(url));
         try {
-            future.get(HLS_PREFETCH_WAIT_MS, TimeUnit.MILLISECONDS);
+            task.future.get(HLS_PREFETCH_WAIT_MS, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
+            // Stop the original network call before the foreground retries this segment.
+            // Otherwise both downloads compete for bandwidth after a short cache wait.
+            task.cancel();
             logHlsPrefetchDetail("hls-prefetch wait-timeout url=" + abbreviateUrl(url));
             return false;
         } catch (InterruptedException e) {
+            task.cancel();
             Thread.currentThread().interrupt();
             return false;
-        } catch (ExecutionException ignored) {
+        } catch (ExecutionException | CancellationException ignored) {
             return false;
         }
         synchronized (HLS_PREFETCH_LOCK) {
@@ -1051,7 +1145,7 @@ public class Proxy {
     private static void registerHlsPlaylist(String playlistUrl,
                                             Map<String, String> headers,
                                             List<String> mediaSegmentUrls) {
-        if (TextUtils.isEmpty(playlistUrl) || mediaSegmentUrls == null || mediaSegmentUrls.isEmpty()) {
+        if (TextUtils.isEmpty(playlistUrl) || mediaSegmentUrls == null) {
             return;
         }
         String playlistKey = buildHlsPlaylistKey(playlistUrl, headers);
@@ -1063,14 +1157,13 @@ public class Proxy {
         synchronized (HLS_PREFETCH_LOCK) {
             HlsPlaylistState previous = HLS_PLAYLISTS.remove(playlistKey);
             if (previous != null) {
-                removePlaylistIndexLocked(previous);
+                removePlaylistIndexLocked(previous, newState);
             }
             HLS_PLAYLISTS.put(playlistKey, newState);
             for (int i = 0; i < newState.segmentUrls.size(); i++) {
                 String segmentUrl = newState.segmentUrls.get(i);
                 String segmentKey = buildHlsSegmentKey(segmentUrl, newState.headers);
                 HLS_SEGMENT_INDEX.put(segmentKey, new HlsSegmentRef(playlistKey, i));
-                HLS_SEGMENT_URL_ALIAS.put(segmentUrl, segmentKey);
             }
             while (HLS_PLAYLISTS.size() > HLS_PREFETCH_MAX_PLAYLISTS) {
                 Map.Entry<String, HlsPlaylistState> eldest = HLS_PLAYLISTS.entrySet().iterator().next();
@@ -1083,8 +1176,8 @@ public class Proxy {
                 + " segments=" + mediaSegmentUrls.size()
                 + " budget=" + (HLS_PREFETCH_CACHE_BYTES / 1024L / 1024L) + "MB"
                 + " url=" + abbreviateUrl(playlistUrl));
-        scheduleHlsPrefetchWindow(playlistKey, 0);
-        warmupHlsPlaylist(playlistKey);
+        // The first requested media segment defines the window. Playlist refreshes must
+        // return promptly and must not restart downloads from the beginning of a live list.
     }
 
     private static void scheduleHlsPrefetchWindow(String playlistKey, int startIndex) {
@@ -1114,90 +1207,6 @@ public class Proxy {
         }
     }
 
-    private static void warmupHlsPlaylist(String playlistKey) {
-        HlsPlaylistState playlistState;
-        synchronized (HLS_PREFETCH_LOCK) {
-            playlistState = HLS_PLAYLISTS.get(playlistKey);
-        }
-        if (playlistState == null || playlistState.segmentUrls.isEmpty()) {
-            return;
-        }
-        int targetSegments = Math.min(HLS_PREFETCH_STARTUP_SEGMENTS, playlistState.segmentUrls.size());
-        if (targetSegments <= 0) {
-            return;
-        }
-        long deadline = System.currentTimeMillis() + HLS_PREFETCH_STARTUP_WAIT_MS;
-        int readySegments = 0;
-        while (System.currentTimeMillis() < deadline) {
-            Future<?> pendingFuture;
-            synchronized (HLS_PREFETCH_LOCK) {
-                readySegments = countWarmupReadySegmentsLocked(playlistState, targetSegments);
-                if (readySegments >= targetSegments) {
-                    break;
-                }
-                pendingFuture = findWarmupFutureLocked(playlistState, targetSegments);
-            }
-            if (pendingFuture == null) {
-                scheduleHlsPrefetchWindow(playlistKey, readySegments);
-                long sleepMs = Math.min(HLS_PREFETCH_FUTURE_POLL_WAIT_MS, Math.max(1L, deadline - System.currentTimeMillis()));
-                try {
-                    Thread.sleep(sleepMs);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-                continue;
-            }
-            long remainingMs = deadline - System.currentTimeMillis();
-            if (remainingMs <= 0L) {
-                break;
-            }
-            try {
-                pendingFuture.get(Math.min(remainingMs, HLS_PREFETCH_FUTURE_POLL_WAIT_MS), TimeUnit.MILLISECONDS);
-            } catch (TimeoutException ignored) {
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            } catch (ExecutionException ignored) {
-            }
-        }
-        synchronized (HLS_PREFETCH_LOCK) {
-            readySegments = countWarmupReadySegmentsLocked(playlistState, targetSegments);
-        }
-        logHlsPrefetchDetail("hls-prefetch warmup"
-                + " ready=" + readySegments + "/" + targetSegments
-                + " cache=" + (hlsSegmentCacheBytes / 1024L / 1024L) + "MB"
-                + " timeoutMs=" + HLS_PREFETCH_STARTUP_WAIT_MS
-                + " url=" + abbreviateUrl(playlistState.segmentUrls.get(0)));
-    }
-
-    private static int countWarmupReadySegmentsLocked(HlsPlaylistState playlistState, int targetSegments) {
-        int ready = 0;
-        int limit = Math.min(targetSegments, playlistState.segmentUrls.size());
-        for (int i = 0; i < limit; i++) {
-            String segmentKey = buildHlsSegmentKey(playlistState.segmentUrls.get(i), playlistState.headers);
-            if (HLS_SEGMENT_CACHE.containsKey(segmentKey)) {
-                ready++;
-            }
-        }
-        return ready;
-    }
-
-    private static Future<?> findWarmupFutureLocked(HlsPlaylistState playlistState, int targetSegments) {
-        int limit = Math.min(targetSegments, playlistState.segmentUrls.size());
-        for (int i = 0; i < limit; i++) {
-            String segmentKey = buildHlsSegmentKey(playlistState.segmentUrls.get(i), playlistState.headers);
-            if (HLS_SEGMENT_CACHE.containsKey(segmentKey)) {
-                continue;
-            }
-            Future<?> future = HLS_PREFETCH_INFLIGHT.get(segmentKey);
-            if (future != null) {
-                return future;
-            }
-        }
-        return null;
-    }
-
     private static void scheduleHlsSegmentPrefetch(final HlsPlaylistState playlistState,
                                                    final int index,
                                                    final String segmentUrl,
@@ -1206,27 +1215,33 @@ public class Proxy {
             if (HLS_SEGMENT_CACHE.containsKey(segmentKey) || HLS_PREFETCH_INFLIGHT.containsKey(segmentKey)) {
                 return;
             }
-            Future<?> future = HLS_PREFETCH_EXECUTOR.submit(new Runnable() {
-                @Override
-                public void run() {
-                    prefetchHlsSegment(playlistState, index, segmentUrl, segmentKey);
-                }
-            });
-            HLS_PREFETCH_INFLIGHT.put(segmentKey, future);
+            HlsPrefetchTask task = new HlsPrefetchTask(playlistState, index, segmentUrl, segmentKey);
+            HLS_PREFETCH_INFLIGHT.put(segmentKey, task);
+            try {
+                HLS_PREFETCH_EXECUTOR.execute(task.future);
+            } catch (RejectedExecutionException full) {
+                task.cancel();
+            }
         }
     }
 
     private static void prefetchHlsSegment(HlsPlaylistState playlistState,
                                            int index,
                                            String segmentUrl,
-                                           String segmentKey) {
+                                           String segmentKey,
+                                           HlsPrefetchTask task) {
         try {
             logHlsPrefetchDetail("hls-prefetch start"
                     + " index=" + index
                     + " url=" + abbreviateUrl(segmentUrl));
-            HlsSegmentCacheEntry cacheEntry = fetchHlsSegment(segmentUrl, playlistState.headers);
+            HlsSegmentCacheEntry cacheEntry = fetchHlsSegment(segmentUrl, playlistState.headers, task);
+            synchronized (HLS_PREFETCH_LOCK) {
+                if (task.future.isCancelled() || HLS_PREFETCH_INFLIGHT.get(segmentKey) != task) {
+                    return;
+                }
+                if (cacheEntry != null) storeHlsSegmentCacheEntry(segmentKey, cacheEntry);
+            }
             if (cacheEntry != null) {
-                storeHlsSegmentCacheEntry(segmentKey, cacheEntry);
                 logHlsPrefetchDetail("hls-prefetch store"
                         + " index=" + index
                         + " bytes=" + cacheEntry.data.length
@@ -1240,14 +1255,15 @@ public class Proxy {
                     + " err=" + e.getMessage());
         } finally {
             synchronized (HLS_PREFETCH_LOCK) {
-                HLS_PREFETCH_INFLIGHT.remove(segmentKey);
+                HLS_PREFETCH_INFLIGHT.remove(segmentKey, task);
             }
         }
     }
 
     private static HlsSegmentCacheEntry fetchHlsSegment(String url,
-                                                        Map<String, String> requestHeaders) throws IOException {
-        try (Response response = executeHlsSegmentRequest(url, requestHeaders)) {
+                                                        Map<String, String> requestHeaders,
+                                                        HlsPrefetchTask task) throws IOException {
+        try (Response response = executeHlsSegmentRequest(url, requestHeaders, task)) {
             if (!response.isSuccessful() || response.body() == null) {
                 throw new IOException("Prefetch request failed with code: " + response.code());
             }
@@ -1307,6 +1323,11 @@ public class Proxy {
     }
 
     private static void removePlaylistIndexLocked(HlsPlaylistState playlistState) {
+        removePlaylistIndexLocked(playlistState, null);
+    }
+
+    private static void removePlaylistIndexLocked(HlsPlaylistState playlistState,
+                                                  HlsPlaylistState replacement) {
         if (playlistState == null) {
             return;
         }
@@ -1315,10 +1336,9 @@ public class Proxy {
             HlsSegmentRef currentRef = HLS_SEGMENT_INDEX.get(segmentKey);
             if (currentRef != null && playlistState.playlistKey.equals(currentRef.playlistKey)) {
                 HLS_SEGMENT_INDEX.remove(segmentKey);
-            }
-            String aliasKey = HLS_SEGMENT_URL_ALIAS.get(segmentUrl);
-            if (segmentKey.equals(aliasKey)) {
-                HLS_SEGMENT_URL_ALIAS.remove(segmentUrl);
+                HlsPrefetchTask task = HLS_PREFETCH_INFLIGHT.get(segmentKey);
+                if (task != null && (replacement == null
+                        || !replacement.segmentUrls.contains(segmentUrl))) task.cancel();
             }
         }
     }
@@ -1331,21 +1351,7 @@ public class Proxy {
     }
 
     private static String resolveHlsSegmentLookupKey(String url, Map<String, String> requestHeaders) {
-        String directKey = buildHlsSegmentKey(url, requestHeaders);
-        synchronized (HLS_PREFETCH_LOCK) {
-            if (HLS_SEGMENT_CACHE.containsKey(directKey)
-                    || HLS_PREFETCH_INFLIGHT.containsKey(directKey)
-                    || HLS_SEGMENT_INDEX.containsKey(directKey)) {
-                return directKey;
-            }
-            String aliasKey = HLS_SEGMENT_URL_ALIAS.get(url);
-            if (aliasKey != null && !aliasKey.equals(directKey)) {
-                logHlsPrefetchDetail("hls-prefetch alias"
-                        + " url=" + abbreviateUrl(url));
-                return aliasKey;
-            }
-            return directKey;
-        }
+        return buildHlsSegmentKey(url, requestHeaders);
     }
 
     private static Map<String, String> copyHlsPrefetchHeaders(Map<String, String> headers) {
@@ -1413,7 +1419,6 @@ public class Proxy {
                     + " budget=" + (HLS_PREFETCH_CACHE_BYTES / 1024L / 1024L) + "MB"
                     + " threads=" + HLS_PREFETCH_THREADS
                     + " lookahead=" + HLS_PREFETCH_LOOKAHEAD_SEGMENTS
-                    + " startup=" + HLS_PREFETCH_STARTUP_SEGMENTS + "/" + HLS_PREFETCH_STARTUP_WAIT_MS
                     + " maxSegment=" + (HLS_PREFETCH_MAX_SEGMENT_BYTES / 1024 / 1024) + "MB");
         }
     }
@@ -1432,14 +1437,6 @@ public class Proxy {
             return 5;
         }
         return 6;
-    }
-
-    private static int resolveHlsPrefetchStartupSegments() {
-        long maxMemory = Runtime.getRuntime().maxMemory();
-        if (maxMemory > 0L && maxMemory <= 640L * 1024L * 1024L) {
-            return 2;
-        }
-        return 3;
     }
 
     private static long resolveHlsPrefetchCacheBytes() {

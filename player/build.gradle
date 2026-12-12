@@ -44,6 +44,13 @@ android {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
     }
+    testOptions {
+        unitTests.all {
+            // Socket fixtures and synthetic 96/192 MiB payloads share a host JVM. Device
+            // memory limits are exercised separately with deterministic HeapState fixtures.
+            maxHeapSize = '1g'
+        }
+    }
 }
 
 dependencies {
