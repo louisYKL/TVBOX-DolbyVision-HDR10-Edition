@@ -8,6 +8,7 @@ import com.google.android.exoplayer2.C;
 import com.google.android.exoplayer2.Format;
 import com.google.android.exoplayer2.metadata.Metadata;
 import com.google.android.exoplayer2.video.ColorInfo;
+import com.google.android.exoplayer2.util.MimeTypes;
 import com.github.tvbox.osc.util.VideoColorMetadata;
 
 import java.util.Arrays;
@@ -101,7 +102,7 @@ final class SystemCodecHdrPolicy {
 
     /** Restore source-owned color fields lost by an extractor, without inventing mastering data. */
     static Format withSourceColorMetadata(Format format, @Nullable VideoColorMetadata source) {
-        if (source == null || format == null) {
+        if (source == null || format == null || !MimeTypes.isVideo(format.sampleMimeType)) {
             return format;
         }
         if (isExplicitSdr(format)) return format;
@@ -138,7 +139,8 @@ final class SystemCodecHdrPolicy {
 
     /** Restore DV signalling only when its real configuration supplied both profile and level. */
     static Format withSourceDolbyVision(Format format, @Nullable VideoColorMetadata source) {
-        if (source == null || source.dolbyVisionProfile <= 0 || source.dolbyVisionLevel <= 0
+        if (format == null || source == null
+                || source.dolbyVisionProfile <= 0 || source.dolbyVisionLevel <= 0
                 || isDolbyVision(format.sampleMimeType, format.codecs, null)) return format;
         String prefix;
         int profile = source.dolbyVisionProfile;
@@ -157,6 +159,7 @@ final class SystemCodecHdrPolicy {
 
     /** Only standardized compatible bases may be handed to an ordinary HEVC decoder. */
     static int dolbyVisionBaseTransfer(Format format, @Nullable VideoColorMetadata source) {
+        if (format == null || !isDolbyVisionVideo(format, true, source)) return -1;
         int profile = dolbyVisionProfile(format, source);
         if (profile == 7) return C.COLOR_TRANSFER_ST2084;
         if (profile == 9) return C.COLOR_TRANSFER_SDR;
@@ -205,6 +208,19 @@ final class SystemCodecHdrPolicy {
         return "video/hevc".equals(actualCodecMime)
                 && isDolbyVision(format.sampleMimeType, format.codecs, null)
                 && dolbyVisionBaseTransfer(format, source) >= 0;
+    }
+
+    static boolean isDolbyVisionVideo(Format format, boolean sourceDolbyVisionHint,
+                                      @Nullable VideoColorMetadata source) {
+        if (format == null || !MimeTypes.isVideo(format.sampleMimeType)) return false;
+        if (isDolbyVision(format.sampleMimeType, format.codecs, null)) return true;
+        if (!sourceDolbyVisionHint) return false;
+        int profile = dolbyVisionProfile(format, source);
+        // A filename/tag scan can find "dovi" without identifying the video track.
+        // Only an actual DV profile may change an ordinary HEVC/AVC decoder route.
+        return (MimeTypes.VIDEO_H265.equals(format.sampleMimeType)
+                && isHevcDolbyVisionProfile(profile))
+                || (MimeTypes.VIDEO_H264.equals(format.sampleMimeType) && profile == 9);
     }
 
     static boolean isHdr(@Nullable MediaFormat mediaFormat) {

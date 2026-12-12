@@ -5,15 +5,15 @@
 > A TVBox branch for Android TV, phones, and tablets, focused on hardware decoding, HDR, subtitles, and bounded streaming caches.
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.12"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.12-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.13"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.13-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Android%20TV%20%2F%20Android-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
   <img alt="HDR" src="https://img.shields.io/badge/HDR-HDR10%20%7C%20HDR10%2B%20%7C%20Dolby%20Vision-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
 </p>
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.12">Download 0.3.12</a> ·
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.13">Download 0.3.13</a> ·
   <a href="README.md">简体中文</a> ·
-  <a href="0.3.12/RELEASE_NOTES.md">Release notes</a>
+  <a href="0.3.13/RELEASE_NOTES.md">Release notes</a>
 </p>
 
 </div>
@@ -24,19 +24,20 @@ All three variants share playback code and buffering policy, with separate ABI b
 
 | Package | ABI | Devices |
 | --- | --- | --- |
-| [TVBox_v0.3.12_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.12/TVBox_v0.3.12_java32.apk) | `armeabi-v7a` | 32-bit Android TVs, smart screens, and boxes |
-| [TVBox_v0.3.12_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.12/TVBox_v0.3.12_java64.apk) | `arm64-v8a` | 64-bit phones, tablets, and boxes |
-| [TVBox_v0.3.12_hisense32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.12/TVBox_v0.3.12_hisense32.apk) | `armeabi-v7a` | Hisense 32-bit TVs |
+| [TVBox_v0.3.13_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.13/TVBox_v0.3.13_java32.apk) | `armeabi-v7a` | 32-bit Android TVs, smart screens, and boxes |
+| [TVBox_v0.3.13_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.13/TVBox_v0.3.13_java64.apk) | `arm64-v8a` | 64-bit phones, tablets, and boxes |
+| [TVBox_v0.3.13_hisense32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.13/TVBox_v0.3.13_hisense32.apk) | `armeabi-v7a` | Hisense 32-bit TVs |
 
-The version is `0.3.12` with `versionCode 30012`. Checksums accompany the release. Previous changes remain in the [changelog](CHANGELOG.md).
+The version is `0.3.13` with `versionCode 30013`. Checksums accompany the release. Previous changes remain in the [changelog](CHANGELOG.md).
 
-## Changes in 0.3.12
+## Changes in 0.3.13
 
-- Give adaptive audio/video segments independent HTTP sources, close the actual connection when cancelling prefetch, and bound header waits and retries.
-- Cancel old Range loading before releasing the player and render surface on stop, exit, and source switches. Remove pending retries from the old playback session.
-- Add batch C++ PCM downmixing with the existing output algorithm and Java fallback. Accept multichannel audio input for stereo output and report unavailable audio selections in error diagnostics.
+- Resolve decoder routes from actual video-track configuration and constrain Dolby Vision hints during track selection. Add C++ in-place compatible-base filtering with Java fallback.
+- Retain downloaded Range bytes across validated HTTP continuation. Reuse a small HLS connection pool to reduce connection overhead between adjacent segments.
+- Stop subtitle-clock and first-frame polling during pause. Park refill work when an unknown-length source has filled its cache.
+- Remove duplicate TV32 preflight extraction and expand diagnostics for video selection, codec initialization, and the first frame.
 
-See the [0.3.12 release notes](0.3.12/RELEASE_NOTES.md) for implementation and validation scope.
+All three release builds and local regression suites passed. The TV was switched off before final device verification of black-screen and prolonged-pause behavior. See the [0.3.13 release notes](0.3.13/RELEASE_NOTES.md) for implementation and validation scope.
 
 ## Preview
 

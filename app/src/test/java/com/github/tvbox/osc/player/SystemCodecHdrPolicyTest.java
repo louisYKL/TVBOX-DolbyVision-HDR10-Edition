@@ -18,6 +18,29 @@ import static org.junit.Assert.assertTrue;
 
 public class SystemCodecHdrPolicyTest {
     @Test
+    public void dolbyVisionSourceCannotClaimAudioSubtitlesOrUnrelatedVideoCodecs() {
+        VideoColorMetadata source = new VideoColorMetadata(C.COLOR_TRANSFER_ST2084,
+                C.COLOR_SPACE_BT2020, C.COLOR_RANGE_LIMITED, new byte[25], 8, 6, 1);
+        for (String mime : new String[]{"audio/eac3", "audio/ac3", "audio/mp4a-latm",
+                "audio/vnd.dts.hd", "application/pgs", "application/x-subrip", "text/vtt"}) {
+            Format track = new Format.Builder().setSampleMimeType(mime).build();
+            assertFalse(SystemCodecHdrPolicy.isDolbyVisionVideo(track, true, source));
+            assertSame(track, SystemCodecHdrPolicy.withSourceColorMetadata(track, source));
+            assertSame(track, SystemCodecHdrPolicy.withSourceDolbyVision(track, source));
+            assertNull(SystemCodecHdrPolicy.dolbyVisionBaseLayerFormat(track, source));
+        }
+        Format av1 = new Format.Builder().setSampleMimeType("video/av01").build();
+        assertFalse(SystemCodecHdrPolicy.isDolbyVisionVideo(av1, true, source));
+        assertNull(SystemCodecHdrPolicy.dolbyVisionBaseLayerFormat(av1, source));
+        assertTrue(SystemCodecHdrPolicy.isDolbyVisionVideo(
+                new Format.Builder().setSampleMimeType("video/hevc").build(), true, source));
+        assertTrue(SystemCodecHdrPolicy.isDolbyVisionVideo(dv("dvhe.08.06"), false, source));
+        Format avc = new Format.Builder().setSampleMimeType("video/avc").build();
+        assertFalse(SystemCodecHdrPolicy.isDolbyVisionVideo(avc, true, source));
+        assertNull(SystemCodecHdrPolicy.dolbyVisionBaseLayerFormat(avc, source));
+    }
+
+    @Test
     public void main10CodecProfileAloneDoesNotPromoteSdr() {
         assertFalse(SystemCodecHdrPolicy.isHdr(
                 "video/hevc", "hvc1.2.4.L153.B0", null, ""));
@@ -320,6 +343,20 @@ public class SystemCodecHdrPolicyTest {
     private static Format dv(String codecs) {
         return new Format.Builder().setSampleMimeType("video/dolby-vision")
                 .setCodecs(codecs).build();
+    }
+
+    @Test
+    public void weakDvMarkerCannotRejectAnOrdinaryHevcTrack() {
+        Format hevc = new Format.Builder().setSampleMimeType("video/hevc")
+                .setCodecs("hvc1.2.4.L153.B0").build();
+        assertFalse(SystemCodecHdrPolicy.isDolbyVisionVideo(hevc, true,
+                VideoColorMetadata.EMPTY));
+        assertSame(hevc, SystemCodecHdrPolicy.withSourceDolbyVision(hevc,
+                VideoColorMetadata.EMPTY));
+        assertTrue(SystemCodecHdrPolicy.isDolbyVisionVideo(hevc, true,
+                new VideoColorMetadata(-1, -1, -1, null, 7, 6, 1)));
+        assertTrue(SystemCodecHdrPolicy.isDolbyVisionVideo(dv("dvhe.05.06"), true,
+                VideoColorMetadata.EMPTY));
     }
 
 }

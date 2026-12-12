@@ -6,6 +6,7 @@ import org.junit.Test;
 
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.lang.reflect.Constructor;
@@ -17,6 +18,8 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.NavigableMap;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -40,6 +43,38 @@ public class HttpRangeMediaDataSourceTest {
 
     private ServerSocket serverSocket;
     private ExecutorService serverExecutor;
+
+    @Test
+    public void fullUnknownLengthCacheDoesNotResubmitPausedFillWorkers() throws Exception {
+        HttpRangeMediaDataSource source = new HttpRangeMediaDataSource(
+                "http://127.0.0.1:" + serverSocket.getLocalPort() + "/video", null);
+        ExecutorService fills = Executors.newSingleThreadExecutor();
+        Field executor = HttpRangeMediaDataSource.class.getDeclaredField("prefetchExecutor");
+        executor.setAccessible(true);
+        executor.set(source, fills);
+        try {
+            setLongField(source, "cacheLimitBytes", 4096L);
+            setLongField(source, "prefetchWindowSize", 1024L);
+            setLongField(source, "playbackAnchorPosition", 1L);
+            setBooleanField(source, "startupBufferGateSatisfied", true);
+            setBooleanField(source, "hasLoadedWindow", true);
+            setBooleanField(source, "prefetchEnabled", true);
+            installSmallWindows(source, new long[][]{{0L, 4095L}}, -1L);
+            Method schedule = HttpRangeMediaDataSource.class.getDeclaredMethod(
+                    "scheduleFillAheadLocked", long.class);
+            schedule.setAccessible(true);
+            Field future = HttpRangeMediaDataSource.class.getDeclaredField("prefetchFuture");
+            future.setAccessible(true);
+            synchronized (source) {
+                schedule.invoke(source, 1L);
+                assertEquals("a full unknown-length cache must sleep until a read", null,
+                        future.get(source));
+            }
+        } finally {
+            source.close();
+            fills.shutdownNow();
+        }
+    }
 
     @Before
     public void setUp() throws IOException {
@@ -263,6 +298,324 @@ public class HttpRangeMediaDataSourceTest {
                 "https://media.example.com/video.mkv", 8_388_608L, 1_048_576L));
         assertFalse(HttpRangeMediaDataSource.shouldTreatUnknown416AsEof(
                 "http://127.0.0.1:6677/proxy/play/disk/movie.mkv", 0L, 0L));
+    }
+
+    @Test
+    public void interruptedBodiesResumeAtExactCursorAcrossSegmentsBeforeCommit() throws Exception {
+        int length = ADVERTISED_LENGTH;
+        int firstPrefix = HttpRangeMediaDataSource.ReadResult.SEGMENT_BYTES + 17;
+        int secondPrefix = 4096;
+        byte[] expected = new byte[length];
+        for (int index = 0; index < length; index++) {
+            expected[index] = (byte) (index * 31);
+        }
+        CountDownLatch continuationOpened = new CountDownLatch(1);
+        CountDownLatch releaseContinuation = new CountDownLatch(1);
+        AtomicInteger received = new AtomicInteger();
+        Future<?> server = serverExecutor.submit(() -> {
+            try {
+                int cursor = 0;
+                for (int attempt = 0; attempt < 3; attempt++) {
+                    try (Socket socket = serverSocket.accept()) {
+                        Map<String, String> request = readRequestHeaders(socket);
+                        assertTrue(request.get("range").startsWith("bytes=" + cursor + "-"));
+                        if (attempt > 0) {
+                            assertEquals("bytes=" + cursor + "-" + (length - 1), request.get("range"));
+                            assertEquals("\"entity-one\"", request.get("if-range"));
+                        }
+                        if (attempt == 1) {
+                            continuationOpened.countDown();
+                            assertTrue(releaseContinuation.await(5, TimeUnit.SECONDS));
+                        }
+                        int delivered = attempt == 0 ? firstPrefix
+                                : attempt == 1 ? secondPrefix : length - cursor;
+                        writeRangeResponse(socket, "bytes " + cursor + "-" + (length - 1)
+                                        + "/" + length, length - cursor,
+                                "ETag: \"entity-one\"\r\n", expected, cursor, delivered);
+                        cursor += delivered;
+                    }
+                }
+            } catch (IOException | InterruptedException error) {
+                throw new AssertionError(error);
+            }
+        });
+        HttpRangeMediaDataSource source = HttpRangeMediaDataSource.createForSystemStreamingPlayback(
+                "http://127.0.0.1:" + serverSocket.getLocalPort() + "/video", null,
+                received::addAndGet);
+        ExecutorService reader = Executors.newSingleThreadExecutor();
+        byte[] actual = new byte[length];
+        try {
+            Future<Integer> read = reader.submit(() -> source.readAt(0L, actual, 0, actual.length));
+            assertTrue(continuationOpened.await(5, TimeUnit.SECONDS));
+            assertFalse("an interrupted prefix must stay unpublished", read.isDone());
+            assertEquals(0L, source.getCachedBytes());
+            RawRangeCacheBudget.Account budget = rangeBudget(source);
+            assertTrue(budget.chargedBytes() >= length);
+            long reservation = budget.chargedBytes();
+            releaseContinuation.countDown();
+            assertEquals(length, (int) read.get(5, TimeUnit.SECONDS));
+            assertArrayEquals(expected, actual);
+            assertEquals("exact cursor recovery must not redownload the prefix", length, received.get());
+            assertTrue("recovery must retain one bounded allocation",
+                    budget.chargedBytes() <= reservation);
+            server.get(5, TimeUnit.SECONDS);
+        } finally {
+            releaseContinuation.countDown();
+            source.close();
+            reader.shutdownNow();
+        }
+        assertEquals(0L, rangeBudget(source).chargedBytes());
+    }
+
+    @Test
+    public void continuationRejectsWrongBoundariesAndLengthBeforeReusingPrefix() throws Exception {
+        assertRejectedContinuation("bytes 9-31/32", 24, "ETag: \"one\"\r\n");
+        assertRejectedContinuation("bytes 8-30/32", 24, "ETag: \"one\"\r\n");
+        assertRejectedContinuation("bytes 8-32/33", 24, "ETag: \"one\"\r\n");
+        assertRejectedContinuation("bytes 8-31/32", 23, "ETag: \"one\"\r\n");
+        assertRejectedContinuation("bytes 8-31/32", 25, "ETag: \"one\"\r\n");
+    }
+
+    @Test
+    public void continuationRejectsChangedTotalOrValidatorBeforeReusingPrefix() throws Exception {
+        assertRejectedContinuation("bytes 8-31/64", 24, "ETag: \"one\"\r\n");
+        assertRejectedContinuation("bytes 8-31/*", 24, "ETag: \"one\"\r\n");
+        assertRejectedContinuation("bytes 8-31/32", 24, "ETag: \"two\"\r\n");
+        assertRejectedContinuation("bytes 8-31/32", 24, "");
+        assertRejectedContinuation("bytes 8-31/32", 24,
+                "ETag: \"one\"\r\nContent-Encoding: gzip\r\n");
+    }
+
+    @Test
+    public void weakEtagContinuationUsesLastModifiedIfRange() throws Exception {
+        String modified = "Wed, 09 Dec 2026 12:00:00 GMT";
+        Future<?> server = serverExecutor.submit(() -> {
+            try {
+                for (int cursor : new int[]{0, 8}) {
+                    try (Socket socket = serverSocket.accept()) {
+                        Map<String, String> headers = readRequestHeaders(socket);
+                        if (cursor > 0) {
+                            assertEquals("bytes=8-31", headers.get("range"));
+                            assertEquals(modified, headers.get("if-range"));
+                        }
+                        writeRangeResponse(socket, "bytes " + cursor + "-31/32", 32 - cursor,
+                                "ETag: W/\"one\"\r\nLast-Modified: " + modified + "\r\n",
+                                filledBytes(cursor == 0 ? 8 : 24, (byte) 0x41), 0,
+                                cursor == 0 ? 8 : 24);
+                    }
+                }
+            } catch (IOException error) {
+                throw new AssertionError(error);
+            }
+        });
+        HttpRangeMediaDataSource source = new HttpRangeMediaDataSource(
+                "http://127.0.0.1:" + serverSocket.getLocalPort() + "/video", null);
+        try {
+            byte[] actual = new byte[32];
+            assertEquals(32, source.readAt(0L, actual, 0, actual.length));
+            assertArrayEquals(filledBytes(32, (byte) 0x41), actual);
+            server.get(5, TimeUnit.SECONDS);
+        } finally {
+            source.close();
+        }
+    }
+
+    @Test
+    public void cleanShortContinuationAfterTransportFailureDoesNotCommitLoopbackPrefix() throws Exception {
+        Future<?> server = serverExecutor.submit(() -> {
+            try {
+                int cursor = 1024;
+                for (int attempt = 0; attempt < 3; attempt++) {
+                    try (Socket socket = serverSocket.accept()) {
+                        assertTrue(readRangeHeader(socket).startsWith("bytes=" + cursor + "-"));
+                        if (attempt == 1) {
+                            writeChunkedResponse(socket.getOutputStream(),
+                                    "bytes " + (cursor + 8) + "-2047/2048", 2048,
+                                    filledBytes(16, (byte) 0x42));
+                            cursor += 16;
+                        } else {
+                            int delivered = attempt == 0 ? 64 : 2048 - cursor;
+                            writeRangeResponse(socket, "bytes " + (cursor + 8) + "-2047/2048",
+                                    2048 - cursor, "", filledBytes(delivered, (byte) 0x41),
+                                    0, delivered);
+                            cursor += delivered;
+                        }
+                    }
+                }
+            } catch (IOException error) {
+                throw new AssertionError(error);
+            }
+        });
+        HttpRangeMediaDataSource source = HttpRangeMediaDataSource.createForSystemStreamingPlayback(
+                "http://127.0.0.1:" + serverSocket.getLocalPort() + "/proxy/play/video", null);
+        try {
+            byte[] actual = new byte[1024];
+            assertEquals("a transport-failed window must be complete before publication", 1024,
+                    source.readAt(1024L, actual, 0, actual.length));
+            assertEquals(0x42, actual[64]);
+            assertEquals(0x41, actual[80]);
+            server.get(5, TimeUnit.SECONDS);
+        } finally {
+            source.close();
+        }
+    }
+
+    @Test
+    public void closeCancelsResumedBodyAndReleasesUncommittedReservation() throws Exception {
+        CountDownLatch resumedBodyOpened = new CountDownLatch(1);
+        CountDownLatch resumedBodyCancelled = new CountDownLatch(1);
+        Future<?> server = serverExecutor.submit(() -> {
+            try {
+                try (Socket first = serverSocket.accept()) {
+                    readRangeHeader(first);
+                    writeRangeResponse(first, "bytes 0-31/32", 32, "", new byte[8], 0, 8);
+                }
+                try (Socket second = serverSocket.accept()) {
+                    assertEquals("bytes=8-31", readRangeHeader(second));
+                    writeRangeResponse(second, "bytes 8-31/32", 24, "", new byte[1], 0, 1);
+                    resumedBodyOpened.countDown();
+                    second.setSoTimeout(3000);
+                    assertEquals(-1, second.getInputStream().read());
+                    resumedBodyCancelled.countDown();
+                }
+            } catch (IOException error) {
+                throw new AssertionError(error);
+            }
+        });
+        HttpRangeMediaDataSource source = HttpRangeMediaDataSource.createForSystemStreamingPlayback(
+                "http://127.0.0.1:" + serverSocket.getLocalPort() + "/video", null);
+        ExecutorService reader = Executors.newSingleThreadExecutor();
+        try {
+            Future<Integer> read = reader.submit(() -> readFirstBytes(source));
+            assertTrue(resumedBodyOpened.await(5, TimeUnit.SECONDS));
+            assertEquals(0L, source.getCachedBytes());
+            source.close();
+            try {
+                read.get(3, TimeUnit.SECONDS);
+                fail("close must abort the resumed body");
+            } catch (java.util.concurrent.ExecutionException expected) {
+                assertTrue(expected.getCause() instanceof IOException);
+            }
+            assertTrue(resumedBodyCancelled.await(3, TimeUnit.SECONDS));
+            assertEquals(0L, rangeBudget(source).chargedBytes());
+            assertEquals(0L, source.getCachedBytes());
+            server.get(3, TimeUnit.SECONDS);
+        } finally {
+            source.close();
+            reader.shutdownNow();
+        }
+    }
+
+    @Test
+    public void zeroByteBulkReadFallsBackToSingleByteWithoutSpinning() throws Exception {
+        byte[] expected = new byte[]{0x31, 0x32, 0x33, 0x34};
+        InputStream stream = new java.io.ByteArrayInputStream(expected) {
+            @Override
+            public int read(byte[] bytes, int offset, int count) {
+                return 0;
+            }
+        };
+        try (HttpRangeMediaDataSource.ReadResult result =
+                     HttpRangeMediaDataSource.readUpTo(stream, expected.length, null)) {
+            assertEquals(expected.length, result.length);
+            assertArrayEquals(expected, result.data);
+        }
+        okio.Buffer data = new okio.Buffer().write(expected);
+        okio.BufferedSource zeroBulkSource = (okio.BufferedSource) java.lang.reflect.Proxy.newProxyInstance(
+                okio.BufferedSource.class.getClassLoader(), new Class<?>[]{okio.BufferedSource.class},
+                (proxy, method, arguments) -> {
+                    if (method.getName().equals("read") && arguments.length == 3) {
+                        return 0;
+                    }
+                    return method.invoke(data, arguments);
+                });
+        Class<?> bufferClass = Class.forName(
+                "xyz.doikki.videoplayer.player.HttpRangeMediaDataSource$RangeBodyBuffer");
+        Constructor<?> constructor = bufferClass.getDeclaredConstructor(int.class);
+        constructor.setAccessible(true);
+        Method read = bufferClass.getDeclaredMethod("read", okio.BufferedSource.class);
+        read.setAccessible(true);
+        Method finish = bufferClass.getDeclaredMethod("finish");
+        finish.setAccessible(true);
+        try (AutoCloseable buffer = (AutoCloseable) constructor.newInstance(expected.length)) {
+            for (int index = 0; index < expected.length; index++) {
+                assertEquals(1, read.invoke(buffer, zeroBulkSource));
+            }
+            try (HttpRangeMediaDataSource.ReadResult result =
+                         (HttpRangeMediaDataSource.ReadResult) finish.invoke(buffer)) {
+                assertEquals(expected.length, result.length);
+                assertArrayEquals(expected, result.data);
+            }
+        }
+    }
+
+    private void assertRejectedContinuation(String range, int bodyLength, String validators) throws Exception {
+        Future<?> server = serverExecutor.submit(() -> {
+            try {
+                try (Socket first = serverSocket.accept()) {
+                    readRangeHeader(first);
+                    writeRangeResponse(first, "bytes 0-31/32", 32, "ETag: \"one\"\r\n",
+                            filledBytes(8, (byte) 0x41), 0, 8);
+                }
+                try (Socket second = serverSocket.accept()) {
+                    Map<String, String> request = readRequestHeaders(second);
+                    assertEquals("bytes=8-31", request.get("range"));
+                    assertEquals("\"one\"", request.get("if-range"));
+                    writeRangeResponse(second, range, bodyLength, validators,
+                            filledBytes(bodyLength, (byte) 0x43), 0, bodyLength);
+                }
+                try (Socket third = serverSocket.accept()) {
+                    assertTrue("invalid continuation must discard the retained prefix",
+                            readRangeHeader(third).startsWith("bytes=0-"));
+                    writeRangeResponse(third, "bytes 0-31/32", 32, "ETag: \"two\"\r\n",
+                            filledBytes(32, (byte) 0x52), 0, 32);
+                }
+            } catch (IOException error) {
+                throw new AssertionError(error);
+            }
+        });
+        HttpRangeMediaDataSource source = HttpRangeMediaDataSource.createForSystemStreamingPlayback(
+                "http://127.0.0.1:" + serverSocket.getLocalPort() + "/video", null);
+        try {
+            byte[] actual = new byte[32];
+            assertEquals(32, source.readAt(0L, actual, 0, actual.length));
+            assertArrayEquals("invalid continuation bytes must never reach the cache",
+                    filledBytes(32, (byte) 0x52), actual);
+            server.get(5, TimeUnit.SECONDS);
+        } finally {
+            source.close();
+        }
+    }
+
+    private RawRangeCacheBudget.Account rangeBudget(HttpRangeMediaDataSource source) throws Exception {
+        Field field = HttpRangeMediaDataSource.class.getDeclaredField("rawBudget");
+        field.setAccessible(true);
+        return (RawRangeCacheBudget.Account) field.get(source);
+    }
+
+    private void writeRangeResponse(Socket socket, String range, int contentLength, String headers,
+                                    byte[] data, int offset, int length) throws IOException {
+        OutputStream output = socket.getOutputStream();
+        output.write(("HTTP/1.1 206 Partial Content\r\nContent-Range: " + range + "\r\n"
+                + "Content-Length: " + contentLength + "\r\n" + headers
+                + "Connection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+        output.write(data, offset, length);
+        output.flush();
+    }
+
+    private Map<String, String> readRequestHeaders(Socket socket) throws IOException {
+        socket.setSoTimeout(5_000);
+        BufferedReader reader = new BufferedReader(new InputStreamReader(
+                socket.getInputStream(), StandardCharsets.US_ASCII));
+        Map<String, String> headers = new HashMap<>();
+        for (String line = reader.readLine(); line != null && !line.isEmpty(); line = reader.readLine()) {
+            int separator = line.indexOf(':');
+            if (separator > 0) {
+                headers.put(line.substring(0, separator).toLowerCase(java.util.Locale.US),
+                        line.substring(separator + 1).trim());
+            }
+        }
+        return headers;
     }
 
     @Test

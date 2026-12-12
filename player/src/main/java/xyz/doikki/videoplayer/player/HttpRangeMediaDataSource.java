@@ -2423,6 +2423,13 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                 || prefetchFuture != null && !prefetchFuture.isDone()) {
             return;
         }
+        long anchor = resolvePrefetchAnchorLocked(0L);
+        // Unknown-length sources use this path on every fill. At a full cache a
+        // worker would immediately return, then its finally block submit another
+        // worker forever, including while paused. Wait for a read to free space.
+        if (!makeCapacityForNextWindowLocked(anchor, prefetchWindowSize)) {
+            return;
+        }
         final long prefetchId = ++nextPrefetchId;
         activePrefetchId = prefetchId;
         final long initialStart = playbackAnchorPosition >= 0L
@@ -2836,8 +2843,9 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
 
                         ReadResult payload = null;
                         try {
-                            payload = readRangeBody(response.body().source(), skipBytes,
-                                    bytesToRead, start, prefetchId);
+                            payload = readRangeBody(response, skipBytes,
+                                    bytesToRead, start, prefetchId, resolvedTotalSize,
+                                    recoveryStartedAtNanos);
                             byte[] prefix = loopbackProxy && start > 0L
                                     ? payload.prefix() : null;
                             if (isCorruptLoopbackPayload(url, start, prefix,
@@ -3071,6 +3079,11 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
 
     private Response openRangeResponse(long start, long end, long prefetchId,
                                        long recoveryStartedAtNanos) throws IOException {
+        return openRangeResponse(start, end, prefetchId, recoveryStartedAtNanos, null);
+    }
+
+    private Response openRangeResponse(long start, long end, long prefetchId,
+                                       long recoveryStartedAtNanos, Response previous) throws IOException {
         int attempt = 0;
         while (true) {
             attempt++;
@@ -3093,6 +3106,7 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                 // readUpTo below still limits the bytes committed to this foreground window.
                 boolean unknownLengthLoopbackSeek = isLoopbackProxyPlayUrl(url)
                         && wireStart > 0L
+                        && previous == null
                         && getKnownTotalSizeSnapshot() < 0L;
                 long wireEnd = unknownLengthLoopbackSeek
                         ? -1L : resolveLoopbackWireEnd(url, end);
@@ -3104,6 +3118,16 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                             && entry.getValue() != null
                             && !isManagedRequestHeader(entry.getKey())) {
                         builder.header(entry.getKey(), entry.getValue());
+                    }
+                }
+                if (previous != null) {
+                    builder.removeHeader("If-Range");
+                    String validator = previous.header("ETag");
+                    if (validator == null || validator.startsWith("W/")) {
+                        validator = previous.header("Last-Modified");
+                    }
+                    if (validator != null) {
+                        builder.header("If-Range", validator);
                     }
                 }
                 call = clientForRange().newCall(builder.build());
@@ -3425,54 +3449,169 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
         return lower.contains("dalvik") || lower.contains("art");
     }
 
-    private ReadResult readRangeBody(BufferedSource source, long skipBytes, long maxBytes,
-                                     long start, long prefetchId) throws IOException {
+    private ReadResult readRangeBody(Response initial, long skipBytes, long maxBytes,
+                                     long start, long prefetchId, long total,
+                                     long recoveryStartedAtNanos) throws IOException {
+        if (maxBytes <= 0L || maxBytes > Integer.MAX_VALUE || start < 0L
+                || start > Long.MAX_VALUE - (maxBytes - 1L)) {
+            throw new IOException("Invalid Range buffer size " + maxBytes);
+        }
         beginInFlightRange(start, prefetchId);
-        try {
-            if (skipBytes > 0L) {
-                source.skip(skipBytes);
-            }
-            if (maxBytes > ReadResult.SEGMENT_BYTES && maxBytes <= Integer.MAX_VALUE) {
-                ReadResult payload = readNativePayload(source, (int) maxBytes);
-                if (payload != null) {
-                    return payload;
+        Response resumed = null;
+        Response current = initial;
+        int attempts = 0;
+        long expectedTotal = total;
+        long end = start + maxBytes - 1L;
+        try (RangeBodyBuffer buffer = new RangeBodyBuffer((int) maxBytes)) {
+            initial.body().source().skip(skipBytes);
+            while (buffer.length < maxBytes) {
+                if (isRangeRequestCancelled(prefetchId)) {
+                    throw new IOException("Range body cancelled");
+                }
+                try {
+                    int read = buffer.read(current.body().source());
+                    if (read < 0) {
+                        if (attempts > 0) {
+                            throw new IOException("Range continuation ended before " + end);
+                        }
+                        break;
+                    }
+                    if (read > 0) {
+                        recordPayloadBytes(read);
+                    }
+                } catch (IOException interruptedBody) {
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(
+                            System.nanoTime() - recoveryStartedAtNanos);
+                    if (buffer.length == 0 || isRangeRequestCancelled(prefetchId)
+                            || !RangePayloadRetryPolicy.shouldRetry(++attempts, elapsedMs,
+                            prefetchId >= 0L)) {
+                        throw interruptedBody;
+                    }
+                    // Retain the uncommitted bytes in the same reserved allocation. The cache
+                    // sees a complete window only after all recovered bytes pass validation.
+                    current.close();
+                    clearRangeCall(prefetchId);
+                    long cursor = start + buffer.length;
+                    logError("echo-range-source body-resume attempt=" + attempts
+                            + " start=" + start + " cursor=" + cursor + " end=" + end
+                            + " retained=" + buffer.length + " elapsedMs=" + elapsedMs
+                            + " cause=" + interruptedBody.getClass().getSimpleName());
+                    waitForPayloadRetry(attempts, prefetchId);
+                    resumed = openRangeResponse(cursor, end, prefetchId,
+                            recoveryStartedAtNanos, current);
+                    ContentRangeInfo range = ContentRangeInfo.parse(resumed.header("Content-Range"));
+                    boolean exact = range != null && range.start == cursor && range.end == end;
+                    boolean shifted = isLoopbackShiftedRangeHeader(url, range, cursor, end);
+                    boolean shiftedEnd = shifted && (range.end == end
+                            || range.end == end - LOOPBACK_MALFORMED_RANGE_HEADER_SHIFT_BYTES
+                            || (end <= Long.MAX_VALUE - LOOPBACK_MALFORMED_RANGE_HEADER_SHIFT_BYTES
+                            && range.end == end + LOOPBACK_MALFORMED_RANGE_HEADER_SHIFT_BYTES));
+                    long bodyLength = resumed.body() == null ? -1L : resumed.body().contentLength();
+                    if (resumed.code() != 206 || resumed.body() == null || (!exact && !shiftedEnd)
+                            || (expectedTotal > 0L && range.total != expectedTotal)
+                            || (range.total != -1L && range.total <= end)
+                            || (bodyLength >= 0L && bodyLength != end - cursor + 1L)
+                            || !isIdentityResponse(initial) || !isIdentityResponse(resumed)
+                            || !sameResponseValidator(initial, resumed, "ETag")
+                            || !sameResponseValidator(initial, resumed, "Last-Modified")
+                            || !sameResponseValidator(current, resumed, "ETag")
+                            || !sameResponseValidator(current, resumed, "Last-Modified")) {
+                        throw new IOException("Range continuation entity mismatch at " + cursor,
+                                interruptedBody);
+                    }
+                    if (range.total > 0L) {
+                        expectedTotal = range.total;
+                    }
+                    current = resumed;
                 }
             }
-            return readUpTo(source.inputStream(), maxBytes, this);
+            if (isRangeRequestCancelled(prefetchId)) {
+                throw new IOException("Range body cancelled before commit");
+            }
+            return buffer.finish();
         } finally {
+            if (resumed != null) {
+                resumed.close();
+            }
             endInFlightRange(start, prefetchId);
         }
     }
 
-    private ReadResult readNativePayload(BufferedSource source, int maxBytes) throws IOException {
-        NativeRangeBuffer storage = NativeRangeBuffer.allocate(maxBytes);
-        if (storage == null) {
-            return null;
+    private static boolean isIdentityResponse(Response response) {
+        String encoding = response.header("Content-Encoding");
+        return encoding == null || "identity".equalsIgnoreCase(encoding);
+    }
+
+    private static boolean sameResponseValidator(Response initial, Response resumed, String name) {
+        String validator = initial.header(name);
+        return validator == null || validator.equals(resumed.header(name));
+    }
+
+    /** One reserved payload allocation, retained across a validated HTTP continuation. */
+    private static final class RangeBodyBuffer implements AutoCloseable {
+        private NativeRangeBuffer storage;
+        private final ByteBuffer nativeTarget;
+        private final byte[][] segments;
+        private final int capacity;
+        private int length;
+
+        RangeBodyBuffer(int capacity) {
+            this.capacity = capacity;
+            storage = capacity > ReadResult.SEGMENT_BYTES
+                    ? NativeRangeBuffer.allocate(capacity) : null;
+            nativeTarget = storage == null ? null : storage.writableBuffer();
+            segments = storage == null ? new byte[(capacity - 1) / ReadResult.SEGMENT_BYTES + 1][]
+                    : null;
         }
-        try {
-            ByteBuffer target = storage.writableBuffer();
-            while (target.hasRemaining()) {
-                int read = source.read(target);
-                if (read < 0) {
-                    break;
-                }
-                if (read == 0) {
+
+        int read(BufferedSource source) throws IOException {
+            int count;
+            if (nativeTarget != null) {
+                count = source.read(nativeTarget);
+                if (count == 0) {
                     if (source.exhausted()) {
-                        break;
+                        return -1;
                     }
-                    target.put(source.readByte());
-                    read = 1;
+                    nativeTarget.put(source.readByte());
+                    count = 1;
                 }
-                recordPayloadBytes(read);
+            } else {
+                int index = length / ReadResult.SEGMENT_BYTES;
+                int offset = length % ReadResult.SEGMENT_BYTES;
+                if (segments[index] == null) {
+                    segments[index] = new byte[Math.min(ReadResult.SEGMENT_BYTES,
+                            capacity - length)];
+                }
+                count = source.read(segments[index], offset, segments[index].length - offset);
+                if (count == 0) {
+                    if (source.exhausted()) {
+                        return -1;
+                    }
+                    segments[index][offset] = source.readByte();
+                    count = 1;
+                }
             }
-            int length = target.position();
+            if (count > 0) {
+                length += count;
+            }
+            return count;
+        }
+
+        ReadResult finish() {
             if (length == 0) {
                 return new ReadResult(new byte[0], 0);
             }
-            ReadResult result = new ReadResult(storage, length);
-            storage = null; // The validated response or retry now owns the allocation.
-            return result;
-        } finally {
+            if (storage != null) {
+                ReadResult result = new ReadResult(storage, length);
+                storage = null;
+                return result;
+            }
+            int count = (length - 1) / ReadResult.SEGMENT_BYTES + 1;
+            return new ReadResult(Arrays.copyOf(segments, count), length);
+        }
+
+        @Override
+        public void close() {
             if (storage != null) {
                 storage.close();
             }
@@ -3596,6 +3735,14 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
             }
             if (read < 0) {
                 break;
+            }
+            if (read == 0) {
+                int value = stream.read();
+                if (value < 0) {
+                    break;
+                }
+                buffer[total] = (byte) value;
+                read = 1;
             }
             if (read > 0 && owner != null) {
                 owner.recordPayloadBytes(read);

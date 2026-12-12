@@ -103,7 +103,9 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
                 return;
             }
             refreshSubtitleClock();
-            mainHandler.postDelayed(this, 100L);
+            if (player.isPlaying()) {
+                mainHandler.postDelayed(this, 100L);
+            }
         }
     };
     private final LinkedHashMap<Integer, TrackSelectionTarget> audioTargets = new LinkedHashMap<>();
@@ -225,6 +227,7 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
     private DefaultMediaSourceFactory streamingSourceFactory;
     private Runnable pendingSourceRetry;
     private boolean missingAudioReported;
+    private boolean missingVideoReported;
 
     public SystemCodecPlayer(Context context) {
         appContext = context.getApplicationContext();
@@ -390,8 +393,15 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
 
             @Override
             public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
-                // Output intent is applied by applyPlayIntent using the same byte evidence as
-                // LoadControl. Never derive readiness from this asynchronous notification.
+                if (Looper.myLooper() != Looper.getMainLooper()) {
+                    mainHandler.post(() -> onPlayWhenReadyChanged(playWhenReady, reason));
+                    return;
+                }
+                if (!playWhenReady) {
+                    mainHandler.removeCallbacks(subtitleClockPoll);
+                    mainHandler.removeCallbacks(renderingStartPoll);
+                    refreshSubtitleClock();
+                }
             }
 
             @Override
@@ -417,6 +427,9 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
                     mainHandler.post(() -> onIsPlayingChanged(isPlaying));
                     return;
                 }
+                mainHandler.removeCallbacks(subtitleClockPoll);
+                refreshSubtitleClock();
+                if (isPlaying && !released) mainHandler.post(subtitleClockPoll);
                 updateBufferedToEndSnapshot();
                 logPlaybackState("is-playing=" + isPlaying,
                         player == null ? Player.STATE_IDLE : player.getPlaybackState());
@@ -605,6 +618,9 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
     public void pause() {
         startRequested = false;
         mainHandler.removeCallbacks(bufferStallPoll);
+        mainHandler.removeCallbacks(renderingStartPoll);
+        mainHandler.removeCallbacks(subtitleClockPoll);
+        refreshSubtitleClock();
         if (player != null && !released) {
             player.setPlayWhenReady(false);
         }
@@ -1197,6 +1213,7 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
         boolean hasVideoTrack = false;
         boolean hasMp3Track = false;
         StringBuilder audioSupport = new StringBuilder();
+        StringBuilder videoSupport = new StringBuilder();
         if (tracks != null) {
             int audioId = 0;
             int subtitleId = 1000;
@@ -1207,6 +1224,13 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
                 for (int i = 0; i < mediaGroup.length; i++) {
                     Format format = mediaGroup.getFormat(i);
                     boolean selected = group.isTrackSelected(i);
+                    if (trackType == C.TRACK_TYPE_VIDEO) {
+                        videoSupport.append(" {mime=").append(format.sampleMimeType)
+                                .append(" codecs=").append(format.codecs)
+                                .append(" size=").append(format.width).append('x').append(format.height)
+                                .append(" color=").append(format.colorInfo)
+                                .append(" support=").append(group.getTrackSupport(i)).append('}');
+                    }
                     if (trackType == C.TRACK_TYPE_AUDIO) {
                         audioSupport.append(" mime=").append(format.sampleMimeType)
                                 .append(" channels=").append(format.channelCount)
@@ -1234,6 +1258,14 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
             log("echo-system-codec audio-selection-error ffmpeg=" + FfmpegLibrary.isAvailable()
                     + " audioTracks=" + audioTargets.size()
                     + audioSupport);
+        }
+        if (hasVideoTrack && !selectedVideoTrackPresent && !missingVideoReported) {
+            missingVideoReported = true;
+            log("echo-system-codec video-selection-error dvHint=" + sourceDolbyVisionHint
+                    + " nativeDv=" + sourceNativeDolbyVisionAllowed
+                    + " profile=" + sourceColorMetadata.dolbyVisionProfile
+                    + " compatibility=" + sourceColorMetadata.dolbyVisionCompatibilityId
+                    + videoSupport);
         }
         if (!hasVideoTrack && hasMp3Track && loopbackRangeFactory != null && loadControl != null) {
             loopbackRangeFactory.onMp3OnlySourceResolved();
@@ -1514,6 +1546,7 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
     private void resetPlaybackFlags() {
         cancelPendingSourceRetry();
         missingAudioReported = false;
+        missingVideoReported = false;
         playbackErrorMessage = null;
         nativeDolbyVisionCodecActive = false;
         videoCodecInitialized = false;
@@ -1676,7 +1709,11 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
                 + " heapUsedBytes=" + (Runtime.getRuntime().totalMemory()
                     - Runtime.getRuntime().freeMemory())
                 + " speed=" + getTcpSpeed()
-                + " video=" + (video == null ? "none" : video.width + "x" + video.height
+                + " selectedVideo=" + selectedVideoTrackPresent
+                + " firstFrame=" + firstFrameRendered
+                + " videoCodecInitialized=" + videoCodecInitialized
+                + " video=" + (video == null ? "none" : video.sampleMimeType + "/" + video.codecs
+                    + "/" + video.width + "x" + video.height
                     + "/" + video.frameRate + "/avg=" + video.averageBitrate)
                 + " audio=" + (audio == null ? "none" : audio.sampleMimeType
                     + "/channels=" + audio.channelCount + "/rate=" + audio.sampleRate)
@@ -2078,6 +2115,11 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
 
     /** Like resetPlaybackFlags but preserves the source-retry counter across a retry prepare. */
     private void resetPlaybackFlagsForRetry() {
+        missingVideoReported = false;
+        missingAudioReported = false;
+        videoCodecInitialized = false;
+        mainHandler.removeCallbacks(renderingStartPoll);
+        renderingStartPollCount = 0;
         prepared = false;
         firstFrameRendered = false;
         renderingStartNotified = false;
@@ -2528,12 +2570,8 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
         }
 
         private boolean isDolbyVision(Format format) {
-            return MimeTypes.VIDEO_DOLBY_VISION.equals(format.sampleMimeType)
-                    || SystemCodecHdrPolicy.isDolbyVision(format.sampleMimeType, format.codecs, null)
-                    // Some TV extractors expose a DV elementary stream as plain HEVC.
-                    // The preflight header is the only reliable signal in that case;
-                    // route it through the same HDR10 base conversion and RPU filter.
-                    || (owner != null && owner.sourceDolbyVisionHint);
+            return SystemCodecHdrPolicy.isDolbyVisionVideo(format,
+                    owner != null && owner.sourceDolbyVisionHint, sourceMetadata());
         }
 
         private boolean nativeDolbyVisionOutputAvailable() {
@@ -2545,6 +2583,11 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
         @Override
         protected int supportsFormat(MediaCodecSelector selector, Format format)
                 throws MediaCodecUtil.DecoderQueryException {
+            // MappingTrackSelector asks every renderer about audio and text as well.
+            // Never let source-wide video hints claim another renderer's track group.
+            if (!MimeTypes.isVideo(format.sampleMimeType)) {
+                return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_TYPE);
+            }
             Format restored = sourceFormat(format);
             if (!isDolbyVision(restored)) return super.supportsFormat(selector, restored);
             List<MediaCodecInfo> nativeDecoders = supportedNativeDecoders(selector, restored, false);
@@ -2560,7 +2603,17 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
                 throws MediaCodecUtil.DecoderQueryException {
             Format restored = sourceFormat(format);
             if (!isDolbyVision(restored)) {
-                return super.getDecoderInfos(selector, restored, requiresSecureDecoder);
+                List<MediaCodecInfo> decoders = super.getDecoderInfos(selector, restored,
+                        requiresSecureDecoder);
+                if (!SystemCodecHdrPolicy.isHdr(restored)) return decoders;
+                ArrayList<MediaCodecInfo> hardware = new ArrayList<>();
+                for (MediaCodecInfo decoder : decoders) {
+                    if (SystemDecoderRoutePolicy.isEligibleHdrVideoCodec(Build.VERSION.SDK_INT,
+                            decoder.name, decoder.hardwareAccelerated, decoder.softwareOnly)) {
+                        hardware.add(decoder);
+                    }
+                }
+                return hardware;
             }
             // Prefer decoders which support this stream's actual DV profile/level and size.
             // A cached display capability or the existence of an unrelated DV decoder is not
@@ -2614,7 +2667,7 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
                     && !SystemDecoderRoutePolicy.shouldAvoidNativeDolbyVision(codecInfo.name);
             Format base = dolbyVision && !configuredNativeDolbyVision
                     ? SystemCodecHdrPolicy.dolbyVisionBaseLayerFormat(restored, sourceMetadata()) : null;
-            stripDolbyVisionRpu = !configuredNativeDolbyVision
+            stripDolbyVisionRpu = dolbyVision && !configuredNativeDolbyVision
                     && "video/hevc".equals(codecInfo.mimeType)
                     && SystemCodecHdrPolicy.dolbyVisionBaseTransfer(restored, sourceMetadata()) >= 0;
             // Only the selected ordinary HEVC codec receives the compatible base format.
@@ -2668,7 +2721,8 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
             // HDR10. Kodi solves this with SetRemoveDovi: strip the DV RPU NAL units so the codec
             // sees a clean HDR10 HEVC stream. We do the same here for DV Profile 8 base-layer
             // playback. Plain HEVC streams never contain these NAL types, so this is a no-op there.
-            if (stripDolbyVisionRpu && buffer != null && buffer.data != null) {
+            if (stripDolbyVisionRpu && buffer != null && buffer.data != null
+                    && !buffer.isEncrypted()) {
                 try {
                     stripDolbyVisionRpuNalUnits(buffer.data);
                 } catch (Throwable ignored) {
@@ -2703,11 +2757,31 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
         // for every 4K access unit on the ExoPlayer playback thread.
         private void stripDolbyVisionRpuNalUnits(ByteBuffer data) {
             int inputBytes = data.remaining();
-            int removed = rpuStripper.stripInPlace(data);
-            if (removed > 0 && !dvStripLogged) {
-                dvStripLogged = true;
-                int outputBytes = data.remaining();
+            int origin = data.position();
+            long nativeResult = xyz.doikki.videoplayer.player.NativeHevcFilter.filter(data);
+            if (nativeResult >= 0L) {
+                int outputBytes = (int) nativeResult;
+                int removed = (int) (nativeResult >>> 32);
+                if (removed > 0) {
+                    data.limit(origin + outputBytes);
+                    data.position(origin);
+                    logDolbyVisionFilter(inputBytes, outputBytes, removed, "native");
+                }
+                return;
             }
+            int removed = rpuStripper.stripInPlace(data);
+            if (removed > 0) {
+                logDolbyVisionFilter(inputBytes, data.remaining(), removed, "java");
+            }
+        }
+
+        private void logDolbyVisionFilter(int inputBytes, int outputBytes, int removed,
+                                          String implementation) {
+            if (dvStripLogged) return;
+            dvStripLogged = true;
+            android.util.Log.i(TAG, "echo-system-codec dolby-base-filter path="
+                    + implementation + " inputBytes=" + inputBytes
+                    + " outputBytes=" + outputBytes + " removedNals=" + removed);
         }
 
         private boolean dvStripLogged;
@@ -2759,6 +2833,11 @@ public final class SystemCodecPlayer extends AbstractPlayer implements CompatTra
                         decoder.hardwareAccelerated,
                         decoder.softwareOnly)) {
                     hardware.add(decoder);
+                }
+            }
+            if (!MimeTypes.VIDEO_DOLBY_VISION.equals(mimeType)) {
+                for (MediaCodecInfo decoder : decoders) {
+                    if (decoder != null && !hardware.contains(decoder)) hardware.add(decoder);
                 }
             }
             return hardware;

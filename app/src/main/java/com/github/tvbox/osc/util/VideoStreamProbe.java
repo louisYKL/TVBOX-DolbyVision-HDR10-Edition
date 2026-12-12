@@ -181,39 +181,9 @@ public final class VideoStreamProbe {
             if (fastPreflight == null) {
                 fastPreflight = Result.unknownContainer("tv32-startup-direct:null", true);
             }
-            // A byte prefix can identify a Dolby Vision marker before Matroska Tracks or the
-            // dvcC/dvvC record has arrived.  Treat that result as weak until the actual video
-            // track supplies a profile/level (or a compatible base).  Passing an unknown DV
-            // profile to the renderer makes it reject the video track while audio continues,
-            // which presents as a black screen with sound on TV32 devices.
-            if (!hasHdrEvidence(fastPreflight) || hasWeakDolbyVisionEvidence(fastPreflight)) {
-                // The bounded prefix probe is fast but may see audio/codec metadata before a
-                // Matroska Tracks block or MP4 moov atom that carries the dynamic range. Confirm
-                // an apparent SDR result through the extractor before the activity requests SDR.
-                Result confirmed = probeExtractorOnWorker(context, url, headers,
-                        "tv32-preflight-confirm");
-                if (confirmed != null && confirmed.probed) {
-                    Result merged = mergeLocalProxyProbeResult(url, fastPreflight, confirmed);
-                    // A generic dovi marker is not proof that the actual track is DV.
-                    // If the extractor sees a normal non-DV video, prefer that concrete
-                    // result instead of carrying the weak marker into the renderer.
-                    if (hasWeakDolbyVisionEvidence(fastPreflight)
-                            && !confirmed.hasDolbyVision) {
-                        fastPreflight = copyResult(confirmed, true,
-                                confirmed.isMatroska || containsMatroskaMarkerInUrl(url),
-                                "tv32-preflight-confirmed-non-dv:" + confirmed.summary);
-                    } else {
-                        fastPreflight = merged;
-                    }
-                    if (hasHdrEvidence(merged)
-                            || hasWeakDolbyVisionEvidence(fastPreflight)
-                            || !hasReliableTv32StartupAudioMetadata(fastPreflight)) {
-                        fastPreflight = copyResult(fastPreflight, true,
-                                merged.isMatroska || containsMatroskaMarkerInUrl(url),
-                                "tv32-preflight-confirmed:" + merged.summary);
-                    }
-                }
-            }
+            // The shared Exo extractor supplies final track/profile metadata before codec
+            // configuration. Repeating a native extractor probe blocks the same proxy and
+            // can keep downloading even after its Future has been cancelled.
             if (fastPreflight.probed) {
                 cacheProbeResult(context, url, cacheKey, fastPreflight);
             }
@@ -299,22 +269,8 @@ public final class VideoStreamProbe {
                 true,
                 byteResult.isMatroska || containsMatroskaMarkerInUrl(url),
                 "tv32-preflight:" + byteResult.summary);
-        if (hasReliableTv32StartupAudioMetadata(preflight)
-                && (!preflight.isMatroska || preflight.hasHdr10 || preflight.hasHdr10Plus
-                || preflight.hasDolbyVision)) {
-            return preflight;
-        }
-
-        // Matroska Tracks can sit outside the first 512 KB. If the targeted Tracks read still
-        // cannot classify audio, continue with the established range-backed extractor probe
-        // instead of pinning a DTS/TrueHD file to a silent Android MediaPlayer route.
-        Result safeResult = probeTv32LocalProxyMatroskaSafe(context, url, headers);
-        if (safeResult != null && safeResult.probed) {
-            return copyResult(safeResult,
-                    true,
-                    safeResult.isMatroska || containsMatroskaMarkerInUrl(url),
-                    "tv32-preflight-safe:" + safeResult.summary);
-        }
+        // Preserve the bounded header/targeted Tracks result. Audio and HDR routing are
+        // finalized from the actual Exo Format, so SDR Matroska needs no second 8 MiB scan.
         return preflight;
     }
 

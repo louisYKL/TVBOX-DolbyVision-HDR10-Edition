@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.13
+
+### 中文
+
+- 收紧 Dolby Vision 判断到实际视频轨与有效 profile，修复弱 DV 提示影响普通 HEVC、音频和字幕轨道能力判断的问题。
+- HEVC 兼容层 RPU/EL 过滤增加 C++ 直接缓冲区原地处理，保留 Java 回退，校验 Annex-B 与长度前缀后再修改数据。
+- Range 响应体中断时保留已读数据，从断点续传并核对范围、长度和实体标识，取消任务时释放未提交缓冲。
+- HLS 连续分片复用小型 HTTP/1.1 连接池，缓存前确认完整响应，限制读取内存。
+- 未知文件长度且缓存已满时停止重复提交后台填充任务，暂停时停止字幕时钟与首帧轮询。
+- TV32 减少正式下载前的重复解封装探测，增加视频轨选择错误与解码器、首帧状态诊断。
+- 三端统一为 `0.3.13` / `versionCode 30013`，沿用既有正式签名。本地测试与构建通过，最终真机黑屏及长暂停回归待验证。
+
+### English
+
+- Constrain Dolby Vision detection to actual video tracks and valid profiles, fixing weak DV hints affecting ordinary HEVC, audio, and subtitle capability checks.
+- Add C++ in-place RPU/EL filtering for compatible HEVC bases with Java fallback. Validate Annex-B and length-prefixed framing before modifying samples.
+- Retain partial Range data across validated continuation, checking response offsets, lengths, and entity validators. Release uncommitted storage on cancellation.
+- Reuse a small HTTP/1.1 pool for adjacent HLS segments, validate complete cached responses, and bound read memory.
+- Park background refill when an unknown-length source fills the cache. Stop subtitle-clock and first-frame polling during pause.
+- Remove duplicate TV32 preflight extraction and expand error diagnostics for video selection, decoder initialization, and first-frame state.
+- Unify all three variants under `0.3.13` / `versionCode 30013` with the existing release certificate. Local tests and builds passed. Final device validation of black-screen and prolonged-pause behavior remains pending.
+
 ## 0.3.12
 
 ### 中文

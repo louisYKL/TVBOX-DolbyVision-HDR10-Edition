@@ -27,22 +27,29 @@ final class DolbyVisionRpuStripper {
         lastInputBytes = inputBytes;
         lastOutputBytes = inputBytes;
 
-        int firstStart = findStartCode(scratch, 0, inputBytes);
-        if (firstStart < 0) {
+        int removedLengths = stripLengthPrefixed(4, inputBytes);
+        if (removedLengths < 0) removedLengths = stripLengthPrefixed(2, inputBytes);
+        if (removedLengths >= 0) {
             // ISO-BMFF/Matroska samples commonly use a 4-byte (occasionally 2-byte)
             // big-endian NAL length instead of Annex-B start codes. The TV HEVC
             // decoder can black-screen when DV RPU/EL NALs remain in that form too.
-            int removed = stripLengthPrefixed(4, inputBytes);
-            if (removed < 0) {
-                removed = stripLengthPrefixed(2, inputBytes);
-            }
-            if (removed > 0) {
+            if (removedLengths > 0) {
                 data.position(origin);
                 data.put(scratch, 0, lastOutputBytes);
                 data.limit(origin + lastOutputBytes);
                 data.position(origin);
             }
-            return Math.max(0, removed);
+            return removedLengths;
+        }
+
+        int firstStart = findStartCode(scratch, 0, inputBytes);
+        if (firstStart != 0) return 0;
+        // Validate every Annex-B header before mutating the reusable buffer.
+        for (int cursor = firstStart; cursor >= 0;) {
+            int payload = cursor + startCodeLength(scratch, cursor, inputBytes);
+            int next = findStartCode(scratch, payload + 2, inputBytes);
+            if ((next < 0 ? inputBytes : next) - payload < 2) return 0;
+            cursor = next;
         }
 
         int read = firstStart;
@@ -66,7 +73,7 @@ final class DolbyVisionRpuStripper {
             read = nextStart;
         }
 
-        if (removed == 0) {
+        if (removed == 0 || write == 0) {
             return 0;
         }
         lastOutputBytes = write;
@@ -81,23 +88,25 @@ final class DolbyVisionRpuStripper {
     private int stripLengthPrefixed(int lengthBytes, int inputBytes) {
         int read = 0;
         int removed = 0;
+        boolean hasKeptUnit = false;
         while (read + lengthBytes <= inputBytes) {
-            int nalLength = 0;
+            long nalLength = 0;
             for (int i = 0; i < lengthBytes; i++) {
                 nalLength = (nalLength << 8) | (scratch[read + i] & 0xff);
             }
             int nalStart = read + lengthBytes;
-            int nalEnd = nalStart + nalLength;
-            if (nalLength <= 0 || nalEnd > inputBytes) {
+            if (nalLength < 2 || nalLength > inputBytes - nalStart) {
                 return -1;
             }
+            int nalEnd = nalStart + (int) nalLength;
             int nalType = (scratch[nalStart] >> 1) & 0x3F;
+            hasKeptUnit |= nalType != 62 && nalType != 63;
             if (nalType == 62 || nalType == 63) {
                 removed++;
             }
             read = nalEnd;
         }
-        if (read != inputBytes || removed == 0) {
+        if (read != inputBytes || removed == 0 || !hasKeptUnit) {
             return read == inputBytes ? 0 : -1;
         }
         // Validate the complete sample before compacting. This keeps a failed 4-byte

@@ -6,7 +6,6 @@ import com.github.tvbox.osc.server.ControlManager;
 import com.github.tvbox.osc.util.parser.SuperParse;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -38,6 +37,7 @@ import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
 import okhttp3.Request;
 import okhttp3.Response;
+import okio.Buffer;
 
 public class Proxy {
     private static final Pattern M3U8_URI_ATTRIBUTE_PATTERN = Pattern.compile("URI=(\"([^\"]*)\"|'([^']*)')");
@@ -131,6 +131,7 @@ public class Proxy {
     private static long hlsSegmentCacheBytes;
     private static final String[] PASSTHROUGH_REQUEST_HEADERS = new String[]{
             "Range",
+            "If-Range",
             "User-Agent",
             "Referer",
             "Origin",
@@ -654,8 +655,7 @@ public class Proxy {
     }
 
     /**
-     * HLS segments are short independent requests. Keep them on a fresh HTTP/1.1 connection so a
-     * CDN cache miss or a stale pooled HTTP/2 stream cannot poison the next segment. Android's
+     * Reuse a small HTTP/1.1 pool across adjacent HLS segments to retain TCP/TLS throughput. Android's
      * resolver is the primary route; the configured DNS client is retained as a bounded alternate
      * for CDNs whose edge selection differs between resolver paths.
      */
@@ -670,7 +670,7 @@ public class Proxy {
                 OkHttpClient base = getBoundedStreamClient();
                 OkHttpClient.Builder builder = base.newBuilder()
                         .protocols(Collections.singletonList(Protocol.HTTP_1_1))
-                        .connectionPool(new ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
+                        .connectionPool(new ConnectionPool(2, 30, TimeUnit.SECONDS))
                         .retryOnConnectionFailure(true)
                         .readTimeout(LOCAL_PROXY_STREAM_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS);
                 if (systemDns) {
@@ -712,7 +712,7 @@ public class Proxy {
             boolean keepResponse = false;
             try {
                 Request request = buildRequest(url, requestHeaders).newBuilder()
-                        .header("Connection", "close")
+                        .header("Connection", attempt == 1 ? "keep-alive" : "close")
                         .header("Cache-Control", "no-cache")
                         .header("Accept-Encoding", "identity")
                         .build();
@@ -1278,27 +1278,43 @@ public class Proxy {
             if (payload == null || payload.length == 0) {
                 return null;
             }
+            if (declaredLength >= 0L && payload.length != declaredLength) {
+                throw new IOException("Incomplete HLS segment: expected " + declaredLength
+                        + " bytes, received " + payload.length);
+            }
             String contentType = normalizePassthroughContentType(url, response.header("Content-Type"));
             return new HlsSegmentCacheEntry(contentType, payload);
         }
     }
 
     private static byte[] readBodyCapped(InputStream inputStream, int maxBytes) throws IOException {
-        ByteArrayOutputStream outputStream = new ByteArrayOutputStream(Math.min(maxBytes, 512 * 1024));
+        // Segmented storage avoids geometric byte-array growth beyond the segment cap.
+        Buffer output = new Buffer();
         byte[] buffer = new byte[32 * 1024];
         int total = 0;
         while (true) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new IOException("HLS body read cancelled");
+            }
             int count = inputStream.read(buffer);
             if (count < 0) {
                 break;
             }
-            total += count;
-            if (total > maxBytes) {
+            if (count == 0) {
+                int value = inputStream.read();
+                if (value < 0) {
+                    break;
+                }
+                buffer[0] = (byte) value;
+                count = 1;
+            }
+            if (count > maxBytes - total) {
                 return null;
             }
-            outputStream.write(buffer, 0, count);
+            total += count;
+            output.write(buffer, 0, count);
         }
-        return outputStream.toByteArray();
+        return output.readByteArray();
     }
 
     private static void storeHlsSegmentCacheEntry(String segmentKey, HlsSegmentCacheEntry cacheEntry) {
