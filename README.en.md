@@ -20,13 +20,12 @@
 
 ## Downloads
 
-All three variants share playback code and buffering policy, with separate ABI builds. Published packages retain the existing signing certificate; updating the same variant preserves settings and playback history.
+The 32-bit and 64-bit variants share playback code and buffering policy. Published packages retain the existing signing certificate; updating the same variant preserves settings and playback history.
 
 | Package | ABI | Devices |
 | --- | --- | --- |
 | [TVBox_v0.3.14_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.14/TVBox_v0.3.14_java32.apk) | `armeabi-v7a` | 32-bit Android TVs, smart screens, and boxes |
 | [TVBox_v0.3.14_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.14/TVBox_v0.3.14_java64.apk) | `arm64-v8a` | 64-bit phones, tablets, and boxes |
-| [TVBox_v0.3.14_hisense32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.14/TVBox_v0.3.14_hisense32.apk) | `armeabi-v7a` | Hisense 32-bit TVs |
 
 The version is `0.3.14` with `versionCode 30014`. Checksums accompany the release. Previous changes remain in the [changelog](CHANGELOG.md).
 
@@ -37,7 +36,7 @@ The version is `0.3.14` with `versionCode 30014`. Checksums accompany the releas
 - Parse ASS/SSA timelines and styles in a native arena and materialize the current subtitle on demand. Decode PGS RLE into the final bitmap using reusable encoded-data storage.
 - Retain Java fallbacks and device-based cache admission, including the 96 MiB low-heap reserve.
 
-See the [0.3.14 release notes](0.3.14/RELEASE_NOTES.md) for build and regression coverage. A53 frame rate, GC activity, peak memory, and individual Android 10–17 versions still need device validation.
+See the [0.3.14 release notes](0.3.14/RELEASE_NOTES.md) for 32-bit/64-bit build and regression coverage. A53 frame rate, GC activity, peak memory, and individual Android 10–17 versions still need device validation.
 
 ## Preview
 
@@ -86,7 +85,6 @@ Build tools, dependencies, and caches use the repository's `_runtime` directory.
 ```powershell
 .\build-local.ps1 -Tasks ':app:assembleNormalRelease'
 .\build-local.ps1 -Tasks ':app:assembleJava64Release'
-.\build-local.ps1 -Tasks ':app:assembleHisenseRelease'
 ```
 
 The script selects project-local SDK, Gradle, Android user, and temporary directories. Before publishing, verify each package's version, ABI, historical signing certificate, and SHA-256. The basic GitHub Actions workflow builds debug packages and does not replace release-signature verification.

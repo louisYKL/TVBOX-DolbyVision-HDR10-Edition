@@ -7,16 +7,16 @@
 - ExoPlayer 样本数据进入有界 Native 块池，复用 64 KiB 块并在裁剪与退出时归还内存。Range 使用直接缓冲区，保留设备预算、低堆 96 MiB 余量和续传校验。
 - ARM32 显式启用 NEON，向量化 PCM16 5.1/7.1 下混与 HEVC 起始码扫描，保持原有音频矩阵和兼容层过滤校验。
 - ASS/SSA 使用单个 Native Arena 保存时间轴与样式，按当前播放位置生成字幕。PGS 复用 Native RLE 缓冲并直接解码到最终 Bitmap。
-- Native 路径保留 Java 回退。三端升级为 `0.3.14` / `versionCode 30014`，沿用既有正式签名。
-- 三端构建及主机 Native 回归通过。A53 真机帧率、GC、峰值内存和 Android 10–17 逐版本兼容性待验证。详细范围与文件清单见 [发布说明](0.3.14/RELEASE_NOTES.md)。
+- Native 路径保留 Java 回退。正式发布 Java32 与 Java64 两个版本，版本号为 `0.3.14` / `versionCode 30014`，沿用既有正式签名。
+- 两个版本的构建及主机 Native 回归通过。A53 真机帧率、GC、峰值内存和 Android 10–17 逐版本兼容性待验证。详细范围与文件清单见 [发布说明](0.3.14/RELEASE_NOTES.md)。
 
 ### English
 
 - Store ExoPlayer sample payloads in a bounded native pool, reusing 64 KiB blocks and returning memory during trimming and teardown. Use direct Range buffers while retaining device budgets, the 96 MiB low-heap reserve, and continuation validation.
 - Explicitly enable ARM32 NEON for PCM16 5.1/7.1 downmixing and HEVC start-code scanning, preserving the audio matrix and compatible-base validation.
 - Keep ASS/SSA timelines and styles in a native arena and materialize current cues on demand. Reuse native PGS RLE storage and decode into the final Bitmap.
-- Retain Java fallbacks. Unify all three variants under `0.3.14` / `versionCode 30014` with the existing release certificate.
-- Three release builds and host native regressions passed. A53 frame rate, GC, peak memory, and individual Android 10–17 versions need device validation. Detailed coverage and file paths are in the [release notes](0.3.14/RELEASE_NOTES.md).
+- Retain Java fallbacks. Publish Java32 and Java64 as the two variants under `0.3.14` / `versionCode 30014`, using the existing release certificate.
+- Both release builds and host native regressions passed. A53 frame rate, GC, peak memory, and individual Android 10–17 versions need device validation. Detailed coverage and file paths are in the [release notes](0.3.14/RELEASE_NOTES.md).
 
 ## 0.3.13
 

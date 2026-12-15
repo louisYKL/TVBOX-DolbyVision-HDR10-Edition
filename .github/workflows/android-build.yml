@@ -34,7 +34,7 @@ jobs:
           keytool -genkeypair -keystore _runtime/android-home/debug.keystore -storepass android \
             -alias androiddebugkey -keypass android -dname 'CN=Android Debug,O=Android,C=US' \
             -keyalg RSA -keysize 2048 -validity 365
-          ./gradlew :app:assembleNormalDebug :app:assembleJava64Debug :app:assembleHisenseDebug --stacktrace
+          ./gradlew :app:assembleNormalDebug :app:assembleJava64Debug --stacktrace
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
@@ -43,4 +43,3 @@ jobs:
           path: |
             _build-v*/app/outputs/apk/normal/debug/*.apk
             _build-v*/app/outputs/apk/java64/debug/*.apk
-            _build-v*/app/outputs/apk/hisense/debug/*.apk

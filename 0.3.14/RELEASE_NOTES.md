@@ -56,7 +56,7 @@ Paths below are relative to the repository root.
 | ASS/SSA | `player/src/main/cpp/ass_track.h`, `player/src/main/cpp/native_ass_track.cpp`, `player/src/main/java/xyz/doikki/videoplayer/player/NativeAssTrack.java` |
 | PGS | `player/src/main/cpp/pgs_rle.h`, `player/src/main/cpp/native_pgs_bitmap.cpp`, `player/src/main/java/xyz/doikki/videoplayer/player/NativePgsBitmap.java`, `player/src/main/java/com/google/android/exoplayer2/text/pgs/PgsDecoder.java` |
 | 字幕接入 / Subtitle integration | `app/src/main/java/com/github/tvbox/osc/subtitle/NativeAssSubtitleList.java`, `SubtitleLoader.java`, `SubtitleLoadSuccessResult.java`, `SubtitleFinder.java`, `DefaultSubtitleEngine.java` in the same subtitle directory |
-| 构建 / Build | `build.gradle`, `player/build.gradle`, `app/build.gradle` |
+| 构建 / Build | `build.gradle`, `player/build.gradle`, `app/build.gradle`, `build-local.ps1`, `.github/workflows/android-build.yml` |
 | 回归 / Regression | `player/src/test/cpp/pcm16_neon_test.cpp`, `hevc_base_filter_test.cpp`, `subtitle_native_test.cpp` in the same C++ test directory, `player/src/test/java/com/google/android/exoplayer2/upstream/NativeAllocationTest.java`, `player/src/test/java/com/google/android/exoplayer2/source/NativeSampleQueueTest.java`, `player/src/test/java/xyz/doikki/videoplayer/player/NativePgsBitmapTest.java`, `app/src/test/java/com/github/tvbox/osc/subtitle/NativeAssSubtitleListTest.java` |
 
 ## 安装包 / Packages
@@ -65,20 +65,19 @@ Paths below are relative to the repository root.
 | --- | --- |
 | `TVBox_v0.3.14_java32.apk` | `armeabi-v7a` |
 | `TVBox_v0.3.14_java64.apk` | `arm64-v8a` |
-| `TVBox_v0.3.14_hisense32.apk` | `armeabi-v7a` |
 
-最低 Android 10（API 29），沿用既有正式签名。三端共享 Native 实现和 Java 回退。
+最低 Android 10（API 29），沿用既有正式签名。Java32 与 Java64 共享 Native 实现和 Java 回退，本版只发布这两个版本。
 
-Minimum Android 10 (API 29), with the existing release certificate. All variants share native implementations and Java fallbacks.
+Minimum Android 10 (API 29), with the existing release certificate. This release provides Java32 and Java64, sharing native implementations and Java fallbacks.
 
 ## 验证 / Validation
 
-- 主机 JNI 回归共 905 项全部通过，包括 player 的 188 项及三端各 239 项。禁用主机 JNI 库的降级回归通过 895 项，10 项依赖 Native 的用例跳过，失败与错误均为零。
+- 主机 JNI 回归共 666 项全部通过，包括 player 的 188 项及 Java32、Java64 各 239 项。禁用主机 JNI 库的降级回归通过 658 项，8 项依赖 Native 的用例跳过，失败与错误均为零。
 - C++ 主机测试覆盖 10000 组 HEVC 随机输入与扫描边界、PCM16 混音权重及舍入/饱和/尾部对照、20000 组字幕非法输入和 1000 次字幕创建/释放。地址与未定义行为检测通过。NEON 对照通过 SIMDe 执行。
-- 三端 Release APK 已检查版本 0.3.14 / 30014、最低 API 29、独立目标 ABI、非调试构建、既有正式证书、APK v2 签名、FFmpeg 音频库、全部新增 JNI 导出、替换类唯一性及新 Native 库的 16 KiB ELF LOAD 对齐。各安装包的 SHA-256 见 `SHA256SUMS.txt`。
+- Java32 与 Java64 Release APK 已检查版本 0.3.14 / 30014、最低 API 29、独立目标 ABI、非调试构建、既有正式证书、APK v2 签名、FFmpeg 音频库、全部新增 JNI 导出、替换类唯一性及新 Native 库的 16 KiB ELF LOAD 对齐。各安装包的 SHA-256 见 `SHA256SUMS.txt`。
 - 当前验证包含主机构建、回归与打包检查。A53 电视上的吞吐量、CPU、GC、峰值内存和连续播放表现，以及 Android 10 至 17 各版本的实机兼容性，仍待设备验证。
 
-- All 905 host-JNI regression tests pass, comprising 188 player tests and 239 tests for each app variant. Without the host JNI library, 895 fallback-path tests pass and 10 native-dependent tests skip, with zero failures or errors.
+- All 666 host-JNI regression tests pass, comprising 188 player tests and 239 tests for each Java32 and Java64 app variant. Without the host JNI library, 658 fallback-path tests pass and 8 native-dependent tests skip, with zero failures or errors.
 - Host C++ tests cover 10000 randomized HEVC inputs and scan boundaries, PCM16 mixing weights/rounding/saturation/tail comparisons, 20000 malformed subtitle inputs, and 1000 subtitle create/release cycles. Address and undefined-behavior checks pass. SIMDe executes the NEON comparison tests.
-- Release APK checks cover version 0.3.14 / 30014, minimum API 29, each target ABI, non-debuggable builds, the existing certificate, APK v2 signatures, bundled FFmpeg audio, all new JNI exports, unique patched classes, and 16 KiB ELF LOAD alignment for the updated native library. Package SHA-256 values are in `SHA256SUMS.txt`.
+- Java32 and Java64 release APK checks cover version 0.3.14 / 30014, minimum API 29, each target ABI, non-debuggable builds, the existing certificate, APK v2 signatures, bundled FFmpeg audio, all new JNI exports, unique patched classes, and 16 KiB ELF LOAD alignment for the updated native library. Package SHA-256 values are in `SHA256SUMS.txt`.
 - Validation currently covers host builds, regressions, and package checks. Throughput, CPU use, GC behavior, peak memory, and continuous playback on the A53 TV, together with device compatibility across Android 10 through 17, still require device validation.

@@ -1,8 +1,7 @@
 param(
     [string[]]$Tasks = @(
         ":app:assembleNormalRelease",
-        ":app:assembleJava64Release",
-        ":app:assembleHisenseRelease"
+        ":app:assembleJava64Release"
     )
 )
 

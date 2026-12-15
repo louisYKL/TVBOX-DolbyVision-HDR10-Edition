@@ -20,13 +20,12 @@
 
 ## 下载
 
-三端使用共同的播放器代码和缓存策略，按 ABI 分别构建。正式发布包沿用既有签名；覆盖安装同一变体可保留设置与播放记录。
+32 位和 64 位版本使用共同的播放器代码和缓存策略，正式发布包沿用既有签名；覆盖安装同一变体可保留设置与播放记录。
 
 | 安装包 | ABI | 适用设备 |
 | --- | --- | --- |
 | [TVBox_v0.3.14_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.14/TVBox_v0.3.14_java32.apk) | `armeabi-v7a` | 32 位 Android TV、智慧屏与盒子 |
 | [TVBox_v0.3.14_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.14/TVBox_v0.3.14_java64.apk) | `arm64-v8a` | 64 位手机、平板与盒子 |
-| [TVBox_v0.3.14_hisense32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.14/TVBox_v0.3.14_hisense32.apk) | `armeabi-v7a` | 海信 32 位电视 |
 
 版本号为 `0.3.14`，`versionCode` 为 `30014`。发布目录同时提供校验文件，历史更新保留在 [CHANGELOG](CHANGELOG.md)。
 
@@ -37,7 +36,7 @@
 - ASS/SSA 时间轴与样式采用 Native Arena，按当前播放位置生成字幕对象。PGS RLE 直接写入位图，复用编码数据缓冲。
 - Native 模块保留 Java 回退，缓存准入继续遵守设备预算与低堆 96 MiB 余量。
 
-三端构建、Java 回退与 Native 回归的验证范围见 [0.3.14 更新说明](0.3.14/RELEASE_NOTES.md)。低配 A53 真机的帧率、GC、峰值内存和 Android 10–17 逐版本兼容性仍待实测。
+32 位与 64 位构建、Java 回退和 Native 回归的验证范围见 [0.3.14 更新说明](0.3.14/RELEASE_NOTES.md)。低配 A53 真机的帧率、GC、峰值内存和 Android 10–17 逐版本兼容性仍待实测。
 
 ## 界面预览
 
@@ -86,10 +85,9 @@ Range 原始数据、解封装后的样本队列、字幕、图片与界面都�
 ```powershell
 .\build-local.ps1 -Tasks ':app:assembleNormalRelease'
 .\build-local.ps1 -Tasks ':app:assembleJava64Release'
-.\build-local.ps1 -Tasks ':app:assembleHisenseRelease'
 ```
 
-脚本设置项目内的 SDK、Gradle、Android 用户目录和临时目录。正式发布前需核对三包版本、ABI、历史签名与 SHA-256；仓库基础 GitHub Actions 为调试构建，不代替该签名核验。
+脚本设置项目内的 SDK、Gradle、Android 用户目录和临时目录。正式发布前需核对两个版本的版本号、ABI、历史签名与 SHA-256；仓库基础 GitHub Actions 为调试构建，不代替该签名核验。
 
 ```text
 app/        主应用、界面、HDR、字幕、WebDAV 与管理服务
