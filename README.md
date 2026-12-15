@@ -5,15 +5,15 @@
 > 面向 Android TV、手机和平板的 TVBox 分支，重点维护设备硬解、HDR、字幕和有界流式缓存。
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.13"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.13-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.14"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.14-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Android%20TV%20%2F%20Android-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
   <img alt="HDR" src="https://img.shields.io/badge/HDR-HDR10%20%7C%20HDR10%2B%20%7C%20Dolby%20Vision-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
 </p>
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.13">下载 0.3.13</a> ·
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.14">下载 0.3.14</a> ·
   <a href="README.en.md">English</a> ·
-  <a href="0.3.13/RELEASE_NOTES.md">本次更新说明</a>
+  <a href="0.3.14/RELEASE_NOTES.md">本次更新说明</a>
 </p>
 
 </div>
@@ -24,20 +24,20 @@
 
 | 安装包 | ABI | 适用设备 |
 | --- | --- | --- |
-| [TVBox_v0.3.13_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.13/TVBox_v0.3.13_java32.apk) | `armeabi-v7a` | 32 位 Android TV、智慧屏与盒子 |
-| [TVBox_v0.3.13_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.13/TVBox_v0.3.13_java64.apk) | `arm64-v8a` | 64 位手机、平板与盒子 |
-| [TVBox_v0.3.13_hisense32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.13/TVBox_v0.3.13_hisense32.apk) | `armeabi-v7a` | 海信 32 位电视 |
+| [TVBox_v0.3.14_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.14/TVBox_v0.3.14_java32.apk) | `armeabi-v7a` | 32 位 Android TV、智慧屏与盒子 |
+| [TVBox_v0.3.14_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.14/TVBox_v0.3.14_java64.apk) | `arm64-v8a` | 64 位手机、平板与盒子 |
+| [TVBox_v0.3.14_hisense32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.14/TVBox_v0.3.14_hisense32.apk) | `armeabi-v7a` | 海信 32 位电视 |
 
-版本号为 `0.3.13`，`versionCode` 为 `30013`。发布目录同时提供校验文件，历史更新保留在 [CHANGELOG](CHANGELOG.md)。
+版本号为 `0.3.14`，`versionCode` 为 `30014`。发布目录同时提供校验文件，历史更新保留在 [CHANGELOG](CHANGELOG.md)。
 
-## 0.3.13 更新重点
+## 0.3.14 更新重点
 
-- 修正杜比视界提示对轨道选择的影响，按实际视频轨配置选择解码路径，兼容层过滤新增 C++ 原地处理与 Java 回退。
-- Range 传输中断时保留已下载数据并验证续传响应，减少重复下载。HLS 复用小型连接池，减少连续分片的连接开销。
-- 暂停时停止字幕时钟和首帧轮询，未知文件长度且缓存已满时等待后续读取，避免空转任务反复提交。
-- 减少 TV32 正式加载前的重复探测，增加视频轨选择、解码器初始化和首帧异常诊断。
+- ExoPlayer 样本数据采用 C++ 有界块池，Range 数据通过直接缓冲区读写，减少持续播放期间的大数组分配。
+- ARM32 显式启用 NEON，批量处理 PCM16 5.1/7.1 下混与 HEVC 起始码扫描，兼容层过滤保持原地操作。
+- ASS/SSA 时间轴与样式采用 Native Arena，按当前播放位置生成字幕对象。PGS RLE 直接写入位图，复用编码数据缓冲。
+- Native 模块保留 Java 回退，缓存准入继续遵守设备预算与低堆 96 MiB 余量。
 
-三端构建和本地回归已通过。电视已关机，本轮黑屏及长暂停修复尚待新版真机验证。实现细节与验证范围见 [0.3.13 更新说明](0.3.13/RELEASE_NOTES.md)。
+三端构建、Java 回退与 Native 回归的验证范围见 [0.3.14 更新说明](0.3.14/RELEASE_NOTES.md)。低配 A53 真机的帧率、GC、峰值内存和 Android 10–17 逐版本兼容性仍待实测。
 
 ## 界面预览
 

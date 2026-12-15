@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include "pcm16_neon.h"
 
 namespace {
 constexpr int kPcm8 = 3;
@@ -50,6 +51,12 @@ int16_t clampSample(double value) {
 
 template <int Encoding, int SampleBytes>
 void downmix(const uint8_t* input, uint8_t* output, int channels, int frames) {
+    if constexpr (Encoding == kPcm16) {
+        const int processed = tvbox::downmixPcm16Neon(input, output, channels, frames);
+        input += processed * channels * SampleBytes;
+        output += processed * 4;
+        frames -= processed;
+    }
     // One JNI call processes the decoder buffer without per-frame arrays or JNI copies.
     for (int frame = 0; frame < frames; ++frame, input += channels * SampleBytes, output += 4) {
         double left = readSample<Encoding>(input);

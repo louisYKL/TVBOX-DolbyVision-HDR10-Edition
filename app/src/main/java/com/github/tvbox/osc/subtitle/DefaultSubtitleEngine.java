@@ -128,22 +128,21 @@ public class DefaultSubtitleEngine implements SubtitleEngine {
             public void onSuccess(final SubtitleLoadSuccessResult subtitleLoadSuccessResult) {
                 if (generation != mLoadGeneration) {
                     Log.d(TAG, "ignore stale subtitle success generation=" + generation);
+                    if (subtitleLoadSuccessResult != null) subtitleLoadSuccessResult.closeNativeSubtitles();
                     return;
                 }
                 if (subtitleLoadSuccessResult == null) {
                     Log.d(TAG, "onSuccess: subtitleLoadSuccessResult is null.");
                     return;
                 }
-                if (subtitleLoadSuccessResult.timedTextObject == null) {
-                    Log.d(TAG, "onSuccess: timedTextObject is null.");
-                    return;
+                if (subtitleLoadSuccessResult.nativeSubtitles != null) {
+                    mSubtitles = subtitleLoadSuccessResult.nativeSubtitles;
+                    subtitleLoadSuccessResult.nativeSubtitles = null;
+                } else {
+                    if (subtitleLoadSuccessResult.timedTextObject == null
+                            || subtitleLoadSuccessResult.timedTextObject.captions == null) return;
+                    mSubtitles = new ArrayList<>(subtitleLoadSuccessResult.timedTextObject.captions.values());
                 }
-                final TreeMap<Integer, Subtitle> captions = subtitleLoadSuccessResult.timedTextObject.captions;
-                if (captions == null) {
-                    Log.d(TAG, "onSuccess: captions is null.");
-                    return;
-                }
-                mSubtitles = new ArrayList<>(captions.values());
                 if (mSubtitles.isEmpty()) {
                     Log.w(TAG, "subtitle parsed successfully but contains no cues path=" + path);
                     LOG.e("echo-subtitle external-parse-empty");
@@ -244,6 +243,10 @@ public class DefaultSubtitleEngine implements SubtitleEngine {
             return;
         }
         List<Subtitle> thisSubtitles = mSubtitles;
+        if (thisSubtitles instanceof NativeAssSubtitleList) {
+            ((NativeAssSubtitleList) thisSubtitles).addDelay(milliseconds);
+            return;
+        }
         mSubtitles = null;
         for (int i = 0; i < thisSubtitles.size(); i++) {
             Subtitle subtitle = thisSubtitles.get(i);
@@ -277,7 +280,9 @@ public class DefaultSubtitleEngine implements SubtitleEngine {
         stop();
         mLoadGeneration++;
         mStarted = false;
+        List<Subtitle> previous = mSubtitles;
         mSubtitles = null;
+        if (previous instanceof NativeAssSubtitleList) ((NativeAssSubtitleList) previous).close();
         UIRenderTask renderTask = mUIRenderTask;
         mUIRenderTask = null;
         if (renderTask != null) {

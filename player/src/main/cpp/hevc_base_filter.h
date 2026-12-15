@@ -3,6 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace tvbox {
 struct HevcFilterResult {
@@ -34,7 +37,20 @@ inline bool validLengths(const uint8_t* data, size_t bytes, size_t width) {
 }
 
 inline size_t startCode(const uint8_t* data, size_t bytes, size_t from) {
-    for (size_t i = from; i + 2 < bytes; ++i) {
+    size_t i = from;
+    for (; i + 2 < bytes; ++i) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        // Skip 16 candidates only when no byte can start a prefix. Read at most the
+        // available input and retain the scalar tail for prefixes crossing vector edges.
+        if (bytes - i >= 18) {
+            const uint8x16_t zero = vceqq_u8(vld1q_u8(data + i), vdupq_n_u8(0));
+            const uint64x2_t words = vreinterpretq_u64_u8(zero);
+            if ((vgetq_lane_u64(words, 0) | vgetq_lane_u64(words, 1)) == 0) {
+                i += 15;
+                continue;
+            }
+        }
+#endif
         if (data[i] != 0 || data[i + 1] != 0) continue;
         if (data[i + 2] == 1) return i;
         if (i + 3 < bytes && data[i + 2] == 0 && data[i + 3] == 1) return i;

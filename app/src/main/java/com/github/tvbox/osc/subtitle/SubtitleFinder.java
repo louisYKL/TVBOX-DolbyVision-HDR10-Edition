@@ -42,6 +42,9 @@ public class SubtitleFinder {
 
     @Nullable
     public static Subtitle find(long position, List<Subtitle> subtitles) {
+        if (subtitles instanceof NativeAssSubtitleList) {
+            return ((NativeAssSubtitleList) subtitles).find(position);
+        }
         if (subtitles == null || subtitles.isEmpty()) {
             return null;
         }

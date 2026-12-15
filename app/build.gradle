@@ -1,6 +1,6 @@
 apply plugin: 'com.android.application'
 
-buildDir = rootProject.file('_build-v0.3.13/app')
+buildDir = rootProject.file('_build-v0.3.14/app')
 
 android {
     compileSdkVersion 34
@@ -18,8 +18,8 @@ android {
         applicationId 'com.github.tvbox.osc'
         minSdkVersion 29
         targetSdkVersion 34
-        versionCode 30013
-        versionName '0.3.13'
+        versionCode 30014
+        versionName '0.3.14'
         multiDexEnabled true
         //设置room的Schema的位置
         javaCompileOptions {

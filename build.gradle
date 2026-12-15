@@ -33,3 +33,73 @@ allprojects {
 task clean(type: Delete) {
     delete rootProject.buildDir
 }
+
+import com.android.build.api.transform.Format
+import com.android.build.api.transform.QualifiedContent
+import com.android.build.api.transform.Transform
+import com.android.build.api.transform.TransformInvocation
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
+// AGP 7.2 dexing resolves its own artifact views. Filter actual dex inputs while
+// preserving upstream dependency metadata and all locally patched player classes.
+class NativeSampleStorageTransform extends Transform {
+    @Override String getName() { 'nativeSampleStorage' }
+    @Override Set<QualifiedContent.ContentType> getInputTypes() {
+        return Collections.singleton(QualifiedContent.DefaultContentType.CLASSES)
+    }
+    @Override Set<QualifiedContent.Scope> getScopes() {
+        return [QualifiedContent.Scope.PROJECT, QualifiedContent.Scope.SUB_PROJECTS,
+                QualifiedContent.Scope.EXTERNAL_LIBRARIES] as Set
+    }
+    @Override boolean isIncremental() { false }
+
+    @Override void transform(TransformInvocation invocation) {
+        invocation.outputProvider.deleteAll()
+        invocation.inputs.each { input ->
+            input.directoryInputs.each { directory ->
+                File target = invocation.outputProvider.getContentLocation(directory.name,
+                        directory.contentTypes, directory.scopes, Format.DIRECTORY)
+                directory.file.eachFileRecurse { entry ->
+                    File output = new File(target, directory.file.toPath().relativize(entry.toPath()).toString())
+                    if (entry.isDirectory()) output.mkdirs()
+                    else {
+                        output.parentFile.mkdirs()
+                        java.nio.file.Files.copy(entry.toPath(), output.toPath(),
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                    }
+                }
+            }
+            input.jarInputs.each { jar ->
+                File target = invocation.outputProvider.getContentLocation(jar.name,
+                        jar.contentTypes, jar.scopes, Format.JAR)
+                target.parentFile.mkdirs()
+                new ZipFile(jar.file).withCloseable { source ->
+                    boolean upstream = source.getEntry('com/google/android/exoplayer2/ExoPlayerImpl.class') != null
+                            || source.getEntry('com/google/android/exoplayer2/extractor/DefaultExtractorsFactory.class') != null
+                    if (!upstream) {
+                        java.nio.file.Files.copy(jar.file.toPath(), target.toPath(),
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                    } else {
+                        new ZipOutputStream(new FileOutputStream(target)).withCloseable { output ->
+                            source.entries().each { entry ->
+                                if (!(entry.name ==~ /com\/google\/android\/exoplayer2\/(upstream\/(Allocation|DefaultAllocator)|source\/SampleDataQueue|text\/pgs\/PgsDecoder)(\$.*)?\.class/)) {
+                                    output.putNextEntry(new ZipEntry(entry.name))
+                                    source.getInputStream(entry).withCloseable { it.transferTo(output) }
+                                    output.closeEntry()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+subprojects {
+    plugins.withId('com.android.application') {
+        android.registerTransform(new NativeSampleStorageTransform())
+    }
+}

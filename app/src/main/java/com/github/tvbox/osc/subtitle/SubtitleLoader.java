@@ -74,6 +74,8 @@ public class SubtitleLoader {
                                 callback.onSuccess(subtitleLoadSuccessResult);
                             }
                         });
+                    } else if (subtitleLoadSuccessResult != null) {
+                        subtitleLoadSuccessResult.closeNativeSubtitles();
                     }
 
                 } catch (final Exception e) {
@@ -106,6 +108,8 @@ public class SubtitleLoader {
                                 callback.onSuccess(subtitleLoadSuccessResult);
                             }
                         });
+                    } else if (subtitleLoadSuccessResult != null) {
+                        subtitleLoadSuccessResult.closeNativeSubtitles();
                     }
 
                 } catch (final Exception e) {
@@ -167,7 +171,6 @@ public class SubtitleLoader {
             String encoding = detector.getDetectedCharset();
             if (TextUtils.isEmpty(encoding)) encoding = "UTF-8";
             String content = new String(bytes, encoding);
-            InputStream is = new ByteArrayInputStream(content.getBytes());
             String filename = "";
             String contentDispostion = response.header("content-disposition", "");
             String[] cd = contentDispostion.split(";");
@@ -193,7 +196,7 @@ public class SubtitleLoader {
                 filePath = URLDecoder.decode(filePath);
             }
             SubtitleLoadSuccessResult subtitleLoadSuccessResult = new SubtitleLoadSuccessResult();
-            subtitleLoadSuccessResult.timedTextObject = loadAndParse(is, filePath);
+            parseContent(subtitleLoadSuccessResult, content, filePath);
             subtitleLoadSuccessResult.fileName = filePath;
             subtitleLoadSuccessResult.content = content;
             subtitleLoadSuccessResult.subtitlePath = remoteSubtitlePath;
@@ -243,13 +246,23 @@ public class SubtitleLoader {
         String encoding = detector.getDetectedCharset();
         if (TextUtils.isEmpty(encoding)) encoding = "UTF-8";
         String content = new String(bytes, encoding);
-        InputStream is = new ByteArrayInputStream(content.getBytes());
         SubtitleLoadSuccessResult subtitleLoadSuccessResult = new SubtitleLoadSuccessResult();
-        subtitleLoadSuccessResult.timedTextObject = loadAndParse(is, fileName);
+        parseContent(subtitleLoadSuccessResult, content, fileName);
         subtitleLoadSuccessResult.fileName = fileName;
         // Only remote subtitles need their source text retained for the cache-file write.
         subtitleLoadSuccessResult.subtitlePath = sourcePath;
         return subtitleLoadSuccessResult;
+    }
+
+    private static void parseContent(SubtitleLoadSuccessResult result, String content, String name)
+            throws IOException, FatalParsingException {
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        if (lower.endsWith(".ass") || lower.endsWith(".ssa")) {
+            result.nativeSubtitles = NativeAssSubtitleList.parse(content);
+            if (result.nativeSubtitles != null) return;
+        }
+        // Unavailable native library, unsupported input and arena limits use the existing parser.
+        result.timedTextObject = loadAndParse(new ByteArrayInputStream(content.getBytes()), name);
     }
 
     private static String queryDisplayName(Uri uri) {

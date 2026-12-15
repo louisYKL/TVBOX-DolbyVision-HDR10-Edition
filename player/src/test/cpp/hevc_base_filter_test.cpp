@@ -3,8 +3,30 @@
 #include <cassert>
 #include <cstdint>
 #include <vector>
+#include <random>
 
 int main() {
+    std::mt19937 random(314);
+    for (int round = 0; round < 10000; ++round) {
+        std::vector<uint8_t> sample(random() % 4096);
+        for (auto& byte : sample) byte = static_cast<uint8_t>(random());
+        size_t expected = sample.size();
+        for (size_t i = 0; i + 2 < sample.size(); ++i) {
+            if (sample[i] == 0 && sample[i + 1] == 0 && (sample[i + 2] == 1
+                    || (i + 3 < sample.size() && sample[i + 2] == 0 && sample[i + 3] == 1))) {
+                expected = i;
+                break;
+            }
+        }
+        assert(tvbox::startCode(sample.data(), sample.size(), 0) == expected);
+    }
+    for (size_t boundary = 0; boundary < 96; ++boundary) {
+        std::vector<uint8_t> sample(boundary + 64, 0x55);
+        sample[boundary] = 0; sample[boundary + 1] = 0; sample[boundary + 2] = 1;
+        assert(tvbox::startCode(sample.data(), sample.size(), 0) == boundary);
+        sample[boundary + 2] = 0; sample[boundary + 3] = 1;
+        assert(tvbox::startCode(sample.data(), sample.size(), 0) == boundary);
+    }
     std::vector<uint8_t> annex{
             0, 0, 1, 0x40, 1,
             0, 0, 0, 1, 0x7c, 2, 3,
