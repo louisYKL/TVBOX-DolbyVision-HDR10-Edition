@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.15
+
+### 中文
+
+- Native Range 24 MiB 窗口引入播放期复用池（最多复用 2 块 slab），减少连续滚窗淘汰时的 `mmap`/`munmap` TLB 刷新与 6,144 次零填充缺页中断；播放停止或释放最后一个窗口时立即全部 `munmap` 归还系统，不增加空闲内存占用。
+- `HttpRangeMediaDataSource` 响应体读取循环按 64 KiB 批量上报网络传输进度，显著减少高码率视频缓冲期间的 `ThreadLocal`、`ConcurrentHashMap`、时钟与监听器调用开销。
+- 新增 `PCM_FLOAT` 与 `PCM_32` 5.1/7.1 声道的 ARM NEON（ARMv7/ARM64）SIMD 下混，与原有标量浮点/整数舍入及 NaN 处理保持逐位一致，降低 FFmpeg 解码 AC3/EAC3/DTS/TrueHD/AAC 音频时的 CPU 占用。
+- 优化 Native PGS 位图字幕 RLE 解码器：每帧预计算 256 项预乘 RGBA 调色板消除逐游程除法，并使用 NEON 16 字节向量存储加速大块像素填充。
+- 新增 C++ Aho-Corasick 容器字节标记扫描器（`NativeStreamMarkers`），在起播探测阶段零 Java 堆状态表开销扫描 Dolby Vision / HDR10 / HDR10+ / HEVC / Matroska 标记并保留 Java 回退。
+- 扩展 Native 字幕 Arena 支持 `.srt` 与 `.vtt` 外挂字幕（支持 UTF-8 BOM、CRLF、多行文本、WebVTT 短时间戳与 cue 参数），按当前播放时间按需生成字幕并保留无样式纯文本的 HDR 字幕策略及 Java 回退。
+- 正式发布 Java32 与 Java64 两个版本，版本号为 `0.3.15` / `versionCode 30015`，沿用既有正式签名。全部 4 组 C++ 主机测试与 66 组 Java 单元测试及双架构构建均已通过。
+
+### English
+
+- Add an active-playback native 24 MiB Range slab pool (up to 2 recycled slabs) to eliminate repeated `mmap`/`munmap` TLB shootdowns and 6,144 zero-fill page faults per rolling window; all pooled slabs are unmapped immediately when active Range count returns to zero.
+- Batch network transfer accounting in `HttpRangeMediaDataSource.readRangeBody` per 64 KiB (or short read/exit), reducing per-8 KiB `ThreadLocal`, `ConcurrentHashMap`, clock, and listener overhead during high-bitrate buffering.
+- Vectorize 5.1/7.1 `PCM_FLOAT` and `PCM_32` downmixing with ARM NEON (ARMv7 & ARM64), preserving bit-exact rounding, NaN handling, and channel weights for FFmpeg-decoded AC3/EAC3/DTS/TrueHD/AAC audio.
+- Optimize native PGS RLE decoding with a per-frame precomputed 256-entry premultiplied RGBA palette and NEON 16-byte run fills.
+- Move container prefix byte-marker scanning (Dolby Vision / HDR10 / HDR10+ / HEVC / Matroska) to a flat C++ Aho-Corasick automaton (`NativeStreamMarkers`) with lazy Java fallback, avoiding permanent Java heap tables and accelerating startup stream probing.
+- Extend the bounded native subtitle arena to parse `.srt` and `.vtt` external subtitles on demand while preserving unstyled HDR subtitle policy and Java fallback.
+- Publish Java32 and Java64 under `0.3.15` / `versionCode 30015` with the existing release certificate. All 4 C++ host test suites, 66 Java unit test suites, and both release builds passed.
 ## 0.3.14
 
 ### 中文

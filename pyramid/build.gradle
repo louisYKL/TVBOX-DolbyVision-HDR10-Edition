@@ -15,7 +15,8 @@ android {
             abiFilters "armeabi-v7a", "arm64-v8a"
         }
         python {
-            buildPython("E:/apk/tvbox/TVBoxOS-main/_runtime/python312/Python312/python.exe")
+            buildPython(System.getenv('TVBOX_BUILD_PYTHON') ?: (System.getProperty('os.name').startsWith('Windows')
+                    ? 'E:/tools/python312/python.exe' : 'python3'))
             pip {
                 install "lxml"
                 install "ujson"

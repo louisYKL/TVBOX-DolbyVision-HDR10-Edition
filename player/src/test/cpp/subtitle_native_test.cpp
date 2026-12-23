@@ -66,6 +66,35 @@ int main() {
          std::vector<std::vector<uint8_t>>{{0}, {0, 0x80}, {0, 0x85, 1}, {0, 0x40}, {1}}) {
         assert(!tvbox::decodePgs(invalid.data(), invalid.size(), palette, pixels, 20, 4, 2));
     }
+    // SRT native arena test (BOM, CRLF, multi-line, unsorted cues, plainText flag)
+    const std::string srt =
+        "\xef\xbb\xbf"
+        "2\r\n00:00:05,000 --> 00:00:07,500\r\nSecond cue\r\n\r\n"
+        "1\r\n00:00:01,250 --> 00:00:03,000\r\nLine A\r\nLine B\r\n";
+    auto* srtTrack = tvbox::AssTrack::createSrt(srt.data(), srt.size());
+    assert(srtTrack && srtTrack->count() == 2);
+    assert(srtTrack->find(1000, 0) == -1);
+    assert(srtTrack->find(2000, 0) == 0);
+    assert(srtTrack->find(6000, 0) == 1);
+    assert(srtTrack->read(0, 100));
+    meta = reinterpret_cast<int32_t*>(srtTrack->output());
+    assert(meta[0] == 1350 && meta[1] == 3100 && meta[9] == 1);
+    assert(std::string(srtTrack->output() + 64, meta[6]) == "Line A<br />Line B<br />");
+    delete srtTrack;
+
+    // WebVTT native arena test (MM:SS.mmm short form + cue settings + reject non-WEBVTT)
+    const std::string vtt =
+        "WEBVTT\n\n00:02.500 --> 00:04.250 align:start\nHello VTT\n";
+    auto* vttTrack = tvbox::AssTrack::createVtt(vtt.data(), vtt.size());
+    assert(vttTrack && vttTrack->count() == 1);
+    assert(vttTrack->find(3000, 0) == 0);
+    assert(vttTrack->read(0, 0));
+    meta = reinterpret_cast<int32_t*>(vttTrack->output());
+    assert(meta[0] == 2500 && meta[1] == 4250 && meta[9] == 1);
+    assert(std::string(vttTrack->output() + 64, meta[6]) == "Hello VTT<br />");
+    delete vttTrack;
+    assert(tvbox::AssTrack::createVtt(srt.data(), srt.size()) == nullptr);
+
     // Random malformed segments must stay within arena and pixel bounds.
     std::mt19937 random(314);
     for (int i = 0; i < 20000; ++i) {
@@ -76,8 +105,14 @@ int main() {
         auto* parsed =
             tvbox::AssTrack::create(reinterpret_cast<const char*>(input.data()), input.size());
         delete parsed;
+        auto* parsedSrt =
+            tvbox::AssTrack::createSrt(reinterpret_cast<const char*>(input.data()), input.size());
+        delete parsedSrt;
+        auto* parsedVtt =
+            tvbox::AssTrack::createVtt(reinterpret_cast<const char*>(input.data()), input.size());
+        delete parsedVtt;
     }
     std::puts(
-        "ASS/SSA arena, styles, overlap/seek, release, PGS RLE/premultiplication and malformed "
-        "input passed");
+        "ASS/SSA/SRT/VTT arena, styles, overlap/seek, release, PGS RLE/premultiplication and "
+        "malformed input passed");
 }

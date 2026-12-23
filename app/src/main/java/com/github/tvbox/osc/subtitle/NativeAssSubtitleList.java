@@ -20,7 +20,18 @@ final class NativeAssSubtitleList extends AbstractList<Subtitle> implements Auto
     private NativeAssSubtitleList(NativeAssTrack track) { this.track = track; }
 
     static NativeAssSubtitleList parse(String content) {
-        NativeAssTrack track = NativeAssTrack.parse(content);
+        return wrap(NativeAssTrack.parse(content));
+    }
+
+    static NativeAssSubtitleList parseSrt(String content) {
+        return wrap(NativeAssTrack.parseSrt(content));
+    }
+
+    static NativeAssSubtitleList parseVtt(String content) {
+        return wrap(NativeAssTrack.parseVtt(content));
+    }
+
+    private static NativeAssSubtitleList wrap(NativeAssTrack track) {
         if (track == null) return null;
         try {
             return new NativeAssSubtitleList(track);
@@ -56,20 +67,23 @@ final class NativeAssSubtitleList extends AbstractList<Subtitle> implements Auto
         int flags = buffer.getInt(8), alignment = buffer.getInt(12);
         int color = buffer.getInt(16), background = buffer.getInt(20);
         int textLength = buffer.getInt(24), fontLength = buffer.getInt(28), sizeLength = buffer.getInt(32);
+        boolean plainText = buffer.getInt(36) != 0;
         buffer.position(64);
         subtitle.content = readText(buffer, textLength);
-        Style style = new Style("native-ass");
-        style.font = readText(buffer, fontLength);
-        style.fontSize = readText(buffer, sizeLength);
-        style.color = String.format(Locale.ROOT, "%08x", color);
-        style.backgroundColor = String.format(Locale.ROOT, "%08x", background);
-        style.bold = (flags & 1) != 0;
-        style.italic = (flags & 2) != 0;
-        style.underline = (flags & 4) != 0;
-        String[] alignments = {"", "bottom-left", "bottom-center", "bottom-right",
-                "mid-left", "mid-center", "mid-right", "top-left", "top-center", "top-right"};
-        style.textAlign = alignment > 0 && alignment < alignments.length ? alignments[alignment] : "";
-        subtitle.style = style;
+        if (!plainText) {
+            Style style = new Style("native-ass");
+            style.font = readText(buffer, fontLength);
+            style.fontSize = readText(buffer, sizeLength);
+            style.color = String.format(Locale.ROOT, "%08x", color);
+            style.backgroundColor = String.format(Locale.ROOT, "%08x", background);
+            style.bold = (flags & 1) != 0;
+            style.italic = (flags & 2) != 0;
+            style.underline = (flags & 4) != 0;
+            String[] alignments = {"", "bottom-left", "bottom-center", "bottom-right",
+                    "mid-left", "mid-center", "mid-right", "top-left", "top-center", "top-right"};
+            style.textAlign = alignment > 0 && alignment < alignments.length ? alignments[alignment] : "";
+            subtitle.style = style;
+        }
         cachedIndex = index;
         cached = subtitle;
         return subtitle;

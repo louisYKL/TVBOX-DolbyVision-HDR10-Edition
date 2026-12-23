@@ -1,82 +1,89 @@
 param(
     [string[]]$Tasks = @(
-        ":app:assembleNormalRelease",
-        ":app:assembleJava64Release"
+        ':app:assembleNormalRelease',
+        ':app:assembleJava64Release'
     )
 )
 
-$ErrorActionPreference = "Stop"
-
+$ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-$runtimeRoot = Join-Path $repoRoot "_runtime"
-$jdkParent = Join-Path $runtimeRoot "jdk\\temurin11"
-$jdkRoot = Join-Path $jdkParent "jdk-11.0.32.1+1"
-$sdkRoot = Join-Path $runtimeRoot "android-sdk"
-$gradleHome = Join-Path $runtimeRoot "gradle-home"
-$androidUserHome = Join-Path $runtimeRoot "android-user-home"
-$androidSdkHome = Join-Path $runtimeRoot "android-home"
-$homeRoot = Join-Path $runtimeRoot "home"
-$localAppData = Join-Path $runtimeRoot "localappdata"
-$appData = Join-Path $runtimeRoot "appdata"
-$tmpRoot = Join-Path $runtimeRoot "tmp"
-$androidHomeDir = Join-Path $homeRoot ".android"
-$keystoreSource = Join-Path $androidSdkHome "debug.keystore"
-$keystoreTargets = @(
-    (Join-Path $androidUserHome "debug.keystore"),
-    (Join-Path $androidHomeDir "debug.keystore")
-)
+. (Join-Path $repoRoot 'scripts\local-build-environment.ps1')
+$context = New-TvboxBuildEnvironment 'build'
+$gradle = Join-Path $tvboxToolsRoot 'gradle-7.3.3\bin\gradle.bat'
+$artifactRoot = Join-Path $tvboxDataRoot "artifacts\$($context.RunId)"
+$exitCode = 1
+$gradleStarted = $false
 
-$requiredDirs = @(
-    $androidUserHome,
-    $androidSdkHome,
-    $homeRoot,
-    $localAppData,
-    $appData,
-    $tmpRoot,
-    $androidHomeDir
-)
-
-if (-not (Test-Path (Join-Path $jdkRoot "bin\\java.exe"))) {
-    $detectedJdk = Get-ChildItem $jdkParent -Directory -ErrorAction SilentlyContinue |
-        Where-Object { Test-Path (Join-Path $_.FullName "bin\\java.exe") } |
-        Select-Object -First 1
-    if ($null -ne $detectedJdk) {
-        $jdkRoot = $detectedJdk.FullName
+try {
+    foreach ($requiredFile in @($gradle, (Join-Path $env:JAVA_HOME 'bin\java.exe'),
+            (Join-Path $env:ANDROID_HOME 'platforms\android-34\android.jar'), $env:TVBOX_KEYSTORE)) {
+        if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) {
+            throw "Missing $requiredFile. Run setup-local-runtime.ps1 and restore the existing signing file."
+        }
     }
-}
+    $certificate = & (Join-Path $env:JAVA_HOME 'bin\keytool.exe') -list -v `
+        -keystore $env:TVBOX_KEYSTORE -storepass android -alias androiddebugkey 2>&1
+    if ($LASTEXITCODE -ne 0 -or ($certificate -join "`n") -notmatch
+            '7C:05:DE:51:7B:C5:1E:22:F7:82:B2:36:97:04:C7:4D:45:9A:A1:5D:4E:00:74:F1:F2:C3:49:1C:C7:6D:6B:BC') {
+        throw 'The signing certificate does not match the historical TVBox certificate.'
+    }
 
-foreach ($dir in $requiredDirs) {
-    New-Item -ItemType Directory -Force $dir | Out-Null
-}
-
-if (Test-Path $keystoreSource) {
-    foreach ($target in $keystoreTargets) {
-        if (-not (Test-Path $target)) {
-            Copy-Item $keystoreSource $target -Force
+    New-Item -ItemType Directory -Force $artifactRoot | Out-Null
+    Write-Host "Build workspace $($context.RunRoot)"
+    Write-Host "Final artifacts $artifactRoot"
+    $gradleStarted = $true
+    & $gradle --project-dir $repoRoot --project-cache-dir (Join-Path $context.RunRoot 'project-cache') `
+        --no-daemon --no-build-cache --console=plain @Tasks 2>&1 |
+        Tee-Object -FilePath (Join-Path $artifactRoot 'build.log')
+    $exitCode = $LASTEXITCODE
+} catch {
+    Write-Warning $_
+    $exitCode = 1
+} finally {
+    try {
+        # Preserve APKs, metadata and verification reports before deleting intermediates.
+        if (Test-Path -LiteralPath $context.BuildRoot) {
+            foreach ($module in Get-ChildItem -LiteralPath $context.BuildRoot -Directory) {
+                foreach ($name in @('outputs', 'reports', 'test-results')) {
+                    $source = Join-Path $module.FullName $name
+                    if (Test-Path -LiteralPath $source) {
+                        $target = Join-Path $artifactRoot $module.Name
+                        New-Item -ItemType Directory -Force $target | Out-Null
+                        Copy-Item -LiteralPath $source -Destination $target -Recurse -Force
+                    }
+                }
+            }
+        }
+        if (Test-Path -LiteralPath $artifactRoot) {
+            $checksums = @(Get-ChildItem -LiteralPath $artifactRoot -Recurse -Filter '*.apk' | ForEach-Object {
+                $relative = $_.FullName.Substring($artifactRoot.Length + 1).Replace('\', '/')
+                (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() + "  $relative"
+            })
+            if ($checksums.Count) {
+                $checksums | Set-Content -LiteralPath (Join-Path $artifactRoot 'SHA256SUMS.txt') -Encoding ASCII
+            }
+        }
+    } catch {
+        Write-Warning "Could not preserve build artifacts. $_"
+        $exitCode = 1
+    } finally {
+        try {
+            if ($gradleStarted) {
+                & $gradle --stop --console=plain *> $null
+                if ($LASTEXITCODE -ne 0) { $exitCode = 1 }
+            }
+        } catch {
+            Write-Warning "Could not stop the build's Gradle processes. $_"
+            $exitCode = 1
+        } finally {
+            try {
+                Close-TvboxBuildEnvironment $context
+                Write-Host 'TVBox build caches and intermediates removed.'
+            } catch {
+                Write-Warning "Cache cleanup failed. $_"
+                $exitCode = 1
+            }
         }
     }
 }
-
-$env:JAVA_HOME = $jdkRoot
-$env:GRADLE_USER_HOME = $gradleHome
-$env:ANDROID_HOME = $sdkRoot
-$env:ANDROID_SDK_ROOT = $sdkRoot
-$env:ANDROID_USER_HOME = $androidUserHome
-$env:HOME = $homeRoot
-$env:USERPROFILE = $homeRoot
-$env:HOMEDRIVE = ([System.IO.Path]::GetPathRoot($homeRoot)).TrimEnd('\')
-$env:HOMEPATH = $homeRoot.Substring($env:HOMEDRIVE.Length)
-$env:LOCALAPPDATA = $localAppData
-$env:APPDATA = $appData
-$env:TEMP = $tmpRoot
-$env:TMP = $tmpRoot
-
-$sdkDirForProperties = $sdkRoot -replace "\\", "/"
-Set-Content -Path (Join-Path $repoRoot "local.properties") -Encoding ASCII -Value "sdk.dir=$sdkDirForProperties"
-
-Write-Host "Using JAVA_HOME=$env:JAVA_HOME"
-Write-Host "Using ANDROID_HOME=$env:ANDROID_HOME"
-Write-Host "Using GRADLE_USER_HOME=$env:GRADLE_USER_HOME"
-
-& (Join-Path $repoRoot "gradlew.bat") @Tasks --console=plain
-exit $LASTEXITCODE
+exit $exitCode

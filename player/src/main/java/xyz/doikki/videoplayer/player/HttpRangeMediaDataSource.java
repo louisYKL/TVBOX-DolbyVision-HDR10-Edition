@@ -3464,22 +3464,39 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
         long end = start + maxBytes - 1L;
         try (RangeBodyBuffer buffer = new RangeBodyBuffer((int) maxBytes)) {
             initial.body().source().skip(skipBytes);
+            int pendingReportedBytes = 0;
             while (buffer.length < maxBytes) {
                 if (isRangeRequestCancelled(prefetchId)) {
+                    if (pendingReportedBytes > 0) {
+                        recordPayloadBytes(pendingReportedBytes);
+                        pendingReportedBytes = 0;
+                    }
                     throw new IOException("Range body cancelled");
                 }
                 try {
                     int read = buffer.read(current.body().source());
                     if (read < 0) {
+                        if (pendingReportedBytes > 0) {
+                            recordPayloadBytes(pendingReportedBytes);
+                            pendingReportedBytes = 0;
+                        }
                         if (attempts > 0) {
                             throw new IOException("Range continuation ended before " + end);
                         }
                         break;
                     }
                     if (read > 0) {
-                        recordPayloadBytes(read);
+                        pendingReportedBytes += read;
+                        if (pendingReportedBytes >= 65536 || read < 8192) {
+                            recordPayloadBytes(pendingReportedBytes);
+                            pendingReportedBytes = 0;
+                        }
                     }
                 } catch (IOException interruptedBody) {
+                    if (pendingReportedBytes > 0) {
+                        recordPayloadBytes(pendingReportedBytes);
+                        pendingReportedBytes = 0;
+                    }
                     long elapsedMs = TimeUnit.NANOSECONDS.toMillis(
                             System.nanoTime() - recoveryStartedAtNanos);
                     if (buffer.length == 0 || isRangeRequestCancelled(prefetchId)
@@ -3524,6 +3541,9 @@ public final class HttpRangeMediaDataSource extends MediaDataSource {
                     }
                     current = resumed;
                 }
+            }
+            if (pendingReportedBytes > 0) {
+                recordPayloadBytes(pendingReportedBytes);
             }
             if (isRangeRequestCancelled(prefetchId)) {
                 throw new IOException("Range body cancelled before commit");

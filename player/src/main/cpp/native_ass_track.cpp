@@ -12,6 +12,20 @@ extern "C" JNIEXPORT jlong JNICALL Java_xyz_doikki_videoplayer_player_NativeAssT
         return 0;
     return reinterpret_cast<jlong>(AssTrack::create(data, length));
 }
+extern "C" JNIEXPORT jlong JNICALL Java_xyz_doikki_videoplayer_player_NativeAssTrack_nativeOpenSrt(
+    JNIEnv* env, jclass, jobject input, jint length) {
+    auto* data = static_cast<const char*>(env->GetDirectBufferAddress(input));
+    if (data == nullptr || length < 0 || length > env->GetDirectBufferCapacity(input))
+        return 0;
+    return reinterpret_cast<jlong>(AssTrack::createSrt(data, length));
+}
+extern "C" JNIEXPORT jlong JNICALL Java_xyz_doikki_videoplayer_player_NativeAssTrack_nativeOpenVtt(
+    JNIEnv* env, jclass, jobject input, jint length) {
+    auto* data = static_cast<const char*>(env->GetDirectBufferAddress(input));
+    if (data == nullptr || length < 0 || length > env->GetDirectBufferCapacity(input))
+        return 0;
+    return reinterpret_cast<jlong>(AssTrack::createVtt(data, length));
+}
 extern "C" JNIEXPORT jobject JNICALL
 Java_xyz_doikki_videoplayer_player_NativeAssTrack_nativeOutput(JNIEnv* env, jclass, jlong handle) {
     auto* track = reinterpret_cast<AssTrack*>(handle);

@@ -18,6 +18,18 @@ public final class NativeAssTrack implements AutoCloseable {
     }
 
     public static NativeAssTrack parse(String content) {
+        return parseInternal(content, 0);
+    }
+
+    public static NativeAssTrack parseSrt(String content) {
+        return parseInternal(content, 1);
+    }
+
+    public static NativeAssTrack parseVtt(String content) {
+        return parseInternal(content, 2);
+    }
+
+    private static NativeAssTrack parseInternal(String content, int format) {
         if (!NativeRangeBuffer.isAvailable() || content == null || content.length() > 8 * 1024 * 1024) return null;
         long handle = 0;
         // A temporary mmap is released immediately after the arena has copied the UTF-8 input.
@@ -26,7 +38,9 @@ public final class NativeAssTrack implements AutoCloseable {
             if (input == null) return null;
             ByteBuffer buffer = input.writableBuffer();
             if (!StandardCharsets.UTF_8.newEncoder().encode(CharBuffer.wrap(content), buffer, true).isUnderflow()) return null;
-            handle = nativeOpen(buffer, buffer.position());
+            handle = format == 1 ? nativeOpenSrt(buffer, buffer.position())
+                    : format == 2 ? nativeOpenVtt(buffer, buffer.position())
+                    : nativeOpen(buffer, buffer.position());
             if (handle == 0) return null;
             ByteBuffer output = nativeOutput(handle);
             if (output == null) { nativeClose(handle); return null; }
@@ -58,6 +72,8 @@ public final class NativeAssTrack implements AutoCloseable {
     }
 
     private static native long nativeOpen(ByteBuffer input, int length);
+    private static native long nativeOpenSrt(ByteBuffer input, int length);
+    private static native long nativeOpenVtt(ByteBuffer input, int length);
     private static native ByteBuffer nativeOutput(long handle);
     private static native int nativeCount(long handle);
     private static native int nativeFind(long handle, long position, long delay);

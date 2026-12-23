@@ -260,6 +260,12 @@ public class SubtitleLoader {
         if (lower.endsWith(".ass") || lower.endsWith(".ssa")) {
             result.nativeSubtitles = NativeAssSubtitleList.parse(content);
             if (result.nativeSubtitles != null) return;
+        } else if (lower.endsWith(".srt")) {
+            result.nativeSubtitles = NativeAssSubtitleList.parseSrt(content);
+            if (result.nativeSubtitles != null) return;
+        } else if (lower.endsWith(".vtt")) {
+            result.nativeSubtitles = NativeAssSubtitleList.parseVtt(content);
+            if (result.nativeSubtitles != null) return;
         }
         // Unavailable native library, unsupported input and arena limits use the existing parser.
         result.timedTextObject = loadAndParse(new ByteArrayInputStream(content.getBytes()), name);

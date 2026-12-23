@@ -4,6 +4,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.concurrent.CancellationException;
+import xyz.doikki.videoplayer.player.NativeStreamMarkers;
 
 /** Allocation-bounded, single-pass ASCII metadata scan over a binary container prefix. */
 final class VideoStreamByteMarkers {
@@ -19,23 +20,39 @@ final class VideoStreamByteMarkers {
     private static final int PROFILE_7 = 1 << 21;
     private static final int PROFILE_8 = 1 << 22;
     private static final int ALPHABET_SIZE = 44;
-    private static final Matcher MATCHER = buildMatcher();
+
+    private static final class MatcherHolder {
+        static final Matcher INSTANCE = buildMatcher();
+    }
 
     private VideoStreamByteMarkers() { }
 
     static boolean contains(byte[] data, int length, int marker) {
         throwIfCancelled();
         int limit = data == null ? 0 : Math.max(0, Math.min(length, data.length));
+        if (limit == 0) {
+            return false;
+        }
+        if (NativeStreamMarkers.isAvailable()) {
+            try {
+                boolean found = NativeStreamMarkers.contains(data, limit, marker);
+                throwIfCancelled();
+                return found;
+            } catch (LinkageError ignored) {
+                // Fall back to Java automaton if native library symbol is unavailable.
+            }
+        }
         if ((marker & MATROSKA) != 0 && limit >= 4 && (data[0] & 255) == 0x1a
                 && data[1] == 0x45 && (data[2] & 255) == 0xdf && (data[3] & 255) == 0xa3) {
             return true;
         }
+        Matcher matcher = MatcherHolder.INSTANCE;
         int state = 0;
         for (int offset = 0; offset < limit; offset++) {
             if ((offset & 0x3fff) == 0) throwIfCancelled();
             int symbol = symbol(data[offset] & 255);
-            state = symbol < 0 ? 0 : MATCHER.transitions[state][symbol];
-            if ((MATCHER.outputs[state] & marker) != 0) return true;
+            state = symbol < 0 ? 0 : matcher.transitions[state][symbol];
+            if ((matcher.outputs[state] & marker) != 0) return true;
         }
         return false;
     }
@@ -43,8 +60,21 @@ final class VideoStreamByteMarkers {
     static Scan scan(byte[] data, int length) {
         throwIfCancelled();
         int limit = data == null ? 0 : Math.max(0, Math.min(length, data.length));
+        if (limit == 0) {
+            return new Scan(0, -1);
+        }
+        if (NativeStreamMarkers.isAvailable()) {
+            try {
+                long packed = NativeStreamMarkers.scanPacked(data, limit);
+                throwIfCancelled();
+                return new Scan((int) (packed >>> 32), (int) packed);
+            } catch (LinkageError ignored) {
+                // Fall back to Java automaton if native library symbol is unavailable.
+            }
+        }
         int flags = limit >= 4 && (data[0] & 255) == 0x1a && data[1] == 0x45
                 && (data[2] & 255) == 0xdf && (data[3] & 255) == 0xa3 ? MATROSKA : 0;
+        Matcher matcher = MatcherHolder.INSTANCE;
         int state = 0;
         int[] profiles = new int[PROFILE_COUNT];
         Arrays.fill(profiles, -1);
@@ -53,8 +83,8 @@ final class VideoStreamByteMarkers {
                 throwIfCancelled();
             }
             int symbol = symbol(data[offset] & 255);
-            state = symbol < 0 ? 0 : MATCHER.transitions[state][symbol];
-            int found = MATCHER.outputs[state];
+            state = symbol < 0 ? 0 : matcher.transitions[state][symbol];
+            int found = matcher.outputs[state];
             flags |= found;
             // Keep every recognized Dolby Vision codec-string alias in profile parsing.
             if ((found >>> PROFILE_BASE_BIT) != 0) {

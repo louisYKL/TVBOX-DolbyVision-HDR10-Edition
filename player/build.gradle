@@ -8,6 +8,7 @@ android {
 
     externalNativeBuild {
         cmake {
+            buildStagingDirectory new File(rootProject.ext.tvboxBuildRoot, 'native-staging/player')
             path file('src/main/cpp/CMakeLists.txt')
             version '3.22.1'
         }

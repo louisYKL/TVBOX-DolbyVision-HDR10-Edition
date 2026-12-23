@@ -56,6 +56,16 @@ void downmix(const uint8_t* input, uint8_t* output, int channels, int frames) {
         input += processed * channels * SampleBytes;
         output += processed * 4;
         frames -= processed;
+    } else if constexpr (Encoding == kPcm32) {
+        const int processed = tvbox::downmixPcm32Neon(input, output, channels, frames);
+        input += processed * channels * SampleBytes;
+        output += processed * 4;
+        frames -= processed;
+    } else if constexpr (Encoding == kPcmFloat) {
+        const int processed = tvbox::downmixPcmFloatNeon(input, output, channels, frames);
+        input += processed * channels * SampleBytes;
+        output += processed * 4;
+        frames -= processed;
     }
     // One JNI call processes the decoder buffer without per-frame arrays or JNI copies.
     for (int frame = 0; frame < frames; ++frame, input += channels * SampleBytes, output += 4) {

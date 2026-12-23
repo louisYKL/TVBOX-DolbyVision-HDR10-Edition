@@ -120,6 +120,14 @@ class AssTrack {
         }
         return track;
     }
+
+    static AssTrack* createSrt(const char* data, size_t size) {
+        return createPlainText(data, size, false);
+    }
+
+    static AssTrack* createVtt(const char* data, size_t size) {
+        return createPlainText(data, size, true);
+    }
     ~AssTrack() {
         free(arena_);
     }
@@ -166,6 +174,21 @@ class AssTrack {
         meta[4] = static_cast<int32_t>(style.color);
         meta[5] = static_cast<int32_t>(style.background);
         size_t written = 64;
+        if (plainText_) {
+            Text text = cue.text;
+            while (!text.empty()) {
+                Text line = nextLine(text);
+                if (!line.empty()) {
+                    memcpy(output_ + written, line.data(), line.size());
+                    written += line.size();
+                    memcpy(output_ + written, "<br />", 6);
+                    written += 6;
+                }
+            }
+            meta[6] = static_cast<int32_t>(written - 64);
+            meta[9] = 1;
+            return true;
+        }
         bool drawing = false;
         for (size_t i = 0; i < cue.text.size();) {
             char c = cue.text[i++];
@@ -361,11 +384,192 @@ class AssTrack {
         }
         return cueCount_ > 0;
     }
+
+    static bool parseDigitPair(Text s, size_t pos, int& out) {
+        if (pos + 2 > s.size()) return false;
+        const char a = s[pos], b = s[pos + 1];
+        if (a < '0' || a > '9' || b < '0' || b > '9') return false;
+        out = (a - '0') * 10 + (b - '0');
+        return true;
+    }
+
+    static int parseSrtVttTimestamp(Text raw) {
+        Text s = trim(raw);
+        // Strip trailing WebVTT cue settings (after first space/tab).
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == ' ' || s[i] == '\t') {
+                s = s.substr(0, i);
+                break;
+            }
+        }
+        if (s.empty()) return -1;
+        size_t sep = s.find(',');
+        if (sep == Text::npos) sep = s.find('.');
+        if (sep == Text::npos || sep + 1 >= s.size()) return -1;
+        Text hms = s.substr(0, sep);
+        Text frac = s.substr(sep + 1);
+        int ms = 0;
+        size_t fracDigits = 0;
+        for (char c : frac) {
+            if (c < '0' || c > '9') return -1;
+            if (fracDigits < 3) {
+                ms = ms * 10 + (c - '0');
+            }
+            ++fracDigits;
+        }
+        if (fracDigits == 0) return -1;
+        if (fracDigits == 1) ms *= 100;
+        else if (fracDigits == 2) ms *= 10;
+
+        size_t c1 = hms.find(':');
+        if (c1 == Text::npos) return -1;
+        size_t c2 = hms.find(':', c1 + 1);
+        int hours = 0, minutes = 0, seconds = 0;
+        if (c2 == Text::npos) {
+            // MM:SS.mmm (WebVTT short form)
+            Text minPart = hms.substr(0, c1);
+            Text secPart = hms.substr(c1 + 1);
+            if (minPart.empty() || secPart.size() != 2) return -1;
+            for (char c : minPart) {
+                if (c < '0' || c > '9' || minutes > 100000) return -1;
+                minutes = minutes * 10 + (c - '0');
+            }
+            if (!parseDigitPair(secPart, 0, seconds) || seconds >= 60) return -1;
+        } else {
+            // HH:MM:SS,mmm or HH:MM:SS.mmm
+            Text hrPart = hms.substr(0, c1);
+            Text minPart = hms.substr(c1 + 1, c2 - c1 - 1);
+            Text secPart = hms.substr(c2 + 1);
+            if (hrPart.empty() || minPart.size() != 2 || secPart.size() != 2) return -1;
+            for (char c : hrPart) {
+                if (c < '0' || c > '9' || hours > 10000) return -1;
+                hours = hours * 10 + (c - '0');
+            }
+            if (!parseDigitPair(minPart, 0, minutes) || minutes >= 60) return -1;
+            if (!parseDigitPair(secPart, 0, seconds) || seconds >= 60) return -1;
+        }
+        int64_t total = static_cast<int64_t>(hours) * 3600000 +
+                        static_cast<int64_t>(minutes) * 60000 +
+                        static_cast<int64_t>(seconds) * 1000 + ms;
+        return total >= 0 && total <= INT32_MAX ? static_cast<int>(total) : -1;
+    }
+
+    static bool parseTimingLine(Text line, int& startOut, int& endOut) {
+        size_t arrow = line.find("-->");
+        if (arrow == Text::npos) return false;
+        int start = parseSrtVttTimestamp(line.substr(0, arrow));
+        int end = parseSrtVttTimestamp(line.substr(arrow + 3));
+        if (start < 0 || end < start) return false;
+        startOut = start;
+        endOut = end;
+        return true;
+    }
+
+    static AssTrack* createPlainText(const char* data, size_t size, bool isVtt) {
+        if (data == nullptr || size == 0 || size > kMaxInput) return nullptr;
+        Text source(data, size);
+        // Strip UTF-8 BOM if present.
+        if (source.size() >= 3 && static_cast<uint8_t>(source[0]) == 0xEF &&
+            static_cast<uint8_t>(source[1]) == 0xBB && static_cast<uint8_t>(source[2]) == 0xBF) {
+            source.remove_prefix(3);
+        }
+        // First pass: count valid timing lines and bound longest cue text.
+        Text rest = source;
+        size_t cues = 0, longestCueBytes = 0, longestCueLines = 1;
+        while (!rest.empty()) {
+            Text line = nextLine(rest);
+            int s = 0, e = 0;
+            if (!parseTimingLine(line, s, e)) continue;
+            ++cues;
+            size_t cueBytes = 0, cueLines = 0;
+            while (!rest.empty()) {
+                Text textLine = nextLine(rest);
+                if (textLine.empty()) break;
+                cueBytes += textLine.size();
+                ++cueLines;
+            }
+            if (cueBytes > longestCueBytes) longestCueBytes = cueBytes;
+            if (cueLines > longestCueLines) longestCueLines = cueLines;
+        }
+        if (cues == 0 || cues > 100000) return nullptr;
+        const size_t sourceSize = source.size();
+        const size_t output = 64 + longestCueBytes + longestCueLines * 6 + 64;
+        const size_t inputAligned = (sourceSize + 1 + 7) & ~size_t(7);
+        const size_t bytes = inputAligned + cues * sizeof(AssCue) + output;
+        if (bytes > kMaxArena) return nullptr;
+        auto* track = new (std::nothrow) AssTrack();
+        if (track == nullptr) return nullptr;
+        track->plainText_ = true;
+        track->arena_ = static_cast<char*>(malloc(bytes));
+        if (track->arena_ == nullptr) {
+            delete track;
+            return nullptr;
+        }
+        memcpy(track->arena_, source.data(), sourceSize);
+        track->arena_[sourceSize] = 0;
+        track->cues_ = reinterpret_cast<AssCue*>(track->arena_ + inputAligned);
+        track->styles_ = nullptr;
+        track->output_ = reinterpret_cast<char*>(track->cues_ + cues);
+        track->outputCapacity_ = output;
+        if (!track->parsePlainText(Text(track->arena_, sourceSize), isVtt)) {
+            delete track;
+            return nullptr;
+        }
+        return track;
+    }
+
+    bool parsePlainText(Text input, bool isVtt) {
+        if (isVtt) {
+            Text first = nextLine(input);
+            // WebVTT files start with WEBVTT; tolerate leading blank lines.
+            while (first.empty() && !input.empty()) first = nextLine(input);
+            if (first.size() < 6 || !equalAscii(first.substr(0, 6), "WEBVTT")) {
+                return false;
+            }
+        }
+        while (!input.empty()) {
+            Text line = nextLine(input);
+            int start = 0, end = 0;
+            if (!parseTimingLine(line, start, end)) continue;
+            const char* bodyStart = input.data();
+            const char* bodyEnd = bodyStart;
+            bool hasText = false;
+            while (!input.empty()) {
+                const char* lineStart = input.data();
+                Text textLine = nextLine(input);
+                if (textLine.empty()) break;
+                if (!hasText) {
+                    bodyStart = lineStart;
+                    hasText = true;
+                }
+                bodyEnd = textLine.data() + textLine.size();
+            }
+            if (!hasText) continue;
+            AssCue cue{};
+            cue.start = start;
+            cue.end = end;
+            cue.order = static_cast<uint32_t>(cueCount_);
+            cue.style = -1;
+            cue.text = Text(bodyStart, static_cast<size_t>(bodyEnd - bodyStart));
+            new (cues_ + cueCount_++) AssCue(cue);
+        }
+        std::sort(cues_, cues_ + cueCount_, [](const AssCue& a, const AssCue& b) {
+            return a.start < b.start || (a.start == b.start && a.order < b.order);
+        });
+        int maxEnd = 0;
+        for (int i = 0; i < cueCount_; ++i) {
+            maxEnd = std::max(maxEnd, cues_[i].end);
+            cues_[i].maxEnd = maxEnd;
+        }
+        return cueCount_ > 0;
+    }
+
     char* arena_ = nullptr;
     AssCue* cues_ = nullptr;
     AssStyle* styles_ = nullptr;
     char* output_ = nullptr;
     size_t outputCapacity_ = 0;
     int cueCount_ = 0, styleCount_ = 0;
+    bool plainText_ = false;
 };
 }  // namespace tvbox

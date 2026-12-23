@@ -19,7 +19,12 @@ buildscript {
     }
 }
 
+// Windows builds are launched by build-local.ps1, which removes this workspace.
+ext.tvboxBuildRoot = System.getenv('TVBOX_BUILD_ROOT') ?: (System.getProperty('os.name').startsWith('Windows')
+        ? 'E:/tools/toolscache/tvbox/manual/build' : new File(rootDir, '_build-v0.3.14').path)
+
 allprojects {
+    buildDir = new File(rootProject.ext.tvboxBuildRoot, project == rootProject ? 'root' : project.name)
     repositories {
         google()
         mavenCentral()

@@ -8,14 +8,92 @@
 namespace {
 // ExoPlayer's 64 KiB blocks share one virtual reservation. Pages are committed only
 // when written, discarded on trim, and the entire mapping is unmapped at zero owners.
-// Large Range windows retain their existing separately budgeted mmap lifetime.
+// Rolling 24 MiB Range windows reuse up to two active-playback slabs to avoid repeated
+// mmap/munmap TLB shootdowns and 6,144 zero-fill page faults per window; when active
+// Range slab count drops to zero, all pooled slabs are unmapped immediately.
 constexpr std::size_t kSampleBlock = 64 * 1024;
 constexpr std::size_t kSampleSlots = 96 * 1024 * 1024 / kSampleBlock;
+constexpr std::size_t kRangeSlabBytes = 24 * 1024 * 1024;
+constexpr std::size_t kMaxPooledRangeSlabs = 2;
+
 std::mutex sampleMutex;
 void* sampleMapping = nullptr;
 std::array<uint16_t, kSampleSlots> freeSampleSlots{};
 std::array<bool, kSampleSlots> liveSampleSlots{};
 std::size_t freeSampleCount = 0;
+
+std::mutex rangeSlabMutex;
+std::array<void*, kMaxPooledRangeSlabs> pooledRangeSlabs{};
+std::size_t pooledRangeSlabCount = 0;
+std::size_t activeRangeSlabCount = 0;
+
+void* allocateRangeSlab() {
+    std::lock_guard<std::mutex> lock(rangeSlabMutex);
+    void* mapping = nullptr;
+    if (pooledRangeSlabCount > 0) {
+        mapping = pooledRangeSlabs[--pooledRangeSlabCount];
+        pooledRangeSlabs[pooledRangeSlabCount] = nullptr;
+    } else {
+        mapping = mmap(nullptr, kRangeSlabBytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapping == MAP_FAILED) return nullptr;
+    }
+    ++activeRangeSlabCount;
+    return mapping;
+}
+
+void releaseRangeSlab(void* mapping, std::size_t mappedBytes) {
+    if (mappedBytes != kRangeSlabBytes) {
+        munmap(mapping, mappedBytes);
+        return;
+    }
+    std::array<void*, kMaxPooledRangeSlabs + 1> toUnmap{};
+    std::size_t unmapCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(rangeSlabMutex);
+        if (activeRangeSlabCount > 0) {
+            --activeRangeSlabCount;
+        }
+        if (activeRangeSlabCount == 0) {
+            // Playback stopped or closed: immediately return every pooled slab to the OS.
+            toUnmap[unmapCount++] = mapping;
+            while (pooledRangeSlabCount > 0) {
+                toUnmap[unmapCount++] = pooledRangeSlabs[--pooledRangeSlabCount];
+                pooledRangeSlabs[pooledRangeSlabCount] = nullptr;
+            }
+        } else if (pooledRangeSlabCount < kMaxPooledRangeSlabs) {
+            pooledRangeSlabs[pooledRangeSlabCount++] = mapping;
+        } else {
+            toUnmap[unmapCount++] = mapping;
+        }
+    }
+    for (std::size_t i = 0; i < unmapCount; ++i) {
+        munmap(toUnmap[i], kRangeSlabBytes);
+    }
+}
+
+void noteRangeSlabTrimmed(std::size_t originalBytes, std::size_t retainedBytes) {
+    if (originalBytes != kRangeSlabBytes || retainedBytes == kRangeSlabBytes) {
+        return;
+    }
+    std::array<void*, kMaxPooledRangeSlabs> toUnmap{};
+    std::size_t unmapCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(rangeSlabMutex);
+        if (activeRangeSlabCount > 0) {
+            --activeRangeSlabCount;
+        }
+        if (activeRangeSlabCount == 0) {
+            while (pooledRangeSlabCount > 0) {
+                toUnmap[unmapCount++] = pooledRangeSlabs[--pooledRangeSlabCount];
+                pooledRangeSlabs[pooledRangeSlabCount] = nullptr;
+            }
+        }
+    }
+    for (std::size_t i = 0; i < unmapCount; ++i) {
+        munmap(toUnmap[i], kRangeSlabBytes);
+    }
+}
 
 bool sampleSlot(void* address, std::size_t& slot) {
     if (sampleMapping == nullptr) return false;
@@ -78,15 +156,24 @@ Java_xyz_doikki_videoplayer_player_NativeRangeBuffer_nativeAllocate(
         return nullptr;
     }
     auto length = static_cast<std::size_t>(capacity);
-    void* mapping = length == kSampleBlock ? allocateSampleBlock() : nullptr;
-    if (mapping == nullptr) mapping = mmap(nullptr, length, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* mapping = nullptr;
+    if (length == kSampleBlock) {
+        mapping = allocateSampleBlock();
+    } else if (length == kRangeSlabBytes) {
+        mapping = allocateRangeSlab();
+    }
+    if (mapping == nullptr) {
+        mapping = mmap(nullptr, length, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    }
     if (mapping == MAP_FAILED) {
         return nullptr;
     }
     jobject buffer = env->NewDirectByteBuffer(mapping, capacity);
     if (buffer == nullptr) {
-        if (!releaseSampleBlock(mapping)) munmap(mapping, length);
+        if (!releaseSampleBlock(mapping)) {
+            releaseRangeSlab(mapping, length);
+        }
     }
     return buffer;
 }
@@ -111,8 +198,11 @@ Java_xyz_doikki_videoplayer_player_NativeRangeBuffer_nativeTrim(
         return static_cast<jint>(capacity);
     }
     auto* unused = static_cast<char*>(mapping) + retained;
-    return munmap(unused, static_cast<std::size_t>(capacity) - retained) == 0
-           ? static_cast<jint>(retained) : static_cast<jint>(capacity);
+    if (munmap(unused, static_cast<std::size_t>(capacity) - retained) == 0) {
+        noteRangeSlabTrimmed(static_cast<std::size_t>(capacity), retained);
+        return static_cast<jint>(retained);
+    }
+    return static_cast<jint>(capacity);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -120,6 +210,8 @@ Java_xyz_doikki_videoplayer_player_NativeRangeBuffer_nativeRelease(
         JNIEnv* env, jclass, jobject buffer, jint mappedBytes) {
     void* mapping = env->GetDirectBufferAddress(buffer);
     if (mapping != nullptr && mappedBytes > 0) {
-        if (!releaseSampleBlock(mapping)) munmap(mapping, static_cast<std::size_t>(mappedBytes));
+        if (!releaseSampleBlock(mapping)) {
+            releaseRangeSlab(mapping, static_cast<std::size_t>(mappedBytes));
+        }
     }
 }

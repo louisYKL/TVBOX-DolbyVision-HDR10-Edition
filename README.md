@@ -5,15 +5,15 @@
 > 面向 Android TV、手机和平板的 TVBox 分支，重点维护设备硬解、HDR、字幕和有界流式缓存。
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.14"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.14-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.15"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.15-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Android%20TV%20%2F%20Android-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
   <img alt="HDR" src="https://img.shields.io/badge/HDR-HDR10%20%7C%20HDR10%2B%20%7C%20Dolby%20Vision-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
 </p>
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.14">下载 0.3.14</a> ·
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.15">下载 0.3.15</a> ·
   <a href="README.en.md">English</a> ·
-  <a href="0.3.14/RELEASE_NOTES.md">本次更新说明</a>
+  <a href="CHANGELOG.md">更新日志</a>
 </p>
 
 </div>
@@ -24,19 +24,19 @@
 
 | 安装包 | ABI | 适用设备 |
 | --- | --- | --- |
-| [TVBox_v0.3.14_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.14/TVBox_v0.3.14_java32.apk) | `armeabi-v7a` | 32 位 Android TV、智慧屏与盒子 |
-| [TVBox_v0.3.14_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.14/TVBox_v0.3.14_java64.apk) | `arm64-v8a` | 64 位手机、平板与盒子 |
+| [TVBox_v0.3.15_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.15/TVBox_v0.3.15_java32.apk) | `armeabi-v7a` | 32 位 Android TV、智慧屏与盒子 |
+| [TVBox_v0.3.15_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.15/TVBox_v0.3.15_java64.apk) | `arm64-v8a` | 64 位手机、平板与盒子 |
 
-版本号为 `0.3.14`，`versionCode` 为 `30014`。发布目录同时提供校验文件，历史更新保留在 [CHANGELOG](CHANGELOG.md)。
+版本号为 `0.3.15`，`versionCode` 为 `30015`。发布页同时提供 `SHA256SUMS.txt` 校验文件，完整历史更新保留在 [CHANGELOG](CHANGELOG.md)。
 
-## 0.3.14 更新重点
+## 0.3.15 更新重点
 
-- ExoPlayer 样本数据采用 C++ 有界块池，Range 数据通过直接缓冲区读写，减少持续播放期间的大数组分配。
-- ARM32 显式启用 NEON，批量处理 PCM16 5.1/7.1 下混与 HEVC 起始码扫描，兼容层过滤保持原地操作。
-- ASS/SSA 时间轴与样式采用 Native Arena，按当前播放位置生成字幕对象。PGS RLE 直接写入位图，复用编码数据缓冲。
-- Native 模块保留 Java 回退，缓存准入继续遵守设备预算与低堆 96 MiB 余量。
+- **Native 24 MiB Range 复用池与批量传输上报**：播放期间复用最多 2 块 24 MiB Native 缓冲块，消除滚窗淘汰时的重复 `mmap`/`munmap` TLB 刷新与缺页开销，停止播放后立即全部归还系统；Range 响应体按 64 KiB 批量更新进度与测速，降低高码率缓冲 CPU 占用。
+- **全格式 NEON 音频下混与 PGS 位图加速**：在 PCM16 基础上新增 `PCM_FLOAT` 与 `PCM_32` 5.1/7.1 ARM NEON 向量下混（覆盖 FFmpeg 解码的 AC3/EAC3/DTS/TrueHD/AAC）；PGS 位图字幕预计算 256 项预乘调色板并用 NEON 向量填充。
+- **C++ 容器探测与 SRT/VTT 字幕 Arena**：起播时的 Dolby Vision / HDR10 / HDR10+ / HEVC / Matroska 字节标记扫描迁入 C++ Aho-Corasick 自动机，减少 Java 堆常驻表并加快起播探测；Native 字幕 Arena 扩展支持 `.srt` 与 `.vtt`，大幅减少大体积外挂字幕的堆对象与 GC 停顿。
+- 所有新增 Native 路径均保留完整 Java 回退，继续严格遵守设备内存预算与低堆 96 MiB 余量。
 
-32 位与 64 位构建、Java 回退和 Native 回归的验证范围见 [0.3.14 更新说明](0.3.14/RELEASE_NOTES.md)。低配 A53 真机的帧率、GC、峰值内存和 Android 10–17 逐版本兼容性仍待实测。
+完整更新与验证详情见 [GitHub Release v0.3.15](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.15) 与 [CHANGELOG](CHANGELOG.md)。
 
 ## 界面预览
 
@@ -80,14 +80,13 @@ Range 原始数据、解封装后的样本队列、字幕、图片与界面都�
 
 ## 本地构建
 
-构建工具、依赖和缓存使用仓库内的 `_runtime` 目录。准备本地 Android SDK、JDK 11 与既有签名文件后，在仓库根目录运行：
+Windows 构建工具统一安装在 `E:\tools`，缓存和中间文件位于 `E:\tools\toolscache\tvbox`。运行 `setup-local-runtime.ps1` 可复用已安装工具并补齐缺失项，将原签名文件放到 `E:\tools\tvbox\signing\debug.keystore` 后，在仓库根目录运行：
 
 ```powershell
-.\build-local.ps1 -Tasks ':app:assembleNormalRelease'
-.\build-local.ps1 -Tasks ':app:assembleJava64Release'
+.\build-local.ps1
 ```
 
-脚本设置项目内的 SDK、Gradle、Android 用户目录和临时目录。正式发布前需核对两个版本的版本号、ABI、历史签名与 SHA-256；仓库基础 GitHub Actions 为调试构建，不代替该签名核验。
+脚本一次构建 32 位和 64 位正式包，将 APK、SHA-256、日志与验证报告保存到 `E:\tools\tvbox\artifacts\<构建批次>`。每次结束时，包括失败后，清理本次缓存和中间文件。正式发布前需核对两个版本的版本号、ABI、历史签名与 SHA-256；仓库基础 GitHub Actions 为调试构建，不代替该签名核验。详细路径见 [构建环境说明](BUILD_ENV.md)。
 
 ```text
 app/        主应用、界面、HDR、字幕、WebDAV 与管理服务
