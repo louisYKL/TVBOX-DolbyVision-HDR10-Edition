@@ -49,6 +49,7 @@ pub enum Command {
         headers: Value,
     },
     Live,
+    LiveGroupIndex(usize),
     LiveUrl(String),
     Sources,
     Home {
@@ -207,6 +208,7 @@ impl Command {
                 key.capacity().saturating_add(crate::footprint::json(value))
             }
             Self::ApplyLiveHistory(value) => value.capacity(),
+            Self::LiveGroupIndex(_) => 0,
             Self::RemoveAddressHistory {
                 value, protected, ..
             } => value.capacity().saturating_add(protected.capacity()),
@@ -2406,6 +2408,15 @@ impl Backend {
         let mut items: Vec<Item> = Vec::new();
         let mut message = String::new();
         match command {
+            Command::LiveGroupIndex(index) => {
+                self.user
+                    .set_setting("live_group_index", Value::from(index))
+                    .map_err(|error| error.to_string())?;
+                return Ok(Event::Notice {
+                    generation,
+                    message: "直播分组已保存".into(),
+                });
+            }
             Command::AddressHistory { kind } => {
                 let config = self.address_history(kind)?;
                 if token.is_cancelled() {

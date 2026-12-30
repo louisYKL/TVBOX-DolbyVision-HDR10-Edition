@@ -2321,7 +2321,10 @@ impl ActivityState {
             Action::RemoteSearch => {
                 self.request(runtime::Command::RemoteDiscover);
             }
-            Action::LiveGroup(index) => self.ui.live_group(index),
+            Action::LiveGroup(index) => {
+                self.ui.live_group(index);
+                self.request(runtime::Command::LiveGroupIndex(index));
+            }
             Action::LiveChannel { channel, number } => {
                 if channel
                     .password
