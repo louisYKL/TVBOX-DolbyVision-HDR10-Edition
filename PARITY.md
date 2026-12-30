@@ -60,7 +60,7 @@
 
 ## 验证记录与发布门槛
 
-- 主机：2026-12-31 05:22 的完整 workspace 测试套件全部通过，0 失败，其中 tvbox-app 220 项。最新一轮覆盖播放历史线路/选集/倒序索引/音轨/字幕轨/变速恢复、搜索历史和远程热词回退、搜索结果刷新、搜索源全选、直播组恢复、直播数字 OSD 生命周期、下混设置消费者、历史/收藏删除模式与清空、直播多档时移窗口、频道切换遮罩、播放器 HUD 状态、首页时间、分类筛选动作、filterable/已知崩溃源来源规则和双 ABI 条件编译。日志位于 `E:\tools\toolscache\tvbox\rust-parity-host-20261231-052217-3204f5e1.log`，ARM32/ARM64 日志位于 `E:\tools\toolscache\tvbox\rust-parity-armeabi-v7a-20261231-052146-100c390f.log` 和 `E:\tools\toolscache\tvbox\rust-parity-arm64-v8a-20261231-052146-100c390f.log`。
+- 主机：2026-12-31 05:25 的完整 workspace 测试套件全部通过，0 失败，其中 tvbox-app 221 项。最新一轮覆盖播放历史线路/选集/倒序索引/音轨/字幕轨/变速恢复、搜索历史和远程热词回退、搜索结果刷新、搜索源全选、旧 Room URL 重建、直播组恢复、直播数字 OSD 生命周期、下混设置消费者、历史/收藏删除模式与清空、直播多档时移窗口、频道切换遮罩、播放器 HUD 状态、首页时间、分类筛选动作、filterable/已知崩溃源来源规则和双 ABI 条件编译。日志位于 `E:\tools\toolscache\tvbox\rust-parity-host-20261231-052511-220cb707.log`，ARM32/ARM64 日志位于 `E:\tools\toolscache\tvbox\rust-parity-armeabi-v7a-20261231-052146-100c390f.log` 和 `E:\tools\toolscache\tvbox\rust-parity-arm64-v8a-20261231-052146-100c390f.log`。
 - Android：同一轮 ARM32/ARM64 release Rust 检查通过，日志无编译警告。**尚不证明链接、安装或 GLSL/图片实际工作。** 原 shader 文本仍须由实际 OpenGL ES 驱动编译和显示验收。
 - 定向 JS 检查：原管理页面 script.js 的 Node 语法检查通过；不等于浏览器、上传/文件操作或设备交互验收。
 - 测试使用 E 盘现有缓存并离线锁定依赖；QR、clipboard、GET push 和文件管理核心均已在三目标检查中验证。
