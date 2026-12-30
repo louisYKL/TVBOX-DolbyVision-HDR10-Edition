@@ -363,6 +363,7 @@ fn migrate_legacy_sqlite(vm: Option<&Arc<jni::JavaVM>>, directory: &std::path::P
             .l()?;
         let mut history = Vec::new();
         let mut favorites = Vec::new();
+        let mut settings = serde_json::Map::new();
         while env.call_method(&cursor, "moveToNext", "()Z", &[])?.z()? {
             let source = env
                 .call_method(&cursor, "getString", "(I)Ljava/lang/String;", &[jni::objects::JValue::Int(0)])?
@@ -500,10 +501,14 @@ fn migrate_legacy_sqlite(vm: Option<&Arc<jni::JavaVM>>, directory: &std::path::P
             if !rows.is_empty() { settings.insert(setting.into(), serde_json::Value::Array(rows)); }
         }
         let _ = env.call_method(&database, "close", "()V", &[]);
-        if history.is_empty() && favorites.is_empty() {
+        if history.is_empty() && favorites.is_empty() && settings.is_empty() {
             return Ok(None);
         }
-        let value = serde_json::json!({"history": history, "favorites": favorites});
+        let value = serde_json::json!({
+            "history": history,
+            "favorites": favorites,
+            "settings": settings,
+        });
         let bytes = serde_json::to_vec(&value).unwrap_or_default();
         if bytes.len() > 8 * 1024 * 1024 {
             return Ok(None);
