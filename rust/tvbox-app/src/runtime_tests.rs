@@ -146,6 +146,41 @@ fn live_alias_fallback_distinguishes_missing_from_explicit_clear() {
 }
 
 #[test]
+fn legacy_room_source_rows_rehydrate_missing_runtime_urls() {
+    let directory = TestDirectory::new();
+    {
+        let backend = directory.backend();
+        backend
+            .user
+            .set_setting(
+                "legacy_local_live",
+                json!([{"name":"旧直播","url":"https://example.test/live.m3u"}]),
+            )
+            .unwrap();
+        backend
+            .user
+            .set_setting(
+                "legacy_local_source",
+                json!([{"name":"旧源","api":"https://example.test/api"}]),
+            )
+            .unwrap();
+    }
+    let backend = directory.backend();
+    assert_eq!(
+        backend.user.setting("live_url").unwrap(),
+        Some(json!("https://example.test/live.m3u"))
+    );
+    assert_eq!(
+        backend.user.setting("live_api_url").unwrap(),
+        Some(json!("https://example.test/live.m3u"))
+    );
+    assert_eq!(
+        backend.user.setting("api_url").unwrap(),
+        Some(json!("https://example.test/api"))
+    );
+}
+
+#[test]
 fn live_aliases_and_history_survive_reopen_without_empty_history_entries() {
     let directory = TestDirectory::new();
     {
