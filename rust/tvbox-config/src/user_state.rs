@@ -905,15 +905,17 @@ mod tests {
     fn ensure_defaults_normalizes_numeric_boolean_exports() {
         let directory = directory();
         let state = UserStateStore::open(&directory).unwrap();
-        state
-            .set_setting("home_rec_style", Value::from(1))
-            .unwrap();
-        state
-            .set_setting("parse_webview", Value::from(0))
-            .unwrap();
+        state.set_setting("home_rec_style", Value::from(1)).unwrap();
+        state.set_setting("parse_webview", Value::from(0)).unwrap();
         state.ensure_defaults().unwrap();
-        assert_eq!(state.setting("home_rec_style").unwrap(), Some(Value::Bool(true)));
-        assert_eq!(state.setting("parse_webview").unwrap(), Some(Value::Bool(false)));
+        assert_eq!(
+            state.setting("home_rec_style").unwrap(),
+            Some(Value::Bool(true))
+        );
+        assert_eq!(
+            state.setting("parse_webview").unwrap(),
+            Some(Value::Bool(false))
+        );
     }
     fn record(source: &str, id: &str, position: u64) -> LibraryRecord {
         LibraryRecord {

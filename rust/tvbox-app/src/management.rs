@@ -666,11 +666,7 @@ fn resolve_existing(root: &Path, encoded: &str) -> Option<PathBuf> {
     let mut target = root.to_path_buf();
     for segment in segments {
         target.push(segment);
-        if fs::symlink_metadata(&target)
-            .ok()?
-            .file_type()
-            .is_symlink()
-        {
+        if fs::symlink_metadata(&target).ok()?.file_type().is_symlink() {
             return None;
         }
     }
@@ -777,8 +773,7 @@ fn extract_zip_stored(root: &Path, output: &Path, data: &[u8]) -> Result<(), ()>
             // payload before the central directory rejects forged offsets that
             // could otherwise make us interpret metadata as file bytes.
             if local_offset >= central_offset
-                || data.get(local_offset..local_offset.saturating_add(4))
-                    != Some(b"PK\x03\x04")
+                || data.get(local_offset..local_offset.saturating_add(4)) != Some(b"PK\x03\x04")
             {
                 return Err(());
             }
