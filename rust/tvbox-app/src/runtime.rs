@@ -3476,7 +3476,16 @@ impl Backend {
                     .map_err(|error| error.to_string())?
                     .and_then(|value| value.as_bool())
                     .unwrap_or(true);
-                let mut result = if parse_webview {
+                let parse_requested = result
+                    .get("parse")
+                    .and_then(|value| {
+                        value
+                            .as_i64()
+                            .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+                    })
+                    .unwrap_or(0)
+                    != 0;
+                let mut result = if parse_webview || parse_requested {
                     crate::play_resolver::resolve(
                         result,
                         parsers,
