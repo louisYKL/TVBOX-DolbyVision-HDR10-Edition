@@ -169,6 +169,11 @@ pub enum Action {
         title: String,
         poster: String,
     },
+    RemoveLibrary {
+        favorites: bool,
+        source: String,
+        id: String,
+    },
     Refresh,
     Setting {
         key: String,
@@ -253,6 +258,9 @@ impl Action {
                 .saturating_add(id.capacity())
                 .saturating_add(title.capacity())
                 .saturating_add(poster.capacity()),
+            Self::RemoveLibrary { source, id, .. } => {
+                source.capacity().saturating_add(id.capacity())
+            }
             Self::Setting { key, value } => {
                 key.capacity().saturating_add(crate::footprint::json(value))
             }
@@ -2273,6 +2281,17 @@ impl UiController {
             return None;
         }
         let title = item.card.title.trim();
+        if matches!(self.current.page, Page::History | Page::Favorites)
+            && item.card.style == CardStyle::Poster
+        {
+            if let Action::Detail { source, id } = &item.action {
+                return Some(Action::RemoveLibrary {
+                    favorites: self.current.page == Page::Favorites,
+                    source: source.clone(),
+                    id: id.clone(),
+                });
+            }
+        }
         (!title.is_empty()).then(|| Action::Search(title.chars().take(160).collect()))
     }
     /// A wheel/drag moves through the existing rail/list, never activates cards.

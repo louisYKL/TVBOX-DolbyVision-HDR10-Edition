@@ -73,6 +73,10 @@ pub struct SessionConfig {
     /// remain unavailable because MediaExtractor does not expose decoded text.
     pub subtitle: TrackSelection,
     pub audio_mode: AudioMode,
+    /// Convert decoded mono/multichannel PCM to the stereo sink. When false,
+    /// mono is duplicated and multichannel input keeps the first front-left /
+    /// front-right pair without applying the matrix coefficients.
+    pub downmix: bool,
     pub video_budget: PacketBudget,
     pub audio_budget: PacketBudget,
     /// Android Display.HdrCapabilities bit mask; supplied by the host.
@@ -89,6 +93,7 @@ impl Default for SessionConfig {
             audio: TrackSelection::Auto,
             subtitle: TrackSelection::Disabled,
             audio_mode: AudioMode::PcmStereo,
+            downmix: true,
             video_budget: PacketBudget {
                 bytes: 8 * 1024 * 1024,
                 max_packet_bytes: 1024 * 1024,
@@ -477,6 +482,7 @@ impl PcmLayout {
         channels: i32,
         encoding: i32,
         frames: usize,
+        enabled: bool,
     ) -> bool {
         let sample_bytes = match encoding {
             2 => 2,
@@ -492,7 +498,35 @@ impl PcmLayout {
         {
             return false;
         }
-        let (source, channels) = if self.normalize {
+        if !enabled && channels > 2 {
+            let sample_bytes = match encoding {
+                2 => 2,
+                4 => 4,
+                _ => return false,
+            };
+            let needed = frames * 2 * sample_bytes;
+            if scratch.len() < needed {
+                return false;
+            }
+            let target = &mut scratch[..needed];
+            for frame in 0..frames {
+                let from = frame * channels as usize * sample_bytes;
+                let to = frame * 2 * sample_bytes;
+                target[to..to + sample_bytes].copy_from_slice(&input[from..from + sample_bytes]);
+                target[to + sample_bytes..to + sample_bytes * 2]
+                    .copy_from_slice(&input[from + sample_bytes..from + sample_bytes * 2]);
+            }
+            return crate::hot_paths::tvbox_rust_downmix(
+                target.as_ptr(),
+                target.len(),
+                stereo.as_mut_ptr().cast(),
+                frames * 4,
+                2,
+                encoding,
+                frames as i32,
+            );
+        }
+        let (source, channels) = if enabled && self.normalize {
             let needed = frames * 8 * sample_bytes;
             if scratch.len() < needed {
                 return false;
@@ -809,6 +843,7 @@ pub mod android {
         done: AtomicBool,
         video_window: Option<VideoWindowControl>,
         video_scaling_mode: u32,
+        downmix: bool,
         demux_ack: AtomicU64,
         video_ack: AtomicU64,
         audio_ack: AtomicU64,
@@ -1031,6 +1066,7 @@ pub mod android {
                 done: AtomicBool::new(false),
                 video_window: window.as_ref().map(VideoWindow::control),
                 video_scaling_mode: config.video_scaling_mode,
+                downmix: config.downmix,
                 demux_ack: AtomicU64::new(0),
                 video_ack: AtomicU64::new(0),
                 audio_ack: AtomicU64::new(0),
@@ -2772,6 +2808,7 @@ pub mod android {
                                         spec.channels,
                                         spec.encoding,
                                         count,
+                                        shared.downmix,
                                     ) {
                                         return Err(SessionError::InvalidPcm);
                                     }
@@ -3085,7 +3122,15 @@ mod tests {
                 };
                 let mut stereo = [0_i16; 2];
                 let mut scratch = [0_u8; 32];
-                assert!(layout.downmix(&input, &mut stereo, &mut scratch, channels, encoding, 1));
+                assert!(layout.downmix(
+                    &input,
+                    &mut stereo,
+                    &mut scratch,
+                    channels,
+                    encoding,
+                    1,
+                    true,
+                ));
                 assert_eq!(stereo, expected, "channels={channels}, encoding={encoding}");
             }
         }
@@ -3095,7 +3140,7 @@ mod tests {
             .flat_map(i16::to_le_bytes)
             .collect();
         let mut stereo = [0_i16; 2];
-        assert!(layout.downmix(&input, &mut stereo, &mut [0; 32], 7, 2, 1));
+        assert!(layout.downmix(&input, &mut stereo, &mut [0; 32], 7, 2, 1, true));
         assert_eq!(stereo, [3807, 1507]);
     }
     #[test]
@@ -3104,9 +3149,9 @@ mod tests {
         assert!(PcmLayout::new(3, Some(0x10c)).is_err()); // unsupported front wide.
         let layout = PcmLayout::new(4, Some(0xcc)).unwrap();
         let mut stereo = [123_i16; 2];
-        assert!(!layout.downmix(&[0; 8], &mut stereo, &mut [0; 15], 4, 2, 1));
+        assert!(!layout.downmix(&[0; 8], &mut stereo, &mut [0; 15], 4, 2, 1, true));
         assert_eq!(stereo, [123; 2]);
-        assert!(!layout.downmix(&[0; 7], &mut stereo, &mut [0; 32], 4, 2, 1));
+        assert!(!layout.downmix(&[0; 7], &mut stereo, &mut [0; 32], 4, 2, 1, true));
     }
     #[test]
     fn passthrough_and_disabled_tracks_are_not_fake_success() {
@@ -3118,5 +3163,16 @@ mod tests {
         config.video = TrackSelection::Disabled;
         config.audio = TrackSelection::Disabled;
         assert_eq!(config.validate(), Err(SessionError::NoTracks));
+    }
+    #[test]
+    fn disabled_downmix_keeps_front_stereo_without_matrix_gain() {
+        let layout = PcmLayout::new(6, None).unwrap();
+        let input: Vec<u8> = [100_i16, -200, 30_000, 30_000, 8_000, -8_000]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let mut stereo = [0_i16; 2];
+        assert!(layout.downmix(&input, &mut stereo, &mut [0; 32], 6, 2, 1, false));
+        assert_eq!(stereo, [100, -200]);
     }
 }

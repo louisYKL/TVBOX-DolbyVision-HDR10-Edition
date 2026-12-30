@@ -117,6 +117,11 @@ pub enum Command {
         title: String,
         poster: String,
     },
+    RemoveLibrary {
+        favorites: bool,
+        source: String,
+        id: String,
+    },
     DavMedia {
         url: String,
         title: String,
@@ -208,6 +213,7 @@ impl Command {
                 title,
                 poster,
             } => source.capacity() + id.capacity() + title.capacity() + poster.capacity(),
+            Self::RemoveLibrary { source, id, .. } => source.capacity() + id.capacity(),
             Self::DavMedia { url, title } => url.capacity() + title.capacity(),
             Self::RemotePush { host, url, headers } => {
                 host.capacity() + url.capacity() + crate::footprint::json(headers)
@@ -3047,7 +3053,19 @@ impl Backend {
                     return Ok(Event::Player {
                         generation,
                         source: id,
-                        result: serde_json::json!({"url":episode,"parse":0,"flag":flag}),
+                        result: serde_json::json!({
+                            "url": episode,
+                            "parse": 0,
+                            "flag": flag,
+                            "downmix": self.user.setting("downmix")
+                                .map_err(|error| error.to_string())?
+                                .and_then(|value| value.as_bool())
+                                .unwrap_or(true),
+                            "audio_passthrough": self.user.setting("audio_passthrough")
+                                .map_err(|error| error.to_string())?
+                                .and_then(|value| value.as_bool())
+                                .unwrap_or(false),
+                        }),
                     });
                 }
                 let result = self.fetch(&id, ApiOperation::Play { flag, id: episode }, token)?;
@@ -3149,6 +3167,22 @@ impl Backend {
                         .map_err(|error| error.to_string())?
                         .and_then(|value| value.as_str().map(str::to_owned))
                         .map_or_else(|| Value::String(String::new()), Value::String),
+                );
+                fields.insert(
+                    "downmix".into(),
+                    self.user
+                        .setting("downmix")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_bool())
+                        .map_or_else(|| Value::Bool(true), Value::Bool),
+                );
+                fields.insert(
+                    "audio_passthrough".into(),
+                    self.user
+                        .setting("audio_passthrough")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_bool())
+                        .map_or_else(|| Value::Bool(false), Value::Bool),
                 );
                 return Ok(Event::Player {
                     generation,
@@ -3463,6 +3497,12 @@ impl Backend {
                     .map_err(|error| error.to_string())?
                     .and_then(|value| value.as_bool())
                     .unwrap_or(true);
+                let passthrough = self
+                    .user
+                    .setting("audio_passthrough")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
                 let history_index = self
                     .user
                     .setting("history_num")
@@ -3643,6 +3683,18 @@ impl Backend {
                             ui::Action::Setting {
                                 key: "downmix".into(),
                                 value: Value::Bool(!enabled),
+                            },
+                        ),
+                        item(
+                            "音频直通",
+                            if passthrough {
+                                "开启（无硬件时回退 PCM）"
+                            } else {
+                                "关闭"
+                            },
+                            ui::Action::Setting {
+                                key: "audio_passthrough".into(),
+                                value: Value::Bool(!passthrough),
                             },
                         ),
                         item(
@@ -4057,6 +4109,32 @@ impl Backend {
                     source,
                     id,
                     added,
+                });
+            }
+            Command::RemoveLibrary {
+                favorites,
+                source,
+                id,
+            } => {
+                let removed = if favorites {
+                    self.user
+                        .remove_favorite(&source, &id)
+                        .map_err(|error| error.to_string())?
+                } else {
+                    self.user
+                        .remove_history(&source, &id)
+                        .map_err(|error| error.to_string())?
+                };
+                if !removed {
+                    return Err("记录已不存在".into());
+                }
+                return Ok(Event::Notice {
+                    generation,
+                    message: if favorites {
+                        "已删除收藏".into()
+                    } else {
+                        "已删除观看记录".into()
+                    },
                 });
             }
             Command::DavMedia { url, title } => {

@@ -1744,11 +1744,24 @@ impl ActivityState {
             .and_then(|index| usize::try_from(index).ok())
             .map(TrackSelection::Index)
             .unwrap_or(TrackSelection::Disabled);
+        let downmix = result
+            .get("downmix")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let passthrough_requested = result
+            .get("audio_passthrough")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if passthrough_requested {
+            self.ui
+                .player_status("当前原生音频输出为 PCM，直通请求已回退".into());
+        }
         let config = SessionConfig {
             autoplay: true,
             video: video_track,
             audio: audio_track,
             subtitle: subtitle_track,
+            downmix,
             video_scaling_mode,
             ..SessionConfig::default()
         };
@@ -2539,6 +2552,15 @@ impl ActivityState {
                 title,
                 poster,
             }),
+            Action::RemoveLibrary {
+                favorites,
+                source,
+                id,
+            } => self.request(runtime::Command::RemoveLibrary {
+                favorites,
+                source,
+                id,
+            }),
         }
         let _ = self.sync_remote_input();
     }
@@ -2688,7 +2710,23 @@ impl ActivityState {
                 runtime::Event::Notice {
                     generation,
                     message,
-                } => changed |= self.ui.error(generation, message),
+                } => {
+                    if matches!(self.ui.page(), Page::History | Page::Favorites)
+                        && message.starts_with("已删除")
+                    {
+                        let favorites = self.ui.page() == &Page::Favorites;
+                        let page = self.ui.page().clone();
+                        self.ui.open(
+                            page,
+                            if favorites { "收藏" } else { "观看历史" },
+                            Vec::new(),
+                        );
+                        self.request(runtime::Command::Library { favorites });
+                        changed = true;
+                    } else {
+                        changed |= self.ui.error(generation, message);
+                    }
+                }
                 runtime::Event::Items {
                     generation,
                     page,
