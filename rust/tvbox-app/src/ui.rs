@@ -2800,6 +2800,11 @@ fn search_items() -> Vec<Item> {
     }
     entries
 }
+pub fn search_items_with_history(values: &[String]) -> Vec<Item> {
+    let mut entries = search_items();
+    entries.extend(search_history_items(values));
+    entries
+}
 pub fn search_history_items(values: &[String]) -> Vec<Item> {
     let mut entries = Vec::with_capacity(values.len().min(8));
     for value in values {

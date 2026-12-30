@@ -3718,7 +3718,7 @@ impl Backend {
                     .setting("home_rec")
                     .map_err(|error| error.to_string())?
                     .and_then(|value| value.as_u64())
-                    .filter(|value| *value == 0 || *value == 8)
+                    .filter(|value| *value < 3)
                     .unwrap_or(0);
                 let home_rec_style = self
                     .user

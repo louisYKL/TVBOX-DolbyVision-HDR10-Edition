@@ -1534,6 +1534,34 @@ impl ActivityState {
         self.source_serial = self.source_serial.wrapping_add(1).max(1);
         self.subtitle = None;
         self.save_history(true);
+        // Keep the legacy per-item player configuration in sync with the
+        // selected render mode. Older records may contain either camelCase or
+        // snake_case JSON, so update an object in place and preserve malformed
+        // values verbatim for migration diagnostics.
+        let player_cfg = result
+            .get("playerCfg")
+            .or_else(|| result.get("player_cfg"))
+            .and_then(serde_json::Value::as_str)
+            .map(|value| {
+                let render = result
+                    .get("play_render")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1);
+                match serde_json::from_str::<serde_json::Value>(value) {
+                    Ok(serde_json::Value::Object(mut object)) => {
+                        object.insert("pr".into(), serde_json::Value::from(render));
+                        serde_json::Value::Object(object).to_string()
+                    }
+                    _ => value.to_owned(),
+                }
+            })
+            .unwrap_or_else(|| {
+                let render = result
+                    .get("play_render")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1);
+                serde_json::json!({"pr": render}).to_string()
+            });
         self.history = if !source.starts_with("__") {
             result
                 .get("video_id")
@@ -1570,14 +1598,7 @@ impl ActivityState {
                         .chars()
                         .take(4096)
                         .collect(),
-                    player_cfg: result
-                        .get("playerCfg")
-                        .or_else(|| result.get("player_cfg"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .chars()
-                        .take(8192)
-                        .collect(),
+                    player_cfg: player_cfg.chars().take(8192).collect(),
                     reverse_sort: result
                         .get("reverseSort")
                         .or_else(|| result.get("reverse_sort"))
@@ -2449,6 +2470,7 @@ impl ActivityState {
                 let command = match page {
                     Page::Search => {
                         self.open_input(crate::ui::InputKind::Search);
+                        self.request(runtime::Command::SearchHistory);
                         return;
                     }
                     Page::Live => Some(runtime::Command::Live),
