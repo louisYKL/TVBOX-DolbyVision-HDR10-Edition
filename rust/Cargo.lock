@@ -1909,6 +1909,8 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rustls",
+ "serde_json",
+ "url",
 ]
 
 [[package]]

@@ -87,6 +87,7 @@ impl From<SelectError> for PgsError {
             SelectError::StaleGeneration => Self::StaleGeneration,
             SelectError::CueLimitExceeded => Self::FrameLimit,
             SelectError::InvalidInterval => Self::InvalidComposition,
+            SelectError::ArenaFull => Self::FrameLimit,
         }
     }
 }

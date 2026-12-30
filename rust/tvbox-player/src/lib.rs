@@ -1,6 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 // Keep the existing C ABI and its regression tests during the JNI transition.
+pub mod aspect;
 pub mod codec;
 pub mod extractor;
 pub mod ffmpeg_demux;

@@ -706,9 +706,8 @@ pub mod android {
                 .reference
                 .as_ref()
                 .ok_or(SessionError::VideoWindowRevoked)?;
-            let status = unsafe {
-                ANativeWindow_setBuffersGeometry(reference.0.as_ptr(), width, height, 0)
-            };
+            let status =
+                unsafe { ANativeWindow_setBuffersGeometry(reference.0.as_ptr(), width, height, 0) };
             if status == 0 {
                 Ok(())
             } else {
@@ -817,6 +816,7 @@ pub mod android {
         audio_ready: AtomicBool,
         video_eos: AtomicU64,
         audio_eos: AtomicU64,
+        network_bytes: AtomicU64,
         events: Mutex<VecDeque<SessionEvent>>,
         dropped_events: AtomicU64,
     }
@@ -1038,6 +1038,7 @@ pub mod android {
                 audio_ready: AtomicBool::new(false),
                 video_eos: AtomicU64::new(0),
                 audio_eos: AtomicU64::new(0),
+                network_bytes: AtomicU64::new(0),
                 events: Mutex::new(VecDeque::with_capacity(EVENT_CAP)),
                 dropped_events: AtomicU64::new(0),
             });
@@ -1114,6 +1115,12 @@ pub mod android {
                 state: c.state,
                 position_us: c.clock.position(Instant::now()),
             })
+        }
+        /// Total compressed bytes consumed by the demuxer for this session.
+        /// The counter is monotonic and lock free so the activity can sample a
+        /// live rate without touching decoder queues.
+        pub fn network_bytes(&self) -> u64 {
+            self.shared.network_bytes.load(Ordering::Relaxed)
         }
         pub fn try_event(&self) -> Option<SessionEvent> {
             let mut events = match self.shared.events.try_lock() {
@@ -1862,7 +1869,12 @@ pub mod android {
                             continue;
                         };
                         match demux.read_packet_into(&mut storage) {
-                            Ok(Some(info)) => ffmpeg_pending = Some((origin, storage, info)),
+                            Ok(Some(info)) => {
+                                shared
+                                    .network_bytes
+                                    .fetch_add(info.size as u64, Ordering::Relaxed);
+                                ffmpeg_pending = Some((origin, storage, info));
+                            }
                             Ok(None) => {
                                 source_queue.recycle(storage);
                                 eof = true;
@@ -2101,6 +2113,9 @@ pub mod android {
                         return Err(extract_error(error));
                     }
                 };
+                shared
+                    .network_bytes
+                    .fetch_add(len as u64, Ordering::Relaxed);
                 // Extractor's partial flag (4) is codec's PARTIAL_FRAME (8).
                 let codec_flags = (flags & 1) | if flags & 4 != 0 { 8 } else { 0 };
                 if shared.current(generation) {

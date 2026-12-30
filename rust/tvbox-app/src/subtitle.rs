@@ -49,6 +49,16 @@ pub enum Track {
     Pgs(tvbox_subtitle::pgs::Track),
 }
 impl Track {
+    pub fn empty_text() -> Self {
+        Self::Text(
+            TextTrack::new(tvbox_subtitle::Subtitle {
+                cues: Vec::new(),
+                arena: tvbox_subtitle::StringArena::new(tvbox_subtitle::MAX_INPUT_BYTES),
+                timeline: Timeline::default(),
+            })
+            .expect("empty subtitle track is valid"),
+        )
+    }
     pub fn load(bytes: &[u8], format: Format) -> Result<Self, String> {
         let timeline = Timeline::default();
         match format {
@@ -114,6 +124,20 @@ impl Track {
             }
         }
     }
+
+    pub fn append_text_cue(
+        &mut self,
+        start_ms: u64,
+        end_ms: u64,
+        text: &str,
+    ) -> Result<(), String> {
+        match self {
+            Self::Text(track) => track
+                .append_cue(start_ms, end_ms, text)
+                .map_err(|error| error.to_string()),
+            _ => Err("embedded subtitle track is not text".into()),
+        }
+    }
 }
 #[derive(Clone)]
 pub struct SubtitleHandle(Arc<Mutex<Track>>);
@@ -137,5 +161,11 @@ impl SubtitleHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .storage_bytes()
+    }
+    pub fn append_text_cue(&self, start_ms: u64, end_ms: u64, text: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .append_text_cue(start_ms, end_ms, text)
     }
 }

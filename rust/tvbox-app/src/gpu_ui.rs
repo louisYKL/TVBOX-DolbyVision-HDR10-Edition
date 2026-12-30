@@ -1487,12 +1487,20 @@ mod android {
                 h: self.height as f32,
             };
             if !scene.overlay || matches!(scene.kind, SceneKind::WebDav(_)) {
-                self.gradient(
-                    screen,
-                    crate::ui_theme::BACKGROUND,
-                    crate::ui_theme::BACKGROUND_SECONDARY,
-                    0.0,
-                );
+                if let Some(wallpaper) = &scene.wallpaper {
+                    self.image(wallpaper, screen, 0.0, [0.72, 0.72, 0.72, 1.0], false);
+                }
+                let background = if scene.wallpaper.is_some() {
+                    crate::ui_theme::alpha(crate::ui_theme::BACKGROUND, 0.64)
+                } else {
+                    crate::ui_theme::BACKGROUND
+                };
+                let background_secondary = if scene.wallpaper.is_some() {
+                    crate::ui_theme::alpha(crate::ui_theme::BACKGROUND_SECONDARY, 0.68)
+                } else {
+                    crate::ui_theme::BACKGROUND_SECONDARY
+                };
+                self.gradient(screen, background, background_secondary, 0.0);
                 self.gradient(
                     self.design_rect(0.0, 0.0, 1280.0, 260.0, s),
                     [8.0 / 255.0, 13.0 / 255.0, 18.0 / 255.0, 241.0 / 255.0],

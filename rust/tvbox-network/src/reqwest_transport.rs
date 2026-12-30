@@ -20,7 +20,10 @@ use crate::{
 };
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING};
+use std::collections::HashMap;
 use std::io::{self, Read};
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Finite timeouts and optional, explicitly trusted additional CA certificates.
@@ -49,6 +52,8 @@ impl Default for ReqwestTransportConfig {
 pub struct ReqwestTransport {
     client: Client,
     request_timeout: Duration,
+    doh_url: Option<String>,
+    doh_clients: Arc<Mutex<HashMap<String, (std::time::Instant, Client)>>>,
 }
 
 impl ReqwestTransport {
@@ -65,6 +70,8 @@ impl ReqwestTransport {
         Ok(Self {
             client: self.client.clone(),
             request_timeout: self.request_timeout.min(timeout),
+            doh_url: self.doh_url.clone(),
+            doh_clients: Arc::clone(&self.doh_clients),
         })
     }
 
@@ -103,7 +110,28 @@ impl ReqwestTransport {
         Ok(Self {
             client: builder.build().map_err(map_reqwest_error)?,
             request_timeout: config.request_timeout,
+            doh_url: None,
+            doh_clients: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Use a DNS over HTTPS endpoint for host lookup. The media request still
+    /// validates TLS against the original hostname and sends the original Host
+    /// header. Resolution is refreshed per request so stale answers do not
+    /// persist indefinitely.
+    pub fn with_doh_url(mut self, doh_url: Option<String>) -> Result<Self, TransportError> {
+        if let Some(url) = &doh_url {
+            let parsed = url::Url::parse(url)
+                .map_err(|_| TransportError::Other("invalid DoH URL".into()))?;
+            if parsed.scheme() != "https" || parsed.host_str().is_none() {
+                return Err(TransportError::Other("DoH URL must be HTTPS".into()));
+            }
+        }
+        self.doh_url = doh_url;
+        if let Ok(mut cache) = self.doh_clients.lock() {
+            cache.clear();
+        }
+        Ok(self)
     }
 }
 
@@ -125,8 +153,18 @@ impl Transport for ReqwestTransport {
         // Explicit no_* settings above also prevent decompression if dependency
         // feature unification enables reqwest's optional decoders in another crate.
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-        let outgoing = self
-            .client
+        let client = if let Some(doh_url) = &self.doh_url {
+            let parsed = url::Url::parse(request.url().as_str())
+                .map_err(|_| TransportError::Other("invalid request URL".into()))?;
+            if let Some(host) = parsed.host_str() {
+                self.doh_client(doh_url, host, parsed.port_or_known_default().unwrap_or(443))?
+            } else {
+                self.client.clone()
+            }
+        } else {
+            self.client.clone()
+        };
+        let outgoing = client
             .request(method, request.url().as_str())
             .headers(headers)
             .body(request.body().to_vec())
@@ -136,7 +174,7 @@ impl Transport for ReqwestTransport {
             .build()
             .map_err(map_reqwest_error)?;
         check_cancelled(&cancellation)?;
-        let result = self.client.execute(outgoing);
+        let result = client.execute(outgoing);
         // Cancellation wins even when a blocking send ended with an I/O error.
         check_cancelled(&cancellation)?;
         let response = result.map_err(map_reqwest_error)?;
@@ -161,6 +199,82 @@ impl Transport for ReqwestTransport {
             }),
         ))
     }
+}
+
+impl ReqwestTransport {
+    fn doh_client(&self, endpoint: &str, host: &str, port: u16) -> Result<Client, TransportError> {
+        if host.parse::<IpAddr>().is_ok() {
+            return Ok(self.client.clone());
+        }
+        let key = format!("{host}:{port}");
+        let now = std::time::Instant::now();
+        if let Ok(cache) = self.doh_clients.lock() {
+            if let Some((expires, client)) = cache.get(&key) {
+                if *expires > now {
+                    return Ok(client.clone());
+                }
+            }
+        }
+        let Some(address) = resolve_doh(&self.client, endpoint, host, port)? else {
+            return Ok(self.client.clone());
+        };
+        let client = Client::builder()
+            .use_rustls_tls()
+            .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(self.request_timeout)
+            .resolve(host, address)
+            .build()
+            .map_err(map_reqwest_error)?;
+        if let Ok(mut cache) = self.doh_clients.lock() {
+            cache.insert(key, (now + Duration::from_secs(60), client.clone()));
+            if cache.len() > 64 {
+                cache.retain(|_, (expires, _)| *expires > now);
+            }
+        }
+        Ok(client)
+    }
+}
+
+fn resolve_doh(
+    client: &Client,
+    endpoint: &str,
+    host: &str,
+    port: u16,
+) -> Result<Option<std::net::SocketAddr>, TransportError> {
+    for record_type in ["A", "AAAA"] {
+        let response = client
+            .get(endpoint)
+            .query(&[("name", host), ("type", record_type)])
+            .header("accept", "application/dns-json")
+            .timeout(Duration::from_secs(5))
+            .send()
+            .map_err(map_reqwest_error)?;
+        if !response.status().is_success() {
+            return Err(TransportError::Io(format!(
+                "DoH returned HTTP {}",
+                response.status()
+            )));
+        }
+        let body = response.bytes().map_err(map_reqwest_error)?;
+        let value: serde_json::Value = serde_json::from_slice(&body)
+            .map_err(|_| TransportError::Other("DoH response is not JSON".into()))?;
+        let address = value
+            .get("Answer")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|answers| answers.iter().find_map(|answer| answer.get("data")))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| value.trim_end_matches('.').parse::<IpAddr>().ok());
+        if let Some(address) = address {
+            return Ok(Some(std::net::SocketAddr::new(address, port)));
+        }
+    }
+    Ok(None)
 }
 
 fn check_cancelled(cancellation: &CancellationToken) -> Result<(), TransportError> {

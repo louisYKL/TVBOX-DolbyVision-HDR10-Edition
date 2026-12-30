@@ -79,6 +79,14 @@ pub fn with_timeshift(url: &str, offset_seconds: i64) -> Result<String, LiveErro
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(LiveError::InvalidUrl);
     }
+    // Replace a previous offset instead of accumulating duplicate query keys
+    // when the user presses the live seek control repeatedly.
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(key, _)| key != "timeshift")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    parsed.query_pairs_mut().clear().extend_pairs(pairs);
     parsed
         .query_pairs_mut()
         .append_pair("timeshift", &offset_seconds.to_string());

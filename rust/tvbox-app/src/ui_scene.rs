@@ -355,6 +355,8 @@ pub struct UiScene {
     /// Only an independently produced video makes the child layer transparent.
     pub overlay: bool,
     pub controls_visible: bool,
+    /// Optional remote wallpaper decoded by the activity poster cache.
+    pub wallpaper: Option<DecodedPoster>,
     pub kind: SceneKind,
 }
 impl UiScene {
@@ -398,6 +400,11 @@ impl UiScene {
                 }
             }
         }
+        if let Some(poster) = &self.wallpaper {
+            if !image(poster, &mut pixels) {
+                return false;
+            }
+        }
         if let SceneKind::Detail(h) = &self.kind {
             if h.poster_url.as_ref().is_some_and(|url| url.len() > 8192) {
                 return false;
@@ -431,6 +438,7 @@ impl UiScene {
             columns: 4,
             overlay: false,
             controls_visible: true,
+            wallpaper: None,
             kind: SceneKind::Grid,
         }
     }

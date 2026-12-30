@@ -80,6 +80,12 @@ pub enum Action {
     SubtitleOffset(i64),
     SubtitleOff,
     Media(MediaAction),
+    /// Restart a live stream with a bounded provider timeshift offset.
+    LiveTimeshift(i64),
+    SelectTrack {
+        kind: tvbox_player::session::TrackKind,
+        index: usize,
+    },
     Edit(InputKind),
     EditText {
         kind: InputKind,
@@ -250,6 +256,7 @@ impl Action {
             Self::Setting { key, value } => {
                 key.capacity().saturating_add(crate::footprint::json(value))
             }
+            Self::LiveTimeshift(_) => 0,
             Self::LiveChannel { channel, .. } => channel
                 .name
                 .capacity()
@@ -263,7 +270,8 @@ impl Action {
                 )
                 .saturating_add(channel.logo.as_ref().map_or(0, String::capacity))
                 .saturating_add(channel.epg_id.as_ref().map_or(0, String::capacity))
-                .saturating_add(channel.epg_now.as_ref().map_or(0, String::capacity)),
+                .saturating_add(channel.epg_now.as_ref().map_or(0, String::capacity))
+                .saturating_add(channel.password.as_ref().map_or(0, String::capacity)),
             _ => 0,
         })
     }
@@ -294,6 +302,7 @@ fn item(title: impl Into<String>, style: CardStyle, action: Action) -> Item {
 pub struct HomeData {
     pub source: String,
     pub name: String,
+    pub wallpaper: Option<String>,
     pub categories: Vec<Item>,
     pub recommendations: Vec<Item>,
 }
@@ -302,6 +311,7 @@ impl HomeData {
         self.source
             .capacity()
             .saturating_add(self.name.capacity())
+            .saturating_add(self.wallpaper.as_ref().map_or(0, String::capacity))
             .saturating_add(
                 self.categories
                     .iter()
@@ -562,6 +572,7 @@ pub struct UiController {
     busy: bool,
     editor: Option<Editor>,
     pressed: Option<(u64, usize)>,
+    wallpaper_url: Option<String>,
 }
 impl Default for UiController {
     fn default() -> Self {
@@ -580,10 +591,20 @@ impl UiController {
             busy: false,
             editor: None,
             pressed: None,
+            wallpaper_url: None,
         }
     }
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+    pub fn set_wallpaper_url(&mut self, url: Option<String>) {
+        let url = url.filter(|value| value.len() <= 8192);
+        if self.wallpaper_url != url {
+            self.wallpaper_url = url;
+        }
+    }
+    pub fn wallpaper_url(&self) -> Option<&str> {
+        self.wallpaper_url.as_deref()
     }
     pub fn page(&self) -> &Page {
         &self.current.page
@@ -755,6 +776,7 @@ impl UiController {
         if generation != self.generation {
             return false;
         }
+        self.set_wallpaper_url(data.wallpaper.clone());
         self.clear_press();
         let mut tabs = vec!["我的".into()];
         tabs.extend(data.categories.iter().map(|i| i.card.title.clone()));
@@ -1605,6 +1627,7 @@ impl UiController {
         let SceneKind::Live {
             groups,
             active_group,
+            current_channel,
             ..
         } = &self.current.kind
         else {
@@ -1625,6 +1648,9 @@ impl UiController {
         self.current.items = entries.into();
         self.current.columns = 1;
         self.current.focus = groups.len().min(self.current.items.len().saturating_sub(1));
+        if !current_channel.is_empty() {
+            self.append_live_player_controls();
+        }
     }
     pub fn live_group(&mut self, index: usize) {
         let SceneKind::Live {
@@ -1661,6 +1687,32 @@ impl UiController {
         }
         self.current.live_index = number.saturating_sub(1);
         self.current.live_line = 0;
+        self.append_live_player_controls();
+    }
+
+    fn append_live_player_controls(&mut self) {
+        if self.current.items.iter().any(|item| {
+            matches!(
+                &item.action,
+                Action::LiveTimeshift(-30) | Action::LiveTimeshift(30)
+            )
+        }) {
+            return;
+        }
+        let mut items: Vec<_> = self.current.items.iter().cloned().collect();
+        items.extend([
+            Item {
+                card: UiCard::glass("直播回退 30 秒", "需要流媒体提供时移窗口")
+                    .styled(CardStyle::PlayerControl),
+                action: Action::LiveTimeshift(-30),
+            },
+            Item {
+                card: UiCard::glass("直播前进 30 秒", "需要流媒体提供时移窗口")
+                    .styled(CardStyle::PlayerControl),
+                action: Action::LiveTimeshift(30),
+            },
+        ]);
+        self.current.items = items.into();
     }
     pub fn live_options(&mut self, options: crate::runtime::LiveOptions) {
         if let SceneKind::Live {
@@ -1798,6 +1850,45 @@ impl UiController {
             self.current.kind = SceneKind::Player(Box::new(hud));
         }
     }
+    pub fn append_player_tracks(
+        &mut self,
+        generation: u64,
+        tracks: &[tvbox_player::session::TrackInfo],
+    ) -> bool {
+        if generation != self.generation || self.current.page != Page::Player {
+            return false;
+        }
+        let mut items: Vec<_> = self.current.items.iter().cloned().collect();
+        for track in tracks.iter().filter(|track| {
+            matches!(
+                track.kind,
+                tvbox_player::session::TrackKind::Audio
+                    | tvbox_player::session::TrackKind::Subtitle
+            )
+        }) {
+            let label = match track.kind {
+                tvbox_player::session::TrackKind::Audio => "音轨",
+                tvbox_player::session::TrackKind::Subtitle => "内嵌字幕",
+                _ => continue,
+            };
+            let title = format!("{label} {}", track.index.saturating_add(1));
+            if items
+                .iter()
+                .any(|item| item.card.style == CardStyle::PlayerControl && item.card.title == title)
+            {
+                continue;
+            }
+            items.push(Item {
+                card: UiCard::glass(title, track.mime.clone()).styled(CardStyle::PlayerControl),
+                action: Action::SelectTrack {
+                    kind: track.kind,
+                    index: track.index,
+                },
+            });
+        }
+        self.replace(generation, items, "已发现内嵌音轨和字幕轨");
+        true
+    }
     pub fn clear_press(&mut self) -> bool {
         self.pressed.take().is_some()
     }
@@ -1927,6 +2018,10 @@ impl UiController {
                 20 => self.next_live(1),
                 21 => self.next_live_line(-1),
                 22 => self.next_live_line(1),
+                // Live providers that expose a DVR window accept the same
+                // bounded timeshift control as the legacy player.
+                89 => Some(Action::LiveTimeshift(-30)),
+                90 => Some(Action::LiveTimeshift(30)),
                 23 | 66 => {
                     if let SceneKind::Live { drawer_visible, .. } = &mut self.current.kind {
                         *drawer_visible = true;
@@ -2487,6 +2582,7 @@ impl UiController {
             columns: self.current.columns,
             overlay: self.current.page == Page::Player,
             controls_visible: true,
+            wallpaper: None,
             kind: if let Some(state) = &self.current.webdav {
                 let first = indices
                     .iter()
@@ -3392,6 +3488,7 @@ mod tests {
             HomeData {
                 source: "".into(),
                 name: "".into(),
+                wallpaper: None,
                 categories: vec![],
                 recommendations: vec![]
             },
@@ -3412,6 +3509,7 @@ mod tests {
             HomeData {
                 source: "s".into(),
                 name: "站点".into(),
+                wallpaper: None,
                 categories: vec![],
                 recommendations: catalog_items("s", &json!({"list":videos})),
             },

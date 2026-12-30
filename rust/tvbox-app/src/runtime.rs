@@ -26,7 +26,9 @@ use tvbox_compat::{
 use tvbox_config::model::Subscription;
 use tvbox_config::store::JsonStore;
 use tvbox_config::user_state::UserStateStore;
-use tvbox_network::{LocalResponse, NetworkClient, Request, ReqwestTransport, Transport};
+use tvbox_network::{
+    HttpMethod, LocalResponse, NetworkClient, Request, ReqwestTransport, Transport,
+};
 
 const COMMAND_CAPACITY: usize = 8;
 const EVENT_CAPACITY: usize = 8;
@@ -119,6 +121,12 @@ pub enum Command {
         url: String,
         title: String,
     },
+    RemotePush {
+        host: String,
+        url: String,
+        headers: Value,
+    },
+    RemoteDiscover,
     WebDav {
         directory: String,
         mode: crate::ui_webdav::DavMode,
@@ -201,6 +209,9 @@ impl Command {
                 poster,
             } => source.capacity() + id.capacity() + title.capacity() + poster.capacity(),
             Self::DavMedia { url, title } => url.capacity() + title.capacity(),
+            Self::RemotePush { host, url, headers } => {
+                host.capacity() + url.capacity() + crate::footprint::json(headers)
+            }
             Self::WebDav { directory, .. } => directory.capacity(),
             Self::DavSelect { listing, .. } => listing.retained_bytes(),
             _ => 0,
@@ -212,6 +223,7 @@ pub struct LiveOptions {
     pub cross_group: bool,
     pub show_time: bool,
     pub show_net_speed: bool,
+    pub player_type: u64,
 }
 #[derive(Clone)]
 pub enum Event {
@@ -275,6 +287,7 @@ pub enum Event {
         title: String,
         items: Vec<Item>,
         message: String,
+        wallpaper: Option<String>,
         live_options: Option<LiveOptions>,
     },
     Player {
@@ -334,6 +347,7 @@ impl Event {
                 title,
                 items,
                 message,
+                wallpaper,
                 ..
             } => source
                 .as_ref()
@@ -341,6 +355,7 @@ impl Event {
                 .unwrap_or(0)
                 .saturating_add(title.capacity())
                 .saturating_add(message.capacity())
+                .saturating_add(wallpaper.as_ref().map_or(0, String::capacity))
                 .saturating_add(items.capacity() * std::mem::size_of::<Item>())
                 .saturating_add(
                     items
@@ -816,6 +831,14 @@ struct Backend {
     m3u8_source: Option<String>,
 }
 impl Backend {
+    fn wallpaper_url(&self) -> Result<Option<String>, String> {
+        Ok(self
+            .user
+            .setting("wallpaper")
+            .map_err(|error| error.to_string())?
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .filter(|value| !value.is_empty()))
+    }
     fn new(
         directory: &Path,
         platform: Option<JarPlatform>,
@@ -839,6 +862,12 @@ impl Backend {
             Some(http) => http,
             None => ReqwestTransport::new().map_err(|error| error.to_string())?,
         };
+        let doh = user
+            .setting("doh_url")
+            .map_err(|error| error.to_string())?
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .filter(|value| !value.is_empty());
+        let http = http.with_doh_url(doh).map_err(|error| error.to_string())?;
         let host: Arc<dyn QuickJsHost> =
             Arc::new(tvbox_compat::crypto_host::CryptoHost::new(DomHost::new(
                 NetworkStorageHost::with_http(directory, None, http.clone())
@@ -882,10 +911,22 @@ impl Backend {
                     .get("subscription")
                     .ok_or("invalid stored subscription")?;
                 let bytes = serde_json::to_vec(document).map_err(|error| error.to_string())?;
-                backend.subscription = Some(Arc::new(
-                    Subscription::parse(url, &bytes)
-                        .map_err(|error| format!("invalid subscription: {error:?}"))?,
-                ));
+                let subscription = Subscription::parse(url, &bytes)
+                    .map_err(|error| format!("invalid subscription: {error:?}"))?;
+                if backend
+                    .user
+                    .setting("wallpaper")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .is_none_or(|value| value.is_empty())
+                {
+                    if let Some(wallpaper) = subscription.wallpaper() {
+                        let _ = backend
+                            .user
+                            .set_setting("wallpaper", Value::String(wallpaper.to_owned()));
+                    }
+                }
+                backend.subscription = Some(Arc::new(subscription));
             }
         }
         Ok(backend)
@@ -1998,6 +2039,7 @@ impl Backend {
             } else {
                 format!("部分来源不可用: {}", errors.join("; "))
             },
+            wallpaper: self.wallpaper_url()?,
             live_options: None,
         })
     }
@@ -2092,6 +2134,155 @@ impl Backend {
         ))
     }
 
+    fn discover_remote_tvbox(&self, token: &CancellationToken) -> Result<Vec<String>, String> {
+        use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+        let socket = UdpSocket::bind("0.0.0.0:0").map_err(|error| error.to_string())?;
+        socket
+            .connect("192.0.2.1:9")
+            .map_err(|error| error.to_string())?;
+        let IpAddr::V4(local) = socket.local_addr().map_err(|error| error.to_string())?.ip() else {
+            return Ok(Vec::new());
+        };
+        let octets = local.octets();
+        if octets[0] == 0 || octets[0] >= 224 {
+            return Ok(Vec::new());
+        }
+        let next = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let (found_tx, found_rx) = std::sync::mpsc::channel();
+        let network_token = tvbox_network::CancellationToken::with_observer({
+            let token = token.clone();
+            move || token.is_cancelled()
+        });
+        let mut workers = Vec::new();
+        for _ in 0..16 {
+            let next = Arc::clone(&next);
+            let found_tx = found_tx.clone();
+            let mut transport = self
+                .http
+                .with_maximum_timeout(std::time::Duration::from_millis(700))
+                .map_err(|error| error.to_string())?;
+            let cancellation = network_token.clone();
+            workers.push(thread::spawn(move || {
+                while !cancellation.is_cancelled() {
+                    let host = next.fetch_add(1, Ordering::Relaxed);
+                    if host > 254 {
+                        break;
+                    }
+                    if host == usize::from(octets[3]) {
+                        continue;
+                    }
+                    let address = Ipv4Addr::new(octets[0], octets[1], octets[2], host as u8);
+                    let url = format!("http://{address}:9978/action");
+                    let Ok(request) = Request::builder(&url).and_then(|builder| {
+                        builder
+                            .method(HttpMethod::Post)
+                            .cancellation_token(cancellation.clone())
+                            .max_response_body_bytes(64)
+                            .build()
+                    }) else {
+                        continue;
+                    };
+                    let Ok(response) = transport.send(&request) else {
+                        continue;
+                    };
+                    if response.status() != 200 {
+                        continue;
+                    }
+                    let mut body = Vec::new();
+                    if response.into_reader().read_to_end(&mut body).is_ok()
+                        && body.len() <= 64
+                        && String::from_utf8_lossy(&body).trim() == "ok"
+                    {
+                        let _ = found_tx.send(format!("{address}:9978"));
+                    }
+                }
+            }));
+        }
+        drop(found_tx);
+        let mut found = Vec::new();
+        while let Ok(host) = found_rx.recv_timeout(std::time::Duration::from_millis(800)) {
+            if !found.contains(&host) {
+                found.push(host);
+            }
+            if found.len() >= 16 {
+                break;
+            }
+        }
+        network_token.cancel();
+        for worker in workers {
+            let _ = worker.join();
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    fn remote_push(
+        &self,
+        host: &str,
+        url: &str,
+        headers: &Value,
+        token: &CancellationToken,
+    ) -> Result<(), String> {
+        if host.len() > 255
+            || host.is_empty()
+            || host.contains('/')
+            || host.chars().any(char::is_whitespace)
+        {
+            return Err("远程 TVBox 地址无效".into());
+        }
+        let mut payload = url.to_owned();
+        if let Some(values) = headers.as_object() {
+            let mut pairs = Vec::new();
+            for (name, value) in values {
+                if name.len() > 128 || value.as_str().is_none_or(|value| value.len() > 4096) {
+                    return Err("远程播放请求头无效".into());
+                }
+                pairs.push(format!(
+                    "{}={}",
+                    url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>(),
+                    url::form_urlencoded::byte_serialize(
+                        value.as_str().unwrap_or_default().as_bytes()
+                    )
+                    .collect::<String>()
+                ));
+            }
+            if !pairs.is_empty() {
+                payload.push('|');
+                payload.push_str(&pairs.join("&"));
+            }
+        }
+        let body = format!(
+            "do=push&url={}",
+            url::form_urlencoded::byte_serialize(payload.as_bytes()).collect::<String>()
+        )
+        .into_bytes();
+        let request = Request::builder(format!("http://{host}/action"))
+            .map_err(|error| error.to_string())?
+            .method(HttpMethod::Post)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .map_err(|error| error.to_string())?
+            .body(body)
+            .map_err(|error| error.to_string())?
+            .cancellation_token(network_token(token))
+            .max_response_body_bytes(64)
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = self
+            .http
+            .clone()
+            .send(&request)
+            .map_err(|error| error.to_string())?;
+        let mut response_body = Vec::new();
+        response
+            .into_reader()
+            .read_to_end(&mut response_body)
+            .map_err(|error| error.to_string())?;
+        if response_body.len() > 64 || String::from_utf8_lossy(&response_body).trim() != "ok" {
+            return Err("远程 TVBox 拒绝了推送请求".into());
+        }
+        Ok(())
+    }
+
     fn run(
         &mut self,
         generation: u64,
@@ -2100,6 +2291,42 @@ impl Backend {
     ) -> Result<Event, String> {
         if token.is_cancelled() {
             return Err("请求已取消".into());
+        }
+        if let Command::RemoteDiscover = &command {
+            let hosts = self.discover_remote_tvbox(token)?;
+            return Ok(Event::Items {
+                generation,
+                page: Page::Settings,
+                source: None,
+                title: "附近 TVBox".into(),
+                items: hosts
+                    .iter()
+                    .map(|host| {
+                        item(
+                            host.clone(),
+                            "点击后保存并用于远程播放",
+                            ui::Action::Setting {
+                                key: "remote_tvbox_host".into(),
+                                value: Value::String(host.clone()),
+                            },
+                        )
+                    })
+                    .collect(),
+                message: if hosts.is_empty() {
+                    "未找到附近 TVBox".into()
+                } else {
+                    format!("找到 {} 个附近 TVBox", hosts.len())
+                },
+                wallpaper: self.wallpaper_url()?,
+                live_options: None,
+            });
+        }
+        if let Command::RemotePush { host, url, headers } = command {
+            self.remote_push(&host, &url, &headers, token)?;
+            return Ok(Event::Notice {
+                generation,
+                message: "已推送到附近 TVBox".into(),
+            });
         }
         let mut source = None;
         let page;
@@ -2226,6 +2453,11 @@ impl Backend {
                     data: ui::HomeData {
                         source: String::new(),
                         name: "影视仓".into(),
+                        wallpaper: self
+                            .user
+                            .setting("wallpaper")
+                            .map_err(|error| error.to_string())?
+                            .and_then(|value| value.as_str().map(str::to_owned)),
                         categories: Vec::new(),
                         recommendations: Vec::new(),
                     },
@@ -2520,6 +2752,9 @@ impl Backend {
                     self.configuration
                         .write(&serde_json::json!({"url":""}))
                         .map_err(|error| error.to_string())?;
+                    self.user
+                        .set_setting("wallpaper", Value::String(String::new()))
+                        .map_err(|error| error.to_string())?;
                     self.subscription = None;
                     return Ok(Event::Items {
                         generation,
@@ -2528,6 +2763,7 @@ impl Backend {
                         title: "订阅与来源".into(),
                         items: self.sources()?,
                         message: "订阅地址已清除，历史与收藏未删除".into(),
+                        wallpaper: self.wallpaper_url()?,
                         live_options: None,
                     });
                 }
@@ -2553,6 +2789,11 @@ impl Backend {
                 self.configuration
                     .write(&serde_json::json!({"url":url,"subscription":subscription.document()}))
                     .map_err(|error| error.to_string())?;
+                if let Some(wallpaper) = subscription.wallpaper() {
+                    self.user
+                        .set_setting("wallpaper", Value::String(wallpaper.to_owned()))
+                        .map_err(|error| error.to_string())?;
+                }
                 self.subscription = Some(Arc::new(subscription));
                 page = Page::Sources;
                 title = "订阅与来源".into();
@@ -2639,6 +2880,11 @@ impl Backend {
                     data: ui::HomeData {
                         source: id,
                         name,
+                        wallpaper: self
+                            .user
+                            .setting("wallpaper")
+                            .map_err(|error| error.to_string())?
+                            .and_then(|value| value.as_str().map(str::to_owned)),
                         categories,
                         recommendations,
                     },
@@ -2887,6 +3133,22 @@ impl Backend {
                         .and_then(|value| value.as_i64())
                         .filter(|value| (-120_000..=120_000).contains(value))
                         .map_or_else(|| Value::from(0), Value::from),
+                );
+                fields.insert(
+                    "play_type".into(),
+                    self.user
+                        .setting("play_type")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_u64())
+                        .map_or_else(|| Value::from(0), Value::from),
+                );
+                fields.insert(
+                    "remote_tvbox_host".into(),
+                    self.user
+                        .setting("remote_tvbox_host")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_str().map(str::to_owned))
+                        .map_or_else(|| Value::String(String::new()), Value::String),
                 );
                 return Ok(Event::Player {
                     generation,
@@ -3145,12 +3407,36 @@ impl Backend {
                     notice = Some("远程 TVBox 地址已保存".into());
                 } else if key == "play_type" || key == "live_play_type" {
                     let kind = value.as_u64().ok_or("播放器类型无效")?;
-                    if kind > 10_000 {
-                        return Err("播放器类型超出范围".into());
+                    if (key == "play_type" || key == "live_play_type")
+                        && !matches!(kind, 0 | 10 | 11 | 12 | 13)
+                    {
+                        return Err("播放器类型无效".into());
                     }
                     self.user
                         .set_setting(&key, Value::from(kind))
                         .map_err(|error| error.to_string())?;
+                } else if key == "wallpaper" {
+                    let wallpaper = value.as_str().ok_or("壁纸地址必须是字符串")?.trim();
+                    if wallpaper.len() > 8192 {
+                        return Err("壁纸地址过长".into());
+                    }
+                    if !wallpaper.is_empty() {
+                        let parsed = url::Url::parse(wallpaper).map_err(|_| "壁纸地址无效")?;
+                        if !matches!(parsed.scheme(), "http" | "https")
+                            || parsed.username() != ""
+                            || parsed.password().is_some()
+                        {
+                            return Err("壁纸必须使用无凭据 HTTP(S) 地址".into());
+                        }
+                    }
+                    self.user
+                        .set_setting(&key, Value::String(wallpaper.to_owned()))
+                        .map_err(|error| error.to_string())?;
+                    notice = Some(if wallpaper.is_empty() {
+                        "壁纸已重置".into()
+                    } else {
+                        "壁纸地址已保存".into()
+                    });
                 } else {
                     self.user
                         .set_setting(&key, value)
@@ -3208,6 +3494,31 @@ impl Backend {
                     .filter(|value| *value < 6)
                     .unwrap_or(0);
                 let play_scale_labels = ["默认", "16:9", "4:3", "填充", "原始", "裁剪"];
+                let play_type = self
+                    .user
+                    .setting("play_type")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0);
+                let live_play_type = self
+                    .user
+                    .setting("live_play_type")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_u64())
+                    .filter(|value| matches!(value, 0 | 10 | 11 | 12 | 13))
+                    .unwrap_or(0);
+                let remote_host = self
+                    .user
+                    .setting("remote_tvbox_host")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let wallpaper = self
+                    .user
+                    .setting("wallpaper")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_default();
                 let subtitle_text_size = self
                     .user
                     .setting("subtitle_text_size")
@@ -3494,6 +3805,67 @@ impl Backend {
                             },
                         ),
                         item(
+                            "播放器",
+                            match play_type {
+                                10 => "MX 播放器",
+                                11 => "Reex 播放器",
+                                12 => "Just Player",
+                                13 => "附近 TVBox",
+                                _ => "内置 Rust 播放器",
+                            },
+                            ui::Action::Setting {
+                                key: "play_type".into(),
+                                value: Value::from(match play_type {
+                                    0 => 10,
+                                    10 => 11,
+                                    11 => 12,
+                                    12 => 13,
+                                    _ => 0,
+                                }),
+                            },
+                        ),
+                        item(
+                            "直播播放器",
+                            match live_play_type {
+                                10 => "MX 播放器",
+                                11 => "Reex 播放器",
+                                12 => "Just Player",
+                                13 => "附近 TVBox",
+                                _ => "内置 Rust 播放器",
+                            },
+                            ui::Action::Setting {
+                                key: "live_play_type".into(),
+                                value: Value::from(match live_play_type {
+                                    0 => 10,
+                                    10 => 11,
+                                    11 => 12,
+                                    12 => 13,
+                                    _ => 0,
+                                }),
+                            },
+                        ),
+                        item(
+                            "附近 TVBox",
+                            if remote_host.is_empty() {
+                                "搜索局域网设备".into()
+                            } else {
+                                remote_host.clone()
+                            },
+                            ui::Action::RemoteSearch,
+                        ),
+                        item(
+                            "壁纸",
+                            if wallpaper.is_empty() {
+                                "订阅壁纸未设置"
+                            } else {
+                                "已设置（点击重置）"
+                            },
+                            ui::Action::Setting {
+                                key: "wallpaper".into(),
+                                value: Value::String(String::new()),
+                            },
+                        ),
+                        item(
                             "详情预览",
                             if show_preview { "开启" } else { "关闭" },
                             ui::Action::Setting {
@@ -3706,6 +4078,9 @@ impl Backend {
             Command::DavSelect { listing, index } => {
                 return self.select_dav(generation, listing, index, token);
             }
+            Command::RemotePush { .. } | Command::RemoteDiscover => {
+                unreachable!("remote commands are handled before the page command dispatch")
+            }
         }
         Ok(Event::Items {
             generation,
@@ -3714,6 +4089,7 @@ impl Backend {
             title,
             items,
             message,
+            wallpaper: self.wallpaper_url()?,
             live_options: if page == Page::Live {
                 Some(LiveOptions {
                     cross_group: self
@@ -3734,6 +4110,13 @@ impl Backend {
                         .map_err(|error| error.to_string())?
                         .and_then(|value| value.as_bool())
                         .unwrap_or(false),
+                    player_type: self
+                        .user
+                        .setting("live_play_type")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_u64())
+                        .filter(|value| matches!(value, 0 | 10 | 11 | 12 | 13))
+                        .unwrap_or(0),
                 })
             } else {
                 None

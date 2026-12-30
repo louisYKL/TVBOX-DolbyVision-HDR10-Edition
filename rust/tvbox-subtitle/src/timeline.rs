@@ -9,6 +9,7 @@ pub enum SelectError {
     StaleGeneration,
     InvalidInterval,
     CueLimitExceeded,
+    ArenaFull,
 }
 impl fmt::Display for SelectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -16,6 +17,7 @@ impl fmt::Display for SelectError {
             Self::StaleGeneration => "subtitle generation is stale",
             Self::InvalidInterval => "invalid subtitle interval",
             Self::CueLimitExceeded => "subtitle interval count limit exceeded",
+            Self::ArenaFull => "subtitle text arena limit exceeded",
         })
     }
 }
@@ -38,21 +40,14 @@ pub struct IntervalIndex {
     leaves: usize,
 }
 impl IntervalIndex {
-    pub fn new<I>(intervals: I) -> Result<Self, SelectError>
-    where
-        I: IntoIterator<Item = (TimestampMs, TimestampMs)>,
-    {
-        let mut records = Vec::new();
-        for (index, (start, end)) in intervals.into_iter().enumerate() {
-            if index >= MAX_CUES {
-                return Err(SelectError::CueLimitExceeded);
-            }
-            if start >= end {
-                return Err(SelectError::InvalidInterval);
-            }
-            records.push(Interval { start, end, index });
+    fn from_records(mut records: Vec<Interval>) -> Result<Self, SelectError> {
+        if records.len() > MAX_CUES {
+            return Err(SelectError::CueLimitExceeded);
         }
-        records.sort_unstable_by_key(|r| (r.start, r.index));
+        if records.iter().any(|record| record.start >= record.end) {
+            return Err(SelectError::InvalidInterval);
+        }
+        records.sort_unstable_by_key(|record| (record.start, record.index));
         let leaves = records.len().max(1).next_power_of_two();
         let mut max_end = vec![0; leaves * 2];
         for (i, record) in records.iter().enumerate() {
@@ -67,6 +62,22 @@ impl IntervalIndex {
             leaves,
         })
     }
+    pub fn new<I>(intervals: I) -> Result<Self, SelectError>
+    where
+        I: IntoIterator<Item = (TimestampMs, TimestampMs)>,
+    {
+        let mut records = Vec::new();
+        for (index, (start, end)) in intervals.into_iter().enumerate() {
+            if index >= MAX_CUES {
+                return Err(SelectError::CueLimitExceeded);
+            }
+            if start >= end {
+                return Err(SelectError::InvalidInterval);
+            }
+            records.push(Interval { start, end, index });
+        }
+        Self::from_records(records)
+    }
     pub fn len(&self) -> usize {
         self.intervals.len()
     }
@@ -76,6 +87,50 @@ impl IntervalIndex {
     pub fn storage_bytes(&self) -> usize {
         self.intervals.capacity() * std::mem::size_of::<Interval>()
             + self.max_end.capacity() * std::mem::size_of::<TimestampMs>()
+    }
+    fn append_sorted(
+        &mut self,
+        start: TimestampMs,
+        end: TimestampMs,
+        index: usize,
+    ) -> Result<(), SelectError> {
+        if start >= end {
+            return Err(SelectError::InvalidInterval);
+        }
+        if self
+            .intervals
+            .last()
+            .is_some_and(|record| record.start > start)
+        {
+            return Err(SelectError::InvalidInterval);
+        }
+        if self.intervals.len() == self.leaves {
+            let mut all = self.intervals.clone();
+            all.push(Interval { start, end, index });
+            *self = Self::from_records(all)?;
+            return Ok(());
+        }
+        let position = self.intervals.len();
+        self.intervals.push(Interval { start, end, index });
+        let mut node = self.leaves + position;
+        self.max_end[node] = end;
+        while node > 1 {
+            node /= 2;
+            self.max_end[node] = self.max_end[node * 2].max(self.max_end[node * 2 + 1]);
+        }
+        Ok(())
+    }
+    fn rebuild_indexed<I>(&mut self, intervals: I) -> Result<(), SelectError>
+    where
+        I: IntoIterator<Item = (usize, TimestampMs, TimestampMs)>,
+    {
+        *self = Self::from_records(
+            intervals
+                .into_iter()
+                .map(|(index, start, end)| Interval { start, end, index })
+                .collect(),
+        )?;
+        Ok(())
     }
     /// Clear and refill the caller's reusable buffer with original cue indices.
     /// The buffer never contains more than MAX_CUES entries; payloads are not copied.
@@ -167,6 +222,44 @@ impl TextTrack {
             _ => return Err(ParseError::UnsupportedFormat(format)),
         };
         Self::new(subtitle).map_err(|_| ParseError::InvalidTimestamp)
+    }
+    /// Append one already normalized text cue without reparsing the complete
+    /// SRT document. This is used for live embedded subtitle packets.
+    pub fn append_cue(
+        &mut self,
+        start_ms: TimestampMs,
+        end_ms: TimestampMs,
+        text: &str,
+    ) -> Result<(), SelectError> {
+        if start_ms >= end_ms {
+            return Err(SelectError::InvalidInterval);
+        }
+        if self.subtitle.cues.len() >= crate::MAX_CUES {
+            return Err(SelectError::CueLimitExceeded);
+        }
+        let text = self
+            .subtitle
+            .arena
+            .intern(text)
+            .map_err(|_| SelectError::ArenaFull)?;
+        let index = self.subtitle.cues.len();
+        self.subtitle.cues.push(Cue {
+            id: None,
+            start_ms,
+            end_ms,
+            text,
+            settings: None,
+        });
+        if self.index.append_sorted(start_ms, end_ms, index).is_err() {
+            self.index.rebuild_indexed(
+                self.subtitle
+                    .cues
+                    .iter()
+                    .enumerate()
+                    .map(|(index, cue)| (index, cue.start_ms, cue.end_ms)),
+            )?;
+        }
+        Ok(())
     }
     pub fn subtitle(&self) -> &Subtitle {
         &self.subtitle

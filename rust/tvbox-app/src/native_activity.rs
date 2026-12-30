@@ -18,14 +18,6 @@ use std::ffi::CStr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 
-fn format_srt_time(milliseconds: i64) -> String {
-    let milliseconds = milliseconds.max(0) as u64;
-    let hours = milliseconds / 3_600_000;
-    let minutes = (milliseconds / 60_000) % 60;
-    let seconds = (milliseconds / 1_000) % 60;
-    let millis = milliseconds % 1_000;
-    format!("{hours:02}:{minutes:02}:{seconds:02},{millis:03}")
-}
 use tvbox_player::session::{
     android::{PlaybackSession, VideoWindow},
     SessionCommand, SessionConfig, SessionEvent, TrackSelection,
@@ -223,8 +215,14 @@ fn sqlite_text(
     if object.is_null() {
         return Ok(String::new());
     }
+    let text = env
+        .call_method(&object, "toString", "()Ljava/lang/String;", &[])?
+        .l()?;
+    if text.is_null() {
+        return Ok(String::new());
+    }
     Ok(env
-        .get_string(&jni::objects::JString::from(object))?
+        .get_string(&jni::objects::JString::from(text))?
         .to_string_lossy()
         .into_owned())
 }
@@ -534,6 +532,260 @@ impl ClipboardBridge {
             .flatten()
             .and_then(|text| crate::qr::bound_clipboard_text(&text))
     }
+
+    /// Start one of the legacy external players using the same Android Intent
+    /// contract as the original app. Package lookup and the activity launch
+    /// happen on the activity thread, while no Java object is retained after
+    /// this call returns.
+    fn launch_external_player(
+        &self,
+        player_type: u64,
+        url: &str,
+        title: &str,
+        subtitle: &str,
+        headers: &serde_json::Value,
+    ) -> Result<bool, String> {
+        if url.is_empty() || url.len() > 2 * 1024 * 1024 {
+            return Err("外部播放器地址无效".into());
+        }
+        let mut playback_url = url.to_owned();
+        if player_type == 10 {
+            if let Some(values) = headers.as_object() {
+                let mut pairs = Vec::new();
+                for (name, value) in values {
+                    let Some(value) = value.as_str() else {
+                        return Err("外部播放器请求头无效".into());
+                    };
+                    if name.len() > 128 || value.len() > 4096 {
+                        return Err("外部播放器请求头过长".into());
+                    }
+                    pairs.push(format!(
+                        "{}={}",
+                        url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>(),
+                        url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>()
+                    ));
+                }
+                if !pairs.is_empty() {
+                    playback_url.push('|');
+                    playback_url.push_str(&pairs.join("&"));
+                }
+            }
+        }
+        if playback_url.len() > 2 * 1024 * 1024 {
+            return Err("外部播放器地址过长".into());
+        }
+        let (package, activity) = match player_type {
+            10 => {
+                // MX Player has separate free and pro package names.
+                let packages = [
+                    (
+                        "com.mxtech.videoplayer.pro",
+                        "com.mxtech.videoplayer.ActivityScreen",
+                    ),
+                    (
+                        "com.mxtech.videoplayer.ad",
+                        "com.mxtech.videoplayer.ad.ActivityScreen",
+                    ),
+                ];
+                let mut selected = None;
+                let mut env = self.vm.attach_current_thread().map_err(|e| e.to_string())?;
+                env.with_local_frame(32, |env| -> jni::errors::Result<()> {
+                    let pm = env
+                        .call_method(
+                            self.activity.as_obj(),
+                            "getPackageManager",
+                            "()Landroid/content/pm/PackageManager;",
+                            &[],
+                        )?
+                        .l()?;
+                    for (pkg, class_name) in packages {
+                        let name = env.new_string(pkg)?;
+                        let info = env.call_method(
+                            &pm,
+                            "getApplicationInfo",
+                            "(Ljava/lang/String;I)Landroid/content/pm/ApplicationInfo;",
+                            &[
+                                jni::objects::JValue::Object(name.as_ref()),
+                                jni::objects::JValue::Int(0),
+                            ],
+                        );
+                        if let Ok(info) = info.and_then(|value| value.l()) {
+                            if !info.is_null()
+                                && env
+                                    .get_field(&info, "enabled", "Z")
+                                    .and_then(|value| value.z())
+                                    .unwrap_or(false)
+                            {
+                                selected = Some((pkg, class_name));
+                                break;
+                            }
+                        }
+                        if env.exception_check().unwrap_or(false) {
+                            let _ = env.exception_clear();
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
+                selected.ok_or_else(|| "未安装 MX 播放器".to_owned())?
+            }
+            11 => ("xyz.re.player.ex", "xyz.re.player.ex.MainActivity"),
+            12 => ("com.brouken.player", ""),
+            _ => return Ok(false),
+        };
+        let mut env = self.vm.attach_current_thread().map_err(|e| e.to_string())?;
+        env.with_local_frame(64, |env| -> jni::errors::Result<bool> {
+            let package_manager = env
+                .call_method(
+                    self.activity.as_obj(),
+                    "getPackageManager",
+                    "()Landroid/content/pm/PackageManager;",
+                    &[],
+                )?
+                .l()?;
+            let package_name = env.new_string(package)?;
+            let info = env
+                .call_method(
+                    &package_manager,
+                    "getApplicationInfo",
+                    "(Ljava/lang/String;I)Landroid/content/pm/ApplicationInfo;",
+                    &[
+                        jni::objects::JValue::Object(package_name.as_ref()),
+                        jni::objects::JValue::Int(0),
+                    ],
+                )?
+                .l()?;
+            if info.is_null()
+                || !env
+                    .get_field(&info, "enabled", "Z")
+                    .and_then(|value| value.z())
+                    .unwrap_or(false)
+            {
+                return Ok(false);
+            }
+            let intent_class = env.find_class("android/content/Intent")?;
+            let action = env.new_string("android.intent.action.VIEW")?;
+            let intent = env.new_object(
+                intent_class,
+                "(Ljava/lang/String;)V",
+                &[jni::objects::JValue::Object(action.as_ref())],
+            )?;
+            let uri_class = env.find_class("android/net/Uri")?;
+            let url_value = env.new_string(&playback_url)?;
+            let uri = env
+                .call_static_method(
+                    &uri_class,
+                    "parse",
+                    "(Ljava/lang/String;)Landroid/net/Uri;",
+                    &[jni::objects::JValue::Object(url_value.as_ref())],
+                )?
+                .l()?;
+            let mime = env.new_string("video/*")?;
+            env.call_method(
+                &intent,
+                "setDataAndType",
+                "(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/Intent;",
+                &[
+                    jni::objects::JValue::Object(&uri),
+                    jni::objects::JValue::Object(mime.as_ref()),
+                ],
+            )?;
+            env.call_method(
+                &intent,
+                "setPackage",
+                "(Ljava/lang/String;)Landroid/content/Intent;",
+                &[jni::objects::JValue::Object(package_name.as_ref())],
+            )?;
+            if !activity.is_empty() {
+                let class_name = env.new_string(activity)?;
+                env.call_method(
+                    &intent,
+                    "setClassName",
+                    "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+                    &[
+                        jni::objects::JValue::Object(package_name.as_ref()),
+                        jni::objects::JValue::Object(class_name.as_ref()),
+                    ],
+                )?;
+            }
+            for (key, value) in [("title", title), ("name", title)] {
+                let key = env.new_string(key)?;
+                let value = env.new_string(value)?;
+                env.call_method(
+                    &intent,
+                    "putExtra",
+                    "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+                    &[
+                        jni::objects::JValue::Object(key.as_ref()),
+                        jni::objects::JValue::Object(value.as_ref()),
+                    ],
+                )?;
+            }
+            if !subtitle.trim().is_empty() {
+                let key = env.new_string("subtitle")?;
+                let value = env.new_string(subtitle)?;
+                env.call_method(
+                    &intent,
+                    "putExtra",
+                    "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+                    &[
+                        jni::objects::JValue::Object(key.as_ref()),
+                        jni::objects::JValue::Object(value.as_ref()),
+                    ],
+                )?;
+                if player_type == 10 {
+                    let subtitle_value = env.new_string(subtitle)?;
+                    let subtitle_uri = env
+                        .call_static_method(
+                            &uri_class,
+                            "parse",
+                            "(Ljava/lang/String;)Landroid/net/Uri;",
+                            &[jni::objects::JValue::Object(subtitle_value.as_ref())],
+                        )?
+                        .l()?;
+                    let subtitle_array =
+                        env.new_object_array(1, "android/net/Uri", &subtitle_uri)?;
+                    let key = env.new_string("subs")?;
+                    env.call_method(
+                        &intent,
+                        "putExtra",
+                        "(Ljava/lang/String;[Landroid/os/Parcelable;)Landroid/content/Intent;",
+                        &[
+                            jni::objects::JValue::Object(key.as_ref()),
+                            jni::objects::JValue::Object(&subtitle_array),
+                        ],
+                    )?;
+                }
+            }
+            if player_type == 11 {
+                let header_json = headers
+                    .as_object()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .unwrap_or(None)
+                    .unwrap_or_else(|| "{}".to_owned());
+                let key = env.new_string("reex.extra.http_header")?;
+                let value = env.new_string(header_json)?;
+                env.call_method(
+                    &intent,
+                    "putExtra",
+                    "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+                    &[
+                        jni::objects::JValue::Object(key.as_ref()),
+                        jni::objects::JValue::Object(value.as_ref()),
+                    ],
+                )?;
+            }
+            env.call_method(
+                self.activity.as_obj(),
+                "startActivity",
+                "(Landroid/content/Intent;)V",
+                &[jni::objects::JValue::Object(&intent)],
+            )?;
+            Ok(true)
+        })
+        .map_err(|error| error.to_string())
+    }
 }
 
 struct ActivityState {
@@ -551,7 +803,7 @@ struct ActivityState {
     retiring_media: Option<PlaybackSession>,
     pending_player: Option<(u64, String, serde_json::Value)>,
     current_play: Option<(String, serde_json::Value)>,
-    embedded_srt: String,
+    embedded_cues: usize,
     embedded_subtitle_enabled: bool,
     live_fallbacks: Vec<String>,
     live_base: Option<(u64, String, serde_json::Value)>,
@@ -559,6 +811,10 @@ struct ActivityState {
     pending_live_channel: Option<(Arc<crate::live::Channel>, usize)>,
     video_visible: bool,
     media_status: String,
+    live_network_bytes: u64,
+    live_network_sampled_at: std::time::Instant,
+    live_network_speed: String,
+    live_player_type: u64,
     media_duration_us: Option<i64>,
     subtitle_font_scale: f32,
     history: Option<tvbox_config::user_state::LibraryRecord>,
@@ -1017,7 +1273,45 @@ impl ActivityState {
             self.ui.player_status("正在推送到附近 TVBox…".into());
             return;
         }
+        if (10..=12).contains(&play_type) {
+            let Some(url) = result.get("url").and_then(serde_json::Value::as_str) else {
+                self.ui.error(generation, "外部播放器缺少媒体地址");
+                return;
+            };
+            let title = result
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let subtitle = result
+                .get("subtitle")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let headers = result
+                .get("header")
+                .or_else(|| result.get("headers"))
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            match self.clipboard.as_ref().map(|bridge| {
+                bridge.launch_external_player(play_type, url, title, subtitle, &headers)
+            }) {
+                Some(Ok(true)) => {
+                    self.ui.player_status("已调用外部播放器".into());
+                    return;
+                }
+                Some(Ok(false)) => self.ui.error(generation, "外部播放器未安装或不可用"),
+                Some(Err(error)) => self
+                    .ui
+                    .error(generation, format!("外部播放器启动失败: {error}")),
+                None => self.ui.error(generation, "Android 外部播放器服务不可用"),
+            };
+            return;
+        }
         self.current_play = Some((source.clone(), result.clone()));
+        if source == "__live" {
+            self.live_network_bytes = 0;
+            self.live_network_sampled_at = std::time::Instant::now();
+            self.live_network_speed.clear();
+        }
         let seek_step_seconds = result
             .get("play_time_step")
             .and_then(serde_json::Value::as_u64)
@@ -1103,20 +1397,6 @@ impl ActivityState {
                 action: Action::SubtitleOff,
             },
         ]);
-        if source == "__live" {
-            controls.extend([
-                Item {
-                    card: UiCard::glass("直播回退 30 秒", "需要流媒体提供时移窗口")
-                        .styled(crate::ui_scene::CardStyle::PlayerControl),
-                    action: Action::LiveTimeshift(-30),
-                },
-                Item {
-                    card: UiCard::glass("直播前进 30 秒", "需要流媒体提供时移窗口")
-                        .styled(crate::ui_scene::CardStyle::PlayerControl),
-                    action: Action::LiveTimeshift(30),
-                },
-            ]);
-        }
         self.cancel_pointer();
         self.show_controls();
         self.source_serial = self.source_serial.wrapping_add(1).max(1);
@@ -1234,7 +1514,7 @@ impl ActivityState {
         }
         self.video_visible = false;
         self.video_size = None;
-        self.embedded_srt.clear();
+        self.embedded_cues = 0;
         self.embedded_subtitle_enabled = true;
         self.subtitle = None;
         self.media_duration_us = None;
@@ -1562,19 +1842,10 @@ impl ActivityState {
                         // devices that disallow a live buffer resize.
                         if let Some((source_width, source_height)) = self.video_size {
                             if let Some(control) = media.video_window_control() {
-                                let (width, height) = match self.aspect_mode {
-                                    tvbox_player::aspect::AspectMode::Original => {
-                                        (source_width, source_height)
-                                    }
-                                    tvbox_player::aspect::AspectMode::Fill => {
-                                        let snapshot = self.shell.snapshot();
-                                        (
-                                            snapshot.surface_width.max(1) as u32,
-                                            snapshot.surface_height.max(1) as u32,
-                                        )
-                                    }
-                                    _ => (source_width, source_height),
-                                };
+                                let measured = self.measured_video_rect();
+                                let (width, height) = measured
+                                    .map(|rect| (rect.w.max(1.0) as u32, rect.h.max(1.0) as u32))
+                                    .unwrap_or((source_width, source_height));
                                 let _ = control.set_buffers_geometry(width, height);
                             }
                         }
@@ -1617,27 +1888,18 @@ impl ActivityState {
                         if generation != self.ui.generation() || !self.embedded_subtitle_enabled {
                             continue;
                         }
-                        let start = pts_us.max(0) / 1000;
-                        let end = start.saturating_add(duration_us.max(1_000) / 1000);
-                        let number = self.embedded_srt.matches("\n\n").count() + 1;
-                        if self
-                            .embedded_srt
-                            .len()
-                            .saturating_add(text.len())
-                            .saturating_add(64)
-                            <= 1024 * 1024
-                            && number <= 4096
-                        {
-                            self.embedded_srt.push_str(&format!(
-                                "{number}\n{} --> {}\n{text}\n\n",
-                                format_srt_time(start),
-                                format_srt_time(end),
-                            ));
-                            if let Ok(track) = crate::subtitle::Track::load(
-                                self.embedded_srt.as_bytes(),
-                                crate::subtitle::Format::Srt,
-                            ) {
-                                self.subtitle = Some(crate::subtitle::SubtitleHandle::new(track));
+                        let start = (pts_us.max(0) / 1000) as u64;
+                        let end = start.saturating_add((duration_us.max(1_000) / 1000) as u64);
+                        if self.embedded_cues < 4096 && text.len() <= 4096 {
+                            if self.subtitle.is_none() {
+                                self.subtitle = Some(crate::subtitle::SubtitleHandle::new(
+                                    crate::subtitle::Track::empty_text(),
+                                ));
+                            }
+                            if self.subtitle.as_ref().is_some_and(|track| {
+                                track.append_text_cue(start, end, &text).is_ok()
+                            }) {
+                                self.embedded_cues += 1;
                                 self.subtitle_serial = self.subtitle_serial.wrapping_add(1).max(1);
                                 changed = true;
                             }
@@ -1678,6 +1940,22 @@ impl ActivityState {
                     snapshot.position_us.max(0) as u64 / 1000,
                     snapshot.state == tvbox_player::session::SessionState::Paused,
                 );
+                if self.ui.page() == &Page::Live {
+                    let now = std::time::Instant::now();
+                    let elapsed_ms = now
+                        .saturating_duration_since(self.live_network_sampled_at)
+                        .as_millis()
+                        .min(u64::MAX as u128) as u64;
+                    if elapsed_ms >= 500 {
+                        let bytes = media.network_bytes();
+                        let delta = bytes.saturating_sub(self.live_network_bytes);
+                        let mut rate = crate::live::ByteRate::new();
+                        let bytes_per_second = rate.sample(delta, elapsed_ms);
+                        self.live_network_bytes = bytes;
+                        self.live_network_sampled_at = now;
+                        self.live_network_speed = crate::live::ByteRate::format(bytes_per_second);
+                    }
+                }
                 // Keep the clock in Rust for history/seeks, but do not paint an
                 // unchanged transparent UI four times a second under 4K video.
                 changed |= hud_changed && draw_hud;
@@ -1705,7 +1983,7 @@ impl ActivityState {
         self.current_play = None;
         self.video_visible = false;
         self.video_size = None;
-        self.embedded_srt.clear();
+        self.embedded_cues = 0;
         self.timer(false);
         for media in [&self.media, &self.retiring_media].into_iter().flatten() {
             let _ = media.revoke_video_window();
@@ -1798,7 +2076,7 @@ impl ActivityState {
                         "__live".into(),
                         serde_json::json!({
                         "url":url,"parse":0,"title":channel.name,"channel_number":number,
-                        "fallback_urls": channel.urls}),
+                        "fallback_urls": channel.urls,"play_type": self.live_player_type}),
                     );
                 }
             }
@@ -1832,7 +2110,9 @@ impl ActivityState {
                 match crate::live::with_timeshift(url, offset_seconds) {
                     Ok(url) => {
                         result["url"] = serde_json::Value::String(url);
-                        result.remove("fallback_urls");
+                        if let Some(object) = result.as_object_mut() {
+                            object.remove("fallback_urls");
+                        }
                         self.prepare_player(self.ui.generation(), source, result);
                         self.ui
                             .player_status(format!("直播时移 {offset_seconds:+} 秒"));
@@ -1961,6 +2241,7 @@ impl ActivityState {
                             "title": channel.name,
                             "channel_number": number,
                             "fallback_urls": channel.urls,
+                            "play_type": self.live_player_type,
                         }),
                     );
                 }
@@ -2283,11 +2564,13 @@ impl ActivityState {
                     title,
                     items,
                     message,
+                    wallpaper,
                     live_options,
                 } => {
                     if let Some(source) = source {
                         self.active_source = Some(source);
                     }
+                    self.ui.set_wallpaper_url(wallpaper);
                     let message = if page == Page::Settings {
                         let (address, code) = self.management.credentials();
                         match address {
@@ -2304,6 +2587,7 @@ impl ActivityState {
                         .show(generation, page.clone(), title, items, message);
                     if page == Page::Live {
                         if let Some(options) = live_options {
+                            self.live_player_type = options.player_type;
                             self.ui.live_options(options);
                         }
                     }
@@ -2334,7 +2618,7 @@ impl ActivityState {
                     (seconds / 60) % 60,
                     seconds % 60
                 ),
-                String::new(),
+                self.live_network_speed.clone(),
             );
         }
         changed |= self.sync_remote_input();
@@ -2356,6 +2640,9 @@ impl ActivityState {
                 if let Some(url) = &header.poster_url {
                     header.poster = posters.get_or_request(url);
                 }
+            }
+            if let Some(url) = self.ui.wallpaper_url() {
+                scene.wallpaper = posters.get_or_request(url);
             }
         }
         self.management
@@ -3181,7 +3468,7 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
         retiring_media: None,
         pending_player: None,
         current_play: None,
-        embedded_srt: String::new(),
+        embedded_cues: 0,
         embedded_subtitle_enabled: true,
         live_fallbacks: Vec::new(),
         live_base: None,
@@ -3189,6 +3476,10 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
         pending_live_channel: None,
         video_visible: false,
         media_status: String::new(),
+        live_network_bytes: 0,
+        live_network_sampled_at: std::time::Instant::now(),
+        live_network_speed: String::new(),
+        live_player_type: 0,
         media_duration_us: None,
         subtitle_font_scale: 1.0,
         history: None,
