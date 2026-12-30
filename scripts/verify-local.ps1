@@ -3,9 +3,14 @@ $ErrorActionPreference = 'Stop'
 if ($RunId -notmatch '^\d{8}-\d{6}-[a-f0-9]{32}$') { throw 'Specify an existing local build ID.' }
 . (Join-Path $PSScriptRoot 'local-build-environment.ps1')
 $root = Join-Path $tvboxDataRoot "artifacts\$RunId"
-$packages = @(Get-ChildItem -LiteralPath $root -Filter '*.apk' -Recurse)
+$packages = @(Get-ChildItem -LiteralPath $root -Filter '*.apk' -File)
 if ($packages.Count -ne 2) { throw 'Expected exactly two release APKs.' }
-$checksums = Get-Content -LiteralPath (Join-Path $root 'SHA256SUMS.txt')
+$checksumPath = Join-Path $root 'SHA256SUMS.txt'
+if (-not (Test-Path -LiteralPath $checksumPath -PathType Leaf)) {
+    throw 'Missing SHA256SUMS.txt.'
+}
+$checksums = @(Get-Content -LiteralPath $checksumPath | Where-Object { $_.Trim().Length -gt 0 })
+if ($checksums.Count -ne 2) { throw 'SHA256SUMS.txt must contain exactly two APK entries.' }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 function Test-TvboxNativeElf([string]$Library, [string]$Abi, [string]$Report) {
@@ -64,6 +69,12 @@ try {
                 -or $badgeText -notmatch "launchable-activity: name='android\.app\.NativeActivity'") {
             throw "Wrong manifest for pure-Rust NativeActivity: $variant"
         }
+        $xml = & "$tools\aapt2.exe" dump xmltree --file AndroidManifest.xml $apk.FullName
+        if ($LASTEXITCODE -ne 0 -or ($xml -join "`n") -notmatch 'android:hasCode\(0x0101000c\)=false') {
+            throw "APK manifest must disable DEX code for pure Rust: $variant"
+        }
+        & "$tools\zipalign.exe" -c -p 4 $apk.FullName | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "ZIP alignment check failed: $variant" }
         & "$tools\aapt2.exe" dump resources $apk.FullName | Set-Content -LiteralPath "$prefix.resources.txt" -Encoding UTF8
         if ($LASTEXITCODE -ne 0 -or !(Select-String -LiteralPath "$prefix.resources.txt" -Pattern 'string/app_name' -Quiet)) {
             throw 'Resource table check failed.'
