@@ -1779,6 +1779,28 @@ mod android {
                         primary,
                         &mut budget,
                     )?;
+                    if !scene.message.is_empty() {
+                        // Player status is used for bounded feedback such as
+                        // brightness/volume changes, subtitle updates and
+                        // retry notices. Keep it in the retained player HUD
+                        // so it remains visible while the transport controls
+                        // fade independently.
+                        self.glass(
+                            self.design_rect(360.0, 112.0, 560.0, 54.0, s),
+                            false,
+                            0.8,
+                            18.0,
+                            s,
+                        );
+                        self.centered_text(
+                            fonts,
+                            &scene.message,
+                            self.design_rect(380.0, 122.0, 520.0, 34.0, s),
+                            18.0 * s,
+                            primary,
+                            &mut budget,
+                        )?;
+                    }
                     self.gradient(
                         self.design_rect(0.0, 552.0, 1280.0, 168.0, s),
                         [0.0; 4],
