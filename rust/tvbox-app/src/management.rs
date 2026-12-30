@@ -1084,6 +1084,8 @@ impl LocalHandler for ManagementBridge {
                     "pause" => RemoteAction::Media(MediaAction::Pause),
                     "resume" => RemoteAction::Media(MediaAction::Resume),
                     "stop" => RemoteAction::Media(MediaAction::Stop),
+                    "seek_start" => RemoteAction::Media(MediaAction::SeekStart),
+                    "seek_end" => RemoteAction::Media(MediaAction::SeekEnd),
                     "home" => RemoteAction::Open(Page::Home),
                     "settings" => RemoteAction::Open(Page::Settings),
                     _ => return response(400, "Bad Request", "invalid control action"),

@@ -250,6 +250,14 @@ fn m3u(text: &str, base: Option<&Url>) -> Result<Vec<Channel>, LiveError> {
                     "tvg-logo" => channel.logo = Some(absolute(base, &value)?),
                     "tvg-id" => channel.epg_id = Some(value),
                     "tvg-name" if channel.name.is_empty() => channel.name = value,
+                    // Several IPTV exporters put the channel gate directly
+                    // on EXTINF. Preserve it so the UI can validate before
+                    // opening the media URL, matching the JSON source path.
+                    "password" | "pwd" | "channel-password"
+                        if !value.is_empty() && value.len() <= 128 =>
+                    {
+                        channel.password = Some(value)
+                    }
                     _ => {}
                 }
             }
@@ -315,7 +323,7 @@ fn txt(text: &str, base: Option<&Url>) -> Result<Vec<Channel>, LiveError> {
                 logo: None,
                 epg_id: None,
                 epg_now: None,
-            password: None,
+                password: None,
             },
         )?;
     }
@@ -370,12 +378,12 @@ pub fn inline_json(value: &Value, base: Option<&Url>) -> Result<Vec<Channel>, Li
                         .and_then(Value::as_str)
                         .map(str::to_string),
                     epg_now: None,
-                password: group
-                    .get("password")
-                    .or_else(|| group.get("pwd"))
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty() && value.len() <= 128)
-                    .map(str::to_owned),
+                    password: group
+                        .get("password")
+                        .or_else(|| group.get("pwd"))
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty() && value.len() <= 128)
+                        .map(str::to_owned),
                 },
             )?;
         }
@@ -510,5 +518,13 @@ mod epg_tests {
             Some("重叠节目")
         );
         assert_eq!(current_epg_title(&programmes, "c1", 120_000), None);
+    }
+
+    #[test]
+    fn m3u_channel_password_is_retained_for_masked_validation() {
+        let input = b"#EXTM3U\n#EXTINF:-1 group-title=News password=secret,Locked\nhttps://example.test/live\n";
+        let channels = parse(input, None).unwrap();
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].password.as_deref(), Some("secret"));
     }
 }

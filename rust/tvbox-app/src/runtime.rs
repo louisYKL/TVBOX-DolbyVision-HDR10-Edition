@@ -10,6 +10,7 @@ use crate::ui_scene::UiCard;
 use serde_json::Value;
 use std::collections::{hash_map::DefaultHasher, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
@@ -398,6 +399,9 @@ pub struct Runtime {
     shared: Arc<Shared>,
     proxy: crate::proxy::ProxyBridge,
 }
+
+const MAX_BACKUP_BUNDLES: usize = 5;
+const MAX_RUNTIME_BACKUP_BYTES: usize = tvbox_config::MAX_DOCUMENT;
 impl Runtime {
     /// Share the bounded proxy registry with the local management server. The
     /// returned handle carries the same per-process capability and does not
@@ -2574,8 +2578,47 @@ impl Backend {
                     .and_then(|s| s.source(&id))
                     .map(|s| s.name().to_owned())
                     .unwrap_or_else(|| id.clone());
-                let mut recommendations = ui::catalog_items(&id, &result);
-                if recommendations.is_empty() && !token.is_cancelled() {
+                let home_rec = self
+                    .user
+                    .setting("home_rec")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_u64())
+                    .filter(|value| *value < 3)
+                    .unwrap_or(0);
+                let home_rec_style = self
+                    .user
+                    .setting("home_rec_style")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                let mut recommendations = if home_rec == 2 {
+                    self.user
+                        .history_page(0, 30)
+                        .map_err(|error| error.to_string())?
+                        .into_iter()
+                        .map(|record| {
+                            let mut entry = item(
+                                record.title,
+                                format!(
+                                    "{} · 第 {} 集",
+                                    record.play_flag,
+                                    record.play_index.saturating_add(1)
+                                ),
+                                ui::Action::Detail {
+                                    source: record.source,
+                                    id: record.id,
+                                },
+                            );
+                            entry.card.style = crate::ui_scene::CardStyle::Poster;
+                            entry.card.poster_url =
+                                (!record.poster.is_empty()).then_some(record.poster);
+                            entry
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    ui::catalog_items(&id, &result)
+                };
+                if home_rec == 1 || (recommendations.is_empty() && !token.is_cancelled()) {
                     match self.fetch(&id, ApiOperation::HomeVideos, token) {
                         Ok(result) => recommendations = ui::catalog_items(&id, &result),
                         Err(error) => {
@@ -2584,6 +2627,11 @@ impl Backend {
                                 error.chars().take(256).collect::<String>()
                             )
                         }
+                    }
+                }
+                if !home_rec_style {
+                    for entry in &mut recommendations {
+                        entry.card.style = crate::ui_scene::CardStyle::GlassButton;
                     }
                 }
                 return Ok(Event::Home {
@@ -2783,6 +2831,24 @@ impl Backend {
                         .filter(|value| (5..=600).contains(value))
                         .map_or_else(|| Value::from(30), Value::from),
                 );
+                fields.insert(
+                    "subtitle_text_size".into(),
+                    self.user
+                        .setting("subtitle_text_size")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_u64())
+                        .filter(|value| (10..=64).contains(value))
+                        .map_or_else(|| Value::from(22), Value::from),
+                );
+                fields.insert(
+                    "subtitle_time_delay".into(),
+                    self.user
+                        .setting("subtitle_time_delay")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_i64())
+                        .filter(|value| (-120_000..=120_000).contains(value))
+                        .map_or_else(|| Value::from(0), Value::from),
+                );
                 return Ok(Event::Player {
                     generation,
                     source: id,
@@ -2874,6 +2940,31 @@ impl Backend {
                         serde_json::to_vec(&runtime_state).map_err(|error| error.to_string())?,
                     )
                     .map_err(|error| error.to_string())?;
+                    // Keep a bounded rolling history so repeated manual backups cannot
+                    // consume the application's storage indefinitely. Only complete
+                    // bundles are eligible for pruning.
+                    let mut completed = std::fs::read_dir(&backup_dir)
+                        .map_err(|error| error.to_string())?
+                        .filter_map(Result::ok)
+                        .filter(|entry| {
+                            entry.path().is_dir()
+                                && entry.path().join("state.json").is_file()
+                                && entry.path().join("runtime.json").is_file()
+                        })
+                        .collect::<Vec<_>>();
+                    completed.sort_by_key(|entry| {
+                        entry
+                            .metadata()
+                            .and_then(|metadata| metadata.modified())
+                            .ok()
+                    });
+                    while completed.len() > MAX_BACKUP_BUNDLES {
+                        if let Some(oldest) = completed.first() {
+                            std::fs::remove_dir_all(oldest.path())
+                                .map_err(|error| error.to_string())?;
+                        }
+                        completed.remove(0);
+                    }
                     notice = Some(format!("备份已保存: {}", path.display()));
                 } else if key == "migrate_legacy" {
                     let report = self
@@ -2922,15 +3013,35 @@ impl Backend {
                             .ok_or("没有可恢复的备份")?;
                         (legacy, None)
                     };
+                    // Validate the optional runtime document before replacing user state so a
+                    // corrupt companion file cannot leave a half-restored backup.
+                    let runtime_state =
+                        if let Some(runtime_path) = runtime_path.filter(|path| path.is_file()) {
+                            let file = std::fs::File::open(runtime_path)
+                                .map_err(|error| error.to_string())?;
+                            let mut bytes = Vec::new();
+                            std::io::Read::by_ref(
+                                &mut file.take((MAX_RUNTIME_BACKUP_BYTES + 1) as u64),
+                            )
+                            .read_to_end(&mut bytes)
+                            .map_err(|error| error.to_string())?;
+                            if bytes.len() > MAX_RUNTIME_BACKUP_BYTES {
+                                return Err("runtime 备份超过大小限制".into());
+                            }
+                            let runtime_state: Value = serde_json::from_slice(&bytes)
+                                .map_err(|error| error.to_string())?;
+                            if !runtime_state.is_object() {
+                                return Err("runtime 备份格式无效".into());
+                            }
+                            Some(runtime_state)
+                        } else {
+                            None
+                        };
                     let report = self
                         .user
                         .restore_backup(&path)
                         .map_err(|error| error.to_string())?;
-                    if let Some(runtime_path) = runtime_path.filter(|path| path.is_file()) {
-                        let bytes =
-                            std::fs::read(runtime_path).map_err(|error| error.to_string())?;
-                        let runtime_state: Value =
-                            serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+                    if let Some(runtime_state) = runtime_state {
                         self.configuration
                             .write(&runtime_state)
                             .map_err(|error| error.to_string())?;
@@ -3058,6 +3169,20 @@ impl Backend {
                     .filter(|value| *value < 6)
                     .unwrap_or(0);
                 let play_scale_labels = ["默认", "16:9", "4:3", "填充", "原始", "裁剪"];
+                let subtitle_text_size = self
+                    .user
+                    .setting("subtitle_text_size")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_u64())
+                    .filter(|value| (10..=64).contains(value))
+                    .unwrap_or(22);
+                let subtitle_time_delay = self
+                    .user
+                    .setting("subtitle_time_delay")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_i64())
+                    .filter(|value| (-120_000..=120_000).contains(value))
+                    .unwrap_or(0);
                 let show_preview = self
                     .user
                     .setting("show_preview")
@@ -3172,7 +3297,11 @@ impl Backend {
                         ),
                         item(
                             "网页解析引擎",
-                            if parse_webview { "系统 WebView" } else { "XWalk WebView" },
+                            if parse_webview {
+                                "系统 WebView"
+                            } else {
+                                "XWalk WebView"
+                            },
                             ui::Action::Setting {
                                 key: "parse_webview".into(),
                                 value: Value::Bool(!parse_webview),
@@ -3210,7 +3339,11 @@ impl Backend {
                         ),
                         item(
                             "搜索视图",
-                            if search_view == 0 { "文字列表" } else { "缩略图" },
+                            if search_view == 0 {
+                                "文字列表"
+                            } else {
+                                "缩略图"
+                            },
                             ui::Action::Setting {
                                 key: "search_view".into(),
                                 value: Value::from((search_view + 1) % 2),
@@ -3242,7 +3375,11 @@ impl Backend {
                         ),
                         item(
                             "直播显示网速",
-                            if live_show_net_speed { "开启" } else { "关闭" },
+                            if live_show_net_speed {
+                                "开启"
+                            } else {
+                                "关闭"
+                            },
                             ui::Action::Setting {
                                 key: "live_show_net_speed".into(),
                                 value: Value::Bool(!live_show_net_speed),
@@ -3330,6 +3467,31 @@ impl Backend {
                             },
                         ),
                         item(
+                            "字幕字号",
+                            format!("{} px", subtitle_text_size),
+                            ui::Action::Setting {
+                                key: "subtitle_text_size".into(),
+                                value: Value::from(match subtitle_text_size {
+                                    16 => 22,
+                                    22 => 26,
+                                    26 => 32,
+                                    _ => 16,
+                                }),
+                            },
+                        ),
+                        item(
+                            "字幕延时",
+                            format!("{} ms", subtitle_time_delay),
+                            ui::Action::Setting {
+                                key: "subtitle_time_delay".into(),
+                                value: Value::from(if subtitle_time_delay >= 120_000 {
+                                    -120_000
+                                } else {
+                                    subtitle_time_delay + 500
+                                }),
+                            },
+                        ),
+                        item(
                             "M3U8 净化",
                             if m3u8_pure { "开启" } else { "关闭" },
                             ui::Action::Setting {
@@ -3408,6 +3570,14 @@ impl Backend {
                                 key: "clear_caches".into(),
                                 value: Value::Bool(true),
                             },
+                        ),
+                        item(
+                            "关于",
+                            format!("Rust 全功能迁移 · v{}", env!("CARGO_PKG_VERSION")),
+                            ui::Action::Description(format!(
+                                "TVBox Rust\nv{}\n\n原生播放、直播、WebDAV、字幕、订阅兼容和旧数据迁移由 Rust 服务统一调度。\n主机与 ARM32/ARM64 编译检查使用 E:\\tools 工具链。",
+                                env!("CARGO_PKG_VERSION")
+                            )),
                         ),
                     ];
                     items

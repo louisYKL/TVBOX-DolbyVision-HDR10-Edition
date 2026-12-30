@@ -52,6 +52,10 @@ pub enum MediaAction {
     Toggle,
     SeekBy(i64),
     SeekTo(i64),
+    /// Jump to the first decodable position of the current item.
+    SeekStart,
+    /// Jump to the end of the current item, leaving a small decoder-safe tail.
+    SeekEnd,
     SetSpeed(u32),
     Stop,
 }
@@ -3431,7 +3435,7 @@ mod tests {
                 logo: None,
                 epg_id: None,
                 epg_now: None,
-            password: None,
+                password: None,
             },
             crate::live::Channel {
                 name: "二台".into(),
@@ -3440,7 +3444,7 @@ mod tests {
                 logo: None,
                 epg_id: None,
                 epg_now: None,
-            password: None,
+                password: None,
             },
         ];
         let entries = live_items(channels);

@@ -51,6 +51,7 @@ struct WindowReference {
     media_generation: u64,
     position_ms: u64,
     subtitle_offset: i64,
+    subtitle_font_scale: f32,
     source_id: u64,
     track_id: u64,
 }
@@ -78,6 +79,7 @@ impl WindowReference {
             media_generation: 0,
             position_ms: 0,
             subtitle_offset: 0,
+            subtitle_font_scale: 1.0,
             source_id: 0,
             track_id: 0,
         }
@@ -146,6 +148,7 @@ impl FrameTarget for WindowReference {
                 crate::gpu_ui::SubtitleOverlay::empty(self.media_generation, self.position_ms);
             overlay.source_id = self.source_id;
             overlay.track_id = self.track_id;
+            overlay.font_scale = self.subtitle_font_scale;
             match &mut *track {
                 crate::subtitle::Track::Text(track) => {
                     let cues = owner
@@ -538,10 +541,14 @@ struct ActivityState {
     media: Option<PlaybackSession>,
     retiring_media: Option<PlaybackSession>,
     pending_player: Option<(u64, String, serde_json::Value)>,
+    live_fallbacks: Vec<String>,
+    live_base: Option<(u64, String, serde_json::Value)>,
     preview_requested: bool,
     pending_live_channel: Option<(Arc<crate::live::Channel>, usize)>,
     video_visible: bool,
     media_status: String,
+    media_duration_us: Option<i64>,
+    subtitle_font_scale: f32,
     history: Option<tvbox_config::user_state::LibraryRecord>,
     history_saved_at: std::time::Instant,
     resume_position_us: Option<i64>,
@@ -657,9 +664,7 @@ impl ActivityState {
     }
     fn navigate_back(&mut self) -> bool {
         let leaving_preview = self.ui.page() == &Page::Detail
-            && (self.video_visible
-                || self.preview_requested
-                || self.pending_player.is_some());
+            && (self.video_visible || self.preview_requested || self.pending_player.is_some());
         self.clear_active_input();
         self.cancel_pointer();
         if self.ui.page() == &Page::Player && self.controls_visible() {
@@ -961,6 +966,8 @@ impl ActivityState {
             ("继续", MediaAction::Resume),
             ("后退", MediaAction::SeekBy(-seek_step_us)),
             ("快进", MediaAction::SeekBy(seek_step_us)),
+            ("跳到开头", MediaAction::SeekStart),
+            ("跳到结尾", MediaAction::SeekEnd),
             ("速度 0.5x", MediaAction::SetSpeed(500)),
             ("速度 1x", MediaAction::SetSpeed(1000)),
             ("速度 1.5x", MediaAction::SetSpeed(1500)),
@@ -1097,6 +1104,25 @@ impl ActivityState {
             .filter(|position| *position > 0)
             .map(|position| position.saturating_mul(1000).min(i64::MAX as u64) as i64);
         let is_live = source == "__live";
+        if is_live {
+            self.live_fallbacks = result
+                .get("fallback_urls")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .skip(1)
+                .map(str::to_owned)
+                .collect();
+            // Pop from the end while preserving the playlist's declared
+            // order. A temporary vector keeps this valid on the Android
+            // standard library where filtered iterators are not double ended.
+            self.live_fallbacks.reverse();
+            self.live_base = Some((generation, source.clone(), result.clone()));
+        } else {
+            self.live_fallbacks.clear();
+            self.live_base = None;
+        }
         let preview = self.preview_requested;
         self.preview_requested = false;
         let generation = if is_live || preview {
@@ -1130,6 +1156,17 @@ impl ActivityState {
             });
         }
         self.video_visible = false;
+        self.media_duration_us = None;
+        self.subtitle_font_scale = result
+            .get("subtitle_text_size")
+            .and_then(serde_json::Value::as_u64)
+            .map(|size| (size as f32 / 22.0).clamp(0.5, 3.0))
+            .unwrap_or(1.0);
+        self.subtitle_offset = result
+            .get("subtitle_time_delay")
+            .and_then(serde_json::Value::as_i64)
+            .map(|delay| delay.clamp(-120_000, 120_000))
+            .unwrap_or(0);
         if let Some(media) = self.media.take() {
             let _ = media.revoke_video_window();
             self.retiring_media = Some(media);
@@ -1164,6 +1201,9 @@ impl ActivityState {
             Ok(parsed) => parsed,
             Err(_) => {
                 self.ui.error(generation, "媒体 URL 无效");
+                if source == "__live" {
+                    self.retry_live(generation);
+                }
                 return;
             }
         };
@@ -1172,6 +1212,9 @@ impl ActivityState {
             Err(error) => {
                 self.ui
                     .error(generation, format!("视频窗口不可用: {error:?}"));
+                if source == "__live" {
+                    self.retry_live(generation);
+                }
                 return;
             }
         };
@@ -1234,11 +1277,17 @@ impl ActivityState {
                 Ok(path) => PlaybackSession::open_path(path, Some(window), config),
                 Err(_) => {
                     self.ui.error(generation, "本地媒体路径无效");
+                    if source == "__live" {
+                        self.retry_live(generation);
+                    }
                     return;
                 }
             },
             _ => {
                 self.ui.error(generation, "该协议尚未接入原生播放源");
+                if source == "__live" {
+                    self.retry_live(generation);
+                }
                 return;
             }
         };
@@ -1254,8 +1303,34 @@ impl ActivityState {
                 self.ui
                     .error(generation, format!("打开媒体失败: {error:?}"));
                 self.timer(false);
+                if source == "__live" {
+                    self.retry_live(generation);
+                }
             }
         }
+    }
+    fn retry_live(&mut self, generation: u64) {
+        let Some(url) = self.live_fallbacks.pop() else {
+            self.live_base = None;
+            return;
+        };
+        let Some((base_generation, source, mut result)) = self.live_base.clone() else {
+            return;
+        };
+        if base_generation != generation {
+            return;
+        }
+        result["url"] = serde_json::Value::String(url);
+        let mut fallback_urls = Vec::with_capacity(self.live_fallbacks.len() + 1);
+        fallback_urls.push(result["url"].clone());
+        fallback_urls.extend(
+            self.live_fallbacks
+                .iter()
+                .cloned()
+                .map(serde_json::Value::String),
+        );
+        result["fallback_urls"] = serde_json::Value::Array(fallback_urls);
+        self.prepare_player(generation, source, result);
     }
     fn media_action(&mut self, action: MediaAction) {
         let Some(media) = &self.media else {
@@ -1291,6 +1366,22 @@ impl ActivityState {
                     position_us: snapshot.position_us.saturating_add(delta).max(0),
                 }
             }
+            MediaAction::SeekStart => {
+                self.video_visible = false;
+                SessionCommand::Seek { position_us: 0 }
+            }
+            MediaAction::SeekEnd => {
+                let Some(duration_us) = self.media_duration_us else {
+                    self.ui.player_status("媒体时长未知，无法跳到结尾".into());
+                    return;
+                };
+                self.video_visible = false;
+                // Keep 250 ms before EOS so the decoder can present the final
+                // frame instead of immediately transitioning to Released.
+                SessionCommand::Seek {
+                    position_us: duration_us.saturating_sub(250_000).max(0),
+                }
+            }
             MediaAction::SetSpeed(speed_milli) => SessionCommand::SetSpeed(speed_milli),
             MediaAction::Stop => SessionCommand::Release,
         };
@@ -1318,6 +1409,7 @@ impl ActivityState {
                 true,
             );
         }
+        let mut retry_live = false;
         if let Some(media) = &self.media {
             let current_generation = media.snapshot().ok().map(|snapshot| snapshot.generation);
             while let Some(event) = media.try_event() {
@@ -1341,6 +1433,11 @@ impl ActivityState {
                             .unwrap_or(0)
                             .max(0) as u64
                             / 1000;
+                        self.media_duration_us = video
+                            .as_ref()
+                            .and_then(|track| track.duration_us)
+                            .or_else(|| audio.as_ref().and_then(|track| track.duration_us))
+                            .filter(|duration| *duration >= 0);
                         let resolution = video
                             .as_ref()
                             .and_then(|track| track.width.zip(track.height))
@@ -1375,6 +1472,7 @@ impl ActivityState {
                     SessionEvent::Error(error) => {
                         self.video_visible = false;
                         self.media_status = format!("播放失败: {error:?}");
+                        retry_live = self.live_base.is_some();
                         changed = true;
                     }
                     SessionEvent::Released => {
@@ -1398,6 +1496,10 @@ impl ActivityState {
                 self.media.take();
                 self.video_visible = false;
             }
+        }
+        if retry_live {
+            self.retry_live(self.ui.generation());
+            changed = true;
         }
         self.save_history(false);
         if self.media.is_none() && self.retiring_media.is_none() && self.pending_player.is_none() {
@@ -1495,7 +1597,11 @@ impl ActivityState {
             }
             Action::LiveGroup(index) => self.ui.live_group(index),
             Action::LiveChannel { channel, number } => {
-                if channel.password.as_deref().is_some_and(|password| !password.is_empty()) {
+                if channel
+                    .password
+                    .as_deref()
+                    .is_some_and(|password| !password.is_empty())
+                {
                     self.pending_live_channel = Some((channel, number));
                     self.open_input(crate::ui::InputKind::LivePassword);
                     return;
@@ -1506,7 +1612,8 @@ impl ActivityState {
                         self.ui.generation(),
                         "__live".into(),
                         serde_json::json!({
-                        "url":url,"parse":0,"title":channel.name,"channel_number":number}),
+                        "url":url,"parse":0,"title":channel.name,"channel_number":number,
+                        "fallback_urls": channel.urls}),
                     );
                 }
             }
@@ -1642,6 +1749,7 @@ impl ActivityState {
                             "parse": 0,
                             "title": channel.name,
                             "channel_number": number,
+                            "fallback_urls": channel.urls,
                         }),
                     );
                 }
@@ -1978,7 +2086,9 @@ impl ActivityState {
                     } else {
                         message
                     };
-                    changed |= self.ui.show(generation, page.clone(), title, items, message);
+                    changed |= self
+                        .ui
+                        .show(generation, page.clone(), title, items, message);
                     if page == Page::Live {
                         if let Some(options) = live_options {
                             self.ui.live_options(options);
@@ -2070,6 +2180,7 @@ impl ActivityState {
             self.subtitle.clone()
         };
         target.subtitle_offset = self.subtitle_offset;
+        target.subtitle_font_scale = self.subtitle_font_scale;
         target.source_id = self.source_serial;
         target.track_id = self.subtitle_serial;
         self.renderer.submit(target, snapshot, wait);
@@ -2856,10 +2967,14 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
         media: None,
         retiring_media: None,
         pending_player: None,
+        live_fallbacks: Vec::new(),
+        live_base: None,
         preview_requested: false,
         pending_live_channel: None,
         video_visible: false,
         media_status: String::new(),
+        media_duration_us: None,
+        subtitle_font_scale: 1.0,
         history: None,
         history_saved_at: std::time::Instant::now(),
         resume_position_us: None,

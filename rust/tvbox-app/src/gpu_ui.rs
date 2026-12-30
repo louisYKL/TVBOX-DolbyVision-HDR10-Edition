@@ -104,6 +104,9 @@ pub struct SubtitleOverlay<'a> {
     pub position_ms: u64,
     /// None means the complete physical window; use this for letterboxing.
     pub video_rect: Option<SubtitleRect>,
+    /// User subtitle size multiplier. The value is bounded by the activity
+    /// before it reaches the renderer and is applied to text and ASS scales.
+    pub font_scale: f32,
     pub content: SubtitleContent<'a>,
 }
 impl SubtitleOverlay<'_> {
@@ -114,6 +117,7 @@ impl SubtitleOverlay<'_> {
             generation,
             position_ms,
             video_rect: None,
+            font_scale: 1.0,
             content: SubtitleContent::None,
         }
     }
@@ -2401,7 +2405,8 @@ mod android {
                             continue;
                         }
                         let mut style = TextStyle::default();
-                        style.font_size = Some((video.h * 0.044).clamp(18.0, 64.0));
+                        style.font_size =
+                            Some((video.h * 0.044 * overlay.font_scale).clamp(18.0, 96.0));
                         style.border_x = 1.5;
                         style.border_y = 1.5;
                         style.shadow_x = 1.0;
@@ -2446,7 +2451,10 @@ mod android {
                     if res_x == 0 || res_y == 0 || res_x > 16384 || res_y > 16384 {
                         return Err(UiError::Subtitle("ASS script resolution outside bound"));
                     }
-                    let scale = [video.w / res_x as f32, video.h / res_y as f32];
+                    let scale = [
+                        video.w / res_x as f32 * overlay.font_scale,
+                        video.h / res_y as f32 * overlay.font_scale,
+                    ];
                     for cue in cues {
                         if !overlay.active(cue.generation, cue.start_ms, cue.end_ms) {
                             continue;
@@ -3564,6 +3572,7 @@ mod tests {
                 width: 3840.0,
                 height: 1600.0,
             }),
+            font_scale: 1.0,
             content: SubtitleContent::Text(&cues),
         };
         let scene = UiScene::notice(99, "UI generation", "not a media clock");
@@ -3611,6 +3620,7 @@ mod tests {
             generation: 0,
             position_ms: 1500,
             video_rect: None,
+            font_scale: 1.0,
             content: SubtitleContent::Ass {
                 header: track.header(),
                 cues: &cues,
@@ -3677,6 +3687,7 @@ mod tests {
             generation: 8,
             position_ms: 1000,
             video_rect: None,
+            font_scale: 1.0,
             content: SubtitleContent::Bitmap(&frame),
         };
         assert!(subtitle_bounds(&overlay, (1920, 1080), (1920, 1080)).is_ok());
