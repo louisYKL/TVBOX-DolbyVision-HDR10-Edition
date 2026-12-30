@@ -1,5 +1,8 @@
 //! Native PCM output using Android AAudio (no app Java AudioTrack bridge).
-//! Compressed passthrough routing is not implemented by this PCM-only backend.
+//!
+//! The decoder produces PCM and this sink keeps the hot path in native code.
+//! Compressed passthrough is deliberately negotiated by the Android host and
+//! falls back to this PCM sink when no encoded output route is available.
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +58,7 @@ pub mod android {
         fn AAudioStreamBuilder_delete(builder: *mut c_void) -> i32;
         fn AAudioStreamBuilder_setDirection(builder: *mut c_void, direction: i32);
         fn AAudioStreamBuilder_setSharingMode(builder: *mut c_void, mode: i32);
+        fn AAudioStreamBuilder_setPerformanceMode(builder: *mut c_void, mode: i32);
         fn AAudioStreamBuilder_setFormat(builder: *mut c_void, format: i32);
         fn AAudioStreamBuilder_setChannelCount(builder: *mut c_void, channels: i32);
         fn AAudioStreamBuilder_setSampleRate(builder: *mut c_void, rate: i32);
@@ -118,6 +122,11 @@ pub mod android {
             unsafe {
                 AAudioStreamBuilder_setDirection(builder.0.as_ptr(), 0);
                 AAudioStreamBuilder_setSharingMode(builder.0.as_ptr(), 1);
+                // AAUDIO_PERFORMANCE_MODE_LOW_LATENCY.  The call is available
+                // on every API level that provides AAudio.  AAudio may still
+                // choose a shared path when an exclusive low latency stream
+                // is unavailable, while preserving the requested format.
+                AAudioStreamBuilder_setPerformanceMode(builder.0.as_ptr(), 12);
                 AAudioStreamBuilder_setFormat(builder.0.as_ptr(), spec.format as i32);
                 AAudioStreamBuilder_setChannelCount(builder.0.as_ptr(), spec.channels);
                 AAudioStreamBuilder_setSampleRate(builder.0.as_ptr(), spec.sample_rate);
