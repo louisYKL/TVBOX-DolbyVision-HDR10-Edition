@@ -237,6 +237,7 @@ impl Command {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LiveOptions {
     pub cross_group: bool,
+    pub group_index: usize,
     pub show_time: bool,
     pub show_net_speed: bool,
     pub player_type: u64,
@@ -4408,6 +4409,13 @@ impl Backend {
                         .map_err(|error| error.to_string())?
                         .and_then(|value| value.as_bool())
                         .unwrap_or(false),
+                    group_index: self
+                        .user
+                        .setting("live_group_index")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_u64())
+                        .and_then(|value| usize::try_from(value).ok())
+                        .unwrap_or(0),
                     show_time: self
                         .user
                         .setting("live_show_time")

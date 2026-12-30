@@ -1817,16 +1817,20 @@ impl UiController {
     }
     pub fn live_options(&mut self, options: crate::runtime::LiveOptions) {
         if let SceneKind::Live {
+            groups,
+            active_group,
             cross_group,
             show_time,
             show_net_speed,
             ..
         } = &mut self.current.kind
         {
+            *active_group = options.group_index.min(groups.len().saturating_sub(1));
             *cross_group = options.cross_group;
             *show_time = options.show_time;
             *show_net_speed = options.show_net_speed;
         }
+        self.rebuild_live();
     }
     pub fn live_clock(&mut self, clock: String, network_speed: String) -> bool {
         if let SceneKind::Live {
