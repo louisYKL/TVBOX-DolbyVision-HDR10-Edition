@@ -1,4 +1,10 @@
 # Changelog
+## 0.3.18
+
+- 发布最终 Rust 重构交付版本，补齐 Python/Pyramid 有界 XPath/JSONPath、常用 requests 兼容、`isVideoFormat` 以及 RTMPS、RTSPS、SRT、UDP、TCP、RTP 直播路由。
+- 双 ABI APK 使用版本号 `0.3.18` / `versionCode 30018`，发布前通过 workspace 回归、ARM32/ARM64 检查和 APK/ELF/签名验收。
+- 设备安装、真实媒体、画面对照、HDR 和性能记录按要求留给维护者下载 APK 后验证。
+
 
 ## 0.3.17
 

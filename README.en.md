@@ -4,16 +4,16 @@ A TVBox branch for Android TV, phones, and tablets.
 
 [简体中文](README.md) · [Migration status](rust/MIGRATION.md) · [Legacy parity checklist](PARITY.md) · [Changelog](CHANGELOG.md)
 
-## Status: Rust 0.3.17 delivery
+## Status: Rust 0.3.18 delivery
 
-**Version 0.3.17 provides the complete Rust application path.** Screen state, playback, live TV, script compatibility, legacy migration, local management, and persisted settings are implemented in Rust.
+**Version 0.3.18 provides the complete Rust application path.** Screen state, playback, live TV, script compatibility, legacy migration, local management, and persisted settings are implemented in Rust.
 
 Previous statements that 0.3.16 completed a “100% Rust rewrite” and all performance optimization were unsupported. Zero DEX files, host tests, cross-compilation, and signing checks do not establish UI/functional equivalence, legacy-data migration, or device performance.
 
 - Reference baseline: the original source and resources in Git commit `c78a174`.
 - Current restoration includes the seven original Home actions and category rail, detail metadata and separate playback lines/episodes/reversal, a search screen that retains its keyboard, live groups and multiple URLs, shared drawing/touch geometry, and basic Liquid Glass painting.
 - Poster loading uses bounded Rust HTTP/cache code and Android framework `BitmapFactory` JPEG/PNG/WebP decoding, including API 29 support. The shipped FFmpeg SDK does not supply these image decoders.
-- Host regressions and ARM32/ARM64 Rust checks pass for 0.3.17. Device installation and media-source validation are left to the maintainer after downloading the APKs.
+- Host regressions and ARM32/ARM64 Rust checks pass for 0.3.18. Device installation and media-source validation are left to the maintainer after downloading the APKs.
 
 See [PARITY.md](PARITY.md). Static source and dual ABI checks are complete for this release. Device installation and media-source validation are left to the maintainer after download.
 

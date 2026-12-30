@@ -1849,7 +1849,7 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "tvbox-app"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "ab_glyph",
  "base64 0.21.7",
@@ -1872,7 +1872,7 @@ dependencies = [
 
 [[package]]
 name = "tvbox-compat"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "aes",
  "base64 0.21.7",
@@ -1891,7 +1891,7 @@ dependencies = [
 
 [[package]]
 name = "tvbox-config"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "serde",
  "serde_json",
@@ -1900,11 +1900,11 @@ dependencies = [
 
 [[package]]
 name = "tvbox-media"
-version = "0.3.17"
+version = "0.3.18"
 
 [[package]]
 name = "tvbox-network"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "rcgen",
  "reqwest",
@@ -1915,7 +1915,7 @@ dependencies = [
 
 [[package]]
 name = "tvbox-player"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "sha2",
  "tvbox-media",
@@ -1924,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "tvbox-subtitle"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "quick-xml",
 ]

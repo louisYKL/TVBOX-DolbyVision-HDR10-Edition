@@ -46,7 +46,7 @@ try {
     $tools = Join-Path $env:ANDROID_HOME 'build-tools\34.0.0'
     $expected = @{'arm32' = 'armeabi-v7a'; 'arm64' = 'arm64-v8a'}
     $verified = foreach ($apk in ($packages | Sort-Object Name)) {
-        if ($apk.Name -notmatch '^TVBox_v0\.3\.17_(arm32|arm64)\.apk$') { throw "Unexpected APK name: $($apk.Name)" }
+        if ($apk.Name -notmatch '^TVBox_v0\.3\.18_(arm32|arm64)\.apk$') { throw "Unexpected APK name: $($apk.Name)" }
         $variant = $Matches[1]
         $abi = $expected[$variant]
         if (!$abi) { throw "Duplicate ABI: $variant" }
@@ -59,7 +59,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Badging failed.' }
         $badge | Set-Content -LiteralPath "$prefix.badging.txt" -Encoding UTF8
         $badgeText = $badge -join "`n"
-        if ($badgeText -notmatch "package: name='com\.github\.tvbox\.osc' versionCode='30017' versionName='0\.3\.17'" `
+        if ($badgeText -notmatch "package: name='com\.github\.tvbox\.osc' versionCode='30018' versionName='0\.3\.18'" `
                 -or $badge -notcontains "sdkVersion:'29'" `
                 -or $badgeText -notmatch "launchable-activity: name='android\.app\.NativeActivity'") {
             throw "Wrong manifest for pure-Rust NativeActivity: $variant"
