@@ -31,13 +31,26 @@ pub struct LibraryRecord {
     pub position_ms: u64,
     pub duration_ms: u64,
     pub updated_at_ms: u64,
+    /// Legacy selected playback line (Room `playFlag`).
+    pub play_flag: String,
+    /// Legacy note attached to a history row (Room `playNote`).
+    pub play_note: String,
+    /// Legacy per item player configuration JSON (Room `playerCfg`).
+    pub player_cfg: String,
+    /// Legacy episode ordering flag (Room `reverseSort`).
+    pub reverse_sort: bool,
 }
 impl LibraryRecord {
     fn validate(&self) -> Result<(), StoreError> {
         if !valid_key(&self.source) || !valid_key(&self.id) {
             return Err(StoreError::InvalidName);
         }
-        if self.title.len() > 4096 || self.poster.len() > 8192 {
+        if self.title.len() > 4096
+            || self.poster.len() > 8192
+            || self.play_flag.len() > 1024
+            || self.play_note.len() > 4096
+            || self.player_cfg.len() > 8192
+        {
             return Err(StoreError::TooLarge);
         }
         Ok(())
@@ -51,6 +64,10 @@ impl LibraryRecord {
             ("position_ms", Value::from(self.position_ms)),
             ("duration_ms", Value::from(self.duration_ms)),
             ("updated_at_ms", Value::from(self.updated_at_ms)),
+            ("play_flag", Value::String(self.play_flag)),
+            ("play_note", Value::String(self.play_note)),
+            ("player_cfg", Value::String(self.player_cfg)),
+            ("reverse_sort", Value::Bool(self.reverse_sort)),
         ]
         .into_iter()
         .map(|(key, value)| (key.to_string(), value))
@@ -70,6 +87,13 @@ impl LibraryRecord {
                 .and_then(Value::as_u64)
                 .ok_or(StoreError::InvalidDocument)
         };
+        let optional_string = |key| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
         let record = Self {
             source: string("source")?,
             id: string("id")?,
@@ -78,6 +102,13 @@ impl LibraryRecord {
             position_ms: integer("position_ms")?,
             duration_ms: integer("duration_ms")?,
             updated_at_ms: integer("updated_at_ms")?,
+            play_flag: optional_string("play_flag"),
+            play_note: optional_string("play_note"),
+            player_cfg: optional_string("player_cfg"),
+            reverse_sort: value
+                .get("reverse_sort")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         };
         record.validate()?;
         Ok(record)
@@ -734,14 +765,28 @@ fn parse_legacy_record(value: &Value) -> Result<LibraryRecord, StoreError> {
             .find_map(|key| value.get(*key).and_then(Value::as_u64))
             .unwrap_or(0)
     };
+    let optional_text = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| value.get(*key).and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string()
+    };
     let record = LibraryRecord {
         source: text(&["source", "key", "sourceKey"]),
         id: text(&["id", "vod_id", "vodId"]),
         title: text(&["title", "name", "vod_name"]),
         poster: text(&["poster", "pic", "vod_pic"]),
         position_ms: number(&["position_ms", "playIndex", "play_index"]),
-        duration_ms: number(&["duration_ms", "duration", "playFlag"]),
+        duration_ms: number(&["duration_ms", "duration"]),
         updated_at_ms: number(&["updated_at_ms", "updateTime", "updatedAt"]),
+        play_flag: optional_text(&["play_flag", "playFlag"]),
+        play_note: optional_text(&["play_note", "playNote"]),
+        player_cfg: optional_text(&["player_cfg", "playerCfg"]),
+        reverse_sort: value
+            .get("reverse_sort")
+            .or_else(|| value.get("reverseSort"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     };
     record.validate().map(|_| record)
 }
@@ -769,7 +814,44 @@ mod tests {
             position_ms: position,
             duration_ms: 90_000,
             updated_at_ms: 123,
+            play_flag: String::new(),
+            play_note: String::new(),
+            player_cfg: String::new(),
+            reverse_sort: false,
         }
+    }
+    #[test]
+    fn legacy_playback_metadata_is_preserved_without_treating_flag_as_duration() {
+        let directory = directory();
+        let state = UserStateStore::open(&directory).unwrap();
+        let path = directory.join("legacy.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "history": [{
+                    "key": "source",
+                    "vod_id": "item",
+                    "name": "Title",
+                    "pic": "poster",
+                    "playIndex": 1234,
+                    "playFlag": "线路二",
+                    "playNote": "备注",
+                    "playerCfg": "{\"pl\":0}",
+                    "reverseSort": true
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        state.import_legacy_json(&path).unwrap();
+        let value = state.history("source", "item").unwrap().unwrap();
+        assert_eq!(value.position_ms, 1234);
+        assert_eq!(value.duration_ms, 0);
+        assert_eq!(value.play_flag, "线路二");
+        assert_eq!(value.play_note, "备注");
+        assert_eq!(value.player_cfg, "{\"pl\":0}");
+        assert!(value.reverse_sort);
+        std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn favorite_lookup_and_toggle_work_beyond_the_first_page() {

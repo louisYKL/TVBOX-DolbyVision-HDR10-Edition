@@ -19,7 +19,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use tvbox_player::session::{
     android::{PlaybackSession, VideoWindow},
-    SessionCommand, SessionConfig, SessionEvent,
+    SessionCommand, SessionConfig, SessionEvent, TrackSelection,
 };
 
 #[repr(C)]
@@ -1004,6 +1004,34 @@ impl ActivityState {
                     position_ms: 0,
                     duration_ms: 0,
                     updated_at_ms: 0,
+                    play_flag: result
+                        .get("flag")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .chars()
+                        .take(1024)
+                        .collect(),
+                    play_note: result
+                        .get("playNote")
+                        .or_else(|| result.get("play_note"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .chars()
+                        .take(4096)
+                        .collect(),
+                    player_cfg: result
+                        .get("playerCfg")
+                        .or_else(|| result.get("player_cfg"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .chars()
+                        .take(8192)
+                        .collect(),
+                    reverse_sort: result
+                        .get("reverseSort")
+                        .or_else(|| result.get("reverse_sort"))
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
                 })
         } else {
             None
@@ -1090,8 +1118,32 @@ impl ActivityState {
                 return;
             }
         };
+        // Keep the user's crop/fill choice on the MediaCodec producer.  The
+        // remaining aspect labels are rendered by the retained UI surface,
+        // while mode 5 (crop) must also be applied to the codec scaling mode
+        // or the setting would only change the HUD text.
+        let play_scale = result
+            .get("play_scale")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let video_scaling_mode = if matches!(play_scale, 3 | 5) { 2 } else { 1 };
+        let video_track = result
+            .get("video_track")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|index| usize::try_from(index).ok())
+            .map(TrackSelection::Index)
+            .unwrap_or(TrackSelection::Auto);
+        let audio_track = result
+            .get("audio_track")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|index| usize::try_from(index).ok())
+            .map(TrackSelection::Index)
+            .unwrap_or(TrackSelection::Auto);
         let config = SessionConfig {
             autoplay: true,
+            video: video_track,
+            audio: audio_track,
+            video_scaling_mode,
             ..SessionConfig::default()
         };
         let opened = match parsed.scheme() {

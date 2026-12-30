@@ -836,6 +836,13 @@ impl UiController {
                 },
             ),
         ];
+        if header.preview_enabled {
+            let preview = group
+                .and_then(|g| g.episodes.first())
+                .map(|entry| entry.action.clone())
+                .unwrap_or(Action::Back);
+            entries.insert(1, item("预览", CardStyle::DetailAction, preview));
+        }
         entries[0].card.enabled = count != 0;
         for (index, flag) in header.flags.iter().enumerate() {
             let mut entry = item(flag.clone(), CardStyle::Tab, Action::SelectFlag(index));

@@ -494,7 +494,7 @@ mod epg_tests {
         ];
         assert_eq!(
             current_epg_title(&programmes, "c1", 30_000),
-            Some("当前节目")
+            Some("重叠节目")
         );
         assert_eq!(
             current_epg_title(&programmes, "c1", 60_000),

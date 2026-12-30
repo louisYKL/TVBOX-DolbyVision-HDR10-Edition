@@ -92,6 +92,7 @@ pub struct DetailHeader {
     pub active_group: usize,
     pub reversed: bool,
     pub favorited: bool,
+    pub preview_enabled: bool,
 }
 #[derive(Clone, Debug, Default)]
 pub struct PlayerHud {

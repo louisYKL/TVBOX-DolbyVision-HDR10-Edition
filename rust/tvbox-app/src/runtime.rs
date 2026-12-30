@@ -2501,6 +2501,21 @@ impl Backend {
                     .map(|s| s.name().to_owned())
                     .unwrap_or_else(|| id.clone());
                 let mut model = ui::DetailModel::from_document(&id, &name, &result)?;
+                let multi_line = self
+                    .user
+                    .setting("multi_line")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                if !multi_line {
+                    model.groups.truncate(1);
+                }
+                model.header.preview_enabled = self
+                    .user
+                    .setting("show_preview")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(true);
                 model.header.favorited = self
                     .user
                     .favorite(&id, &model.id)
@@ -2517,7 +2532,12 @@ impl Backend {
                     &id,
                     ApiOperation::Search {
                         keyword: keyword.clone(),
-                        quick: false,
+                        quick: self
+                            .user
+                            .setting("fast_search")
+                            .map_err(|error| error.to_string())?
+                            .and_then(|value| value.as_bool())
+                            .unwrap_or(false),
                     },
                     token,
                 )?;
@@ -3031,6 +3051,10 @@ impl Backend {
                         position_ms: 0,
                         duration_ms: 0,
                         updated_at_ms,
+                        play_flag: String::new(),
+                        play_note: String::new(),
+                        player_cfg: String::new(),
+                        reverse_sort: false,
                     })
                     .map_err(|error| error.to_string())?;
                 return Ok(Event::Favorite {

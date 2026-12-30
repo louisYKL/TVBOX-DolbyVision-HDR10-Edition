@@ -43,6 +43,10 @@ fn record(id: &str) -> LibraryRecord {
         position_ms: 100,
         duration_ms: 90_000,
         updated_at_ms: 123,
+        play_flag: String::new(),
+        play_note: String::new(),
+        player_cfg: String::new(),
+        reverse_sort: false,
     }
 }
 
