@@ -7,6 +7,7 @@
 use crate::ndk::*;
 use crate::render_worker::{DrawResult, FrameTarget, RenderWorker};
 use crate::ui::{Item, MediaAction};
+use crate::ui_layout::{UiRect, UiViewport};
 use crate::ui_scene::UiCard;
 use crate::{
     runtime,
@@ -45,6 +46,7 @@ use std::ffi::{c_int, c_void};
 struct WindowReference {
     window: *mut c_void,
     scene: Arc<UiScene>,
+    content_rect: Option<UiRect>,
     subtitle: Option<crate::subtitle::SubtitleHandle>,
     media_generation: u64,
     position_ms: u64,
@@ -71,6 +73,7 @@ impl WindowReference {
         Self {
             window,
             scene,
+            content_rect: None,
             subtitle: None,
             media_generation: 0,
             position_ms: 0,
@@ -118,6 +121,9 @@ impl FrameTarget for WindowReference {
             }
         }
         let renderer = owner.renderer.as_mut().unwrap();
+        if renderer.set_content_rect(self.content_rect).is_err() {
+            return DrawResult::Failed;
+        }
         let result = if let Some(handle) = &self.subtitle {
             let Some(mut track) = handle.try_lock() else {
                 return DrawResult::Retry;
@@ -185,6 +191,7 @@ impl FrameTarget for WindowReference {
             renderer.draw(&self.scene)
         };
         match result {
+            Ok(true) if renderer.needs_animation_frame() => DrawResult::Animate,
             Ok(true) => DrawResult::Complete,
             Ok(false) => DrawResult::Retry,
             Err(_) => DrawResult::Failed,
@@ -192,11 +199,99 @@ impl FrameTarget for WindowReference {
     }
 }
 
+struct ClipboardBridge {
+    vm: Arc<jni::JavaVM>,
+    activity: jni::objects::GlobalRef,
+}
+impl ClipboardBridge {
+    fn new(
+        vm: Arc<jni::JavaVM>,
+        env: &mut jni::JNIEnv<'_>,
+        activity: &jni::objects::JObject<'_>,
+    ) -> Option<Self> {
+        Some(Self {
+            vm,
+            activity: env.new_global_ref(activity).ok()?,
+        })
+    }
+
+    fn read_text(&self) -> Option<String> {
+        let mut env = self.vm.attach_current_thread().ok()?;
+        let result = env.with_local_frame(32, |env| -> jni::errors::Result<Option<String>> {
+            let service = env.new_string("clipboard")?;
+            let manager = env
+                .call_method(
+                    self.activity.as_obj(),
+                    "getSystemService",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    &[jni::objects::JValue::Object(service.as_ref())],
+                )?
+                .l()?;
+            if manager.is_null() {
+                return Ok(None);
+            }
+            let clip = env
+                .call_method(
+                    &manager,
+                    "getPrimaryClip",
+                    "()Landroid/content/ClipData;",
+                    &[],
+                )?
+                .l()?;
+            if clip.is_null() || env.call_method(&clip, "getItemCount", "()I", &[])?.i()? <= 0 {
+                return Ok(None);
+            }
+            let item = env
+                .call_method(
+                    &clip,
+                    "getItemAt",
+                    "(I)Landroid/content/ClipData$Item;",
+                    &[jni::objects::JValue::Int(0)],
+                )?
+                .l()?;
+            if item.is_null() {
+                return Ok(None);
+            }
+            let text = env
+                .call_method(
+                    &item,
+                    "coerceToText",
+                    "(Landroid/content/Context;)Ljava/lang/CharSequence;",
+                    &[jni::objects::JValue::Object(self.activity.as_obj())],
+                )?
+                .l()?;
+            if text.is_null() {
+                return Ok(None);
+            }
+            let text = env
+                .call_method(&text, "toString", "()Ljava/lang/String;", &[])?
+                .l()?;
+            if text.is_null() {
+                return Ok(None);
+            }
+            let text = jni::objects::JString::from(text);
+            let value = env.get_string(&text)?.to_string_lossy().into_owned();
+            Ok(Some(value))
+        });
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return None;
+        }
+        result
+            .ok()
+            .flatten()
+            .and_then(|text| crate::qr::bound_clipboard_text(&text))
+    }
+}
+
 struct ActivityState {
     shell: shell::ShellState,
     ui: UiController,
     runtime: Option<runtime::Runtime>,
+    posters: Option<crate::poster::PosterCache>,
     management: crate::management::ManagementBridge,
+    clipboard: Option<ClipboardBridge>,
+    qr_cache: crate::qr::QrCache,
     local_server: Option<tvbox_network::LocalServer>,
     services_fd: Arc<OwnedFd>,
     timer_fd: OwnedFd,
@@ -213,13 +308,338 @@ struct ActivityState {
     source_serial: u64,
     subtitle_serial: u64,
     controls_touched: std::time::Instant,
+    controls_hidden: bool,
+    painted_controls: std::cell::Cell<bool>,
+    pointer: crate::pointer::PointerTracker,
+    tap_confirmation: crate::pointer_tap::TapConfirmation,
+    pointer_target: Option<usize>,
+    pointer_scroll: (f32, f32),
+    pointer_seek_origin: Option<u64>,
+    pointer_seek_preview: Option<u64>,
     active_source: Option<String>,
     renderer: RenderWorker<WindowReference>,
     window: *mut c_void,
+    content_rect: Option<UiRect>,
     input_queue: *mut c_void,
 }
 
 impl ActivityState {
+    fn viewport(&self) -> UiViewport {
+        let snapshot = self.shell.snapshot();
+        UiViewport::new(
+            snapshot.surface_width.max(0) as u32,
+            snapshot.surface_height.max(0) as u32,
+        )
+        .with_content(self.content_rect)
+    }
+    fn remote_input_target(
+        kind: crate::ui::InputKind,
+    ) -> Option<crate::management::RemoteInputTarget> {
+        use crate::management::RemoteInputTarget;
+        match kind {
+            crate::ui::InputKind::Subscription => Some(RemoteInputTarget::Config),
+            crate::ui::InputKind::LiveUrl => Some(RemoteInputTarget::Live),
+            crate::ui::InputKind::WebDavBase => Some(RemoteInputTarget::WebDavUrl),
+            crate::ui::InputKind::WebDavUser => Some(RemoteInputTarget::WebDavUsername),
+            crate::ui::InputKind::WebDavPassword => Some(RemoteInputTarget::WebDavPassword),
+            crate::ui::InputKind::SubtitleUrl | crate::ui::InputKind::Search => None,
+        }
+    }
+    fn clear_active_input(&self) {
+        self.management.set_active_input(None);
+    }
+    fn sync_remote_input(&mut self) -> bool {
+        let snapshot = self.shell.snapshot();
+        if snapshot.lifecycle != shell::TVBOX_SHELL_LIFECYCLE_RESUMED
+            || snapshot.has_focus == 0
+            || self.window.is_null()
+            || self.input_queue.is_null()
+        {
+            self.clear_active_input();
+            return false;
+        }
+        // At most three fields are owned by a visible form. Copy their kinds
+        // onto the stack before applying drafts, without allocating every wake.
+        let kinds: [Option<crate::ui::InputKind>; 3] = {
+            let fields = self.ui.remote_input_kinds();
+            std::array::from_fn(|index| fields.get(index).copied())
+        };
+        let mut targets = [crate::management::RemoteInputTarget::Config; 3];
+        let mut count = 0;
+        for kind in kinds.iter().flatten().copied() {
+            if let Some(target) = Self::remote_input_target(kind) {
+                targets[count] = target;
+                count += 1;
+            }
+        }
+        self.management.set_active_inputs(&targets[..count]);
+        let generation = self.ui.generation();
+        let mut changed = false;
+        for kind in kinds.into_iter().flatten() {
+            let Some(target) = Self::remote_input_target(kind) else {
+                continue;
+            };
+            let Some(draft) = self.management.take_input(target) else {
+                continue;
+            };
+            changed |= draft
+                .apply(|text| self.ui.generation() == generation && self.ui.fill_input(kind, text));
+        }
+        changed
+    }
+    fn open_input_with_text(&mut self, kind: crate::ui::InputKind, text: String) {
+        self.clear_active_input();
+        self.ui.begin_input_with_text(kind, text);
+        let _ = self.sync_remote_input();
+    }
+    fn open_input(&mut self, kind: crate::ui::InputKind) {
+        self.open_input_with_text(kind, String::new());
+    }
+    fn cancel_pointer(&mut self) {
+        self.ui.clear_press();
+        self.pointer.cancel();
+        self.tap_confirmation.cancel();
+        self.pointer_target = None;
+        self.pointer_scroll = (0.0, 0.0);
+        self.pointer_seek_origin = None;
+        self.pointer_seek_preview = None;
+    }
+    fn controls_visible(&self) -> bool {
+        !self.controls_hidden && self.controls_touched.elapsed() < std::time::Duration::from_secs(5)
+    }
+    fn show_controls(&mut self) {
+        self.controls_hidden = false;
+        self.controls_touched = std::time::Instant::now();
+    }
+    fn navigate_back(&mut self) -> bool {
+        self.clear_active_input();
+        self.cancel_pointer();
+        if self.ui.page() == &Page::Player && self.controls_visible() {
+            self.controls_hidden = true;
+            return true;
+        }
+        if self.ui.webdav_blocks_back() {
+            return true;
+        }
+        if let Some((directory, mode)) = self.ui.webdav_parent() {
+            self.request(runtime::Command::WebDav { directory, mode });
+            return true;
+        }
+        let consumed = self.ui.back();
+        if consumed {
+            if let Some(runtime) = &self.runtime {
+                runtime.cancel(self.ui.generation());
+            }
+            if let Some((directory, mode)) = self.ui.reload_webdav_after_settings() {
+                self.request(runtime::Command::WebDav { directory, mode });
+            }
+            let _ = self.sync_remote_input();
+        }
+        consumed
+    }
+    fn handle_key(&mut self, code: i32, meta: i32) -> bool {
+        self.cancel_pointer();
+        if matches!(code, 4 | 97 | 111) {
+            return self.navigate_back();
+        }
+        if code == 67 && self.ui.editing() {
+            self.ui.erase_text();
+            return true;
+        }
+        if code == 61 {
+            self.show_controls();
+            return self.ui.focus_next(meta & 1 != 0);
+        }
+        let code = match code {
+            96 => 23,
+            160 => 66,
+            _ => code,
+        };
+        if matches!(code, 19..=23 | 66 | 82 | 85 | 86 | 89 | 90 | 126 | 127)
+            || (code == 62 && !self.ui.editing())
+        {
+            let reveal_only = self.ui.page() == &Page::Player
+                && !self.controls_visible()
+                && matches!(code, 23 | 66 | 82);
+            self.show_controls();
+            if !reveal_only {
+                if let Some(action) = self.ui.key(code) {
+                    self.dispatch(action);
+                }
+            }
+            return true;
+        }
+        if self.ui.editing() {
+            if let Some(character) = crate::ui::keyboard_character(code, meta) {
+                self.ui.type_text(character);
+                return true;
+            }
+        }
+        false
+    }
+    fn pointer_gesture(
+        &mut self,
+        gesture: crate::pointer::PointerGesture,
+        confirming: bool,
+    ) -> bool {
+        use crate::pointer::PointerGesture;
+        let viewport = self.viewport();
+        if !matches!(
+            gesture,
+            PointerGesture::Tap { .. } | PointerGesture::Hover { .. }
+        ) {
+            self.tap_confirmation.cancel();
+        }
+        match gesture {
+            PointerGesture::Back => self.navigate_back(),
+            PointerGesture::Hover { x, y } => {
+                // An idle cursor must not reveal hidden player controls or play.
+                if self.ui.page() == &Page::Player && !self.controls_visible() {
+                    return false;
+                }
+                self.ui.hover(x, y, viewport)
+            }
+            PointerGesture::Tap { start, end } | PointerGesture::DoubleTap { start, end } => {
+                if !viewport.content.contains(start.0, start.1)
+                    || !viewport.content.contains(end.0, end.1)
+                    || self.ui.pointer_hit(start.0, start.1, viewport) != self.pointer_target
+                    || self.ui.pointer_hit(end.0, end.1, viewport) != self.pointer_target
+                {
+                    return false;
+                }
+                if self.ui.page() == &Page::Player && self.video_visible {
+                    let double = matches!(gesture, PointerGesture::DoubleTap { .. });
+                    let on_control = self.controls_visible()
+                        && self.ui.pointer_hit(start.0, start.1, viewport).is_some();
+                    if double && !on_control {
+                        self.show_controls();
+                        self.media_action(MediaAction::Toggle);
+                        return true;
+                    }
+                    if !confirming
+                        && !double
+                        && (!self.controls_visible()
+                            || (self.ui.pointer_hit(start.0, start.1, viewport).is_none()
+                                && !self.ui.pointer_on_seekbar(start, viewport)))
+                    {
+                        self.tap_confirmation.queue(
+                            crate::pointer_tap::TapPoint { start, end },
+                            self.ui.generation(),
+                            std::time::Instant::now(),
+                            self.pointer.double_tap_timeout(),
+                        );
+                        return false;
+                    }
+                    if self.controls_visible() {
+                        if let Some(target) = self.ui.pointer_seek(start, end, viewport, 0) {
+                            if self.ui.pointer_on_seekbar(start, viewport) {
+                                self.show_controls();
+                                self.media_action(MediaAction::SeekTo(
+                                    (target.saturating_mul(1000)).min(i64::MAX as u64) as i64,
+                                ));
+                                return true;
+                            }
+                        }
+                        if self.ui.pointer_hit(start.0, start.1, viewport).is_some() {
+                            if let Some(action) = self.ui.pointer_click(start, end, viewport) {
+                                self.show_controls();
+                                self.dispatch(action);
+                            }
+                            return true;
+                        }
+                        self.controls_hidden = true;
+                    } else {
+                        self.show_controls();
+                    }
+                    return true;
+                }
+                if let Some(action) = self.ui.pointer_click(start, end, viewport) {
+                    self.dispatch(action);
+                    true
+                } else {
+                    false
+                }
+            }
+            PointerGesture::LongPress { .. } => {
+                // Never activate a normal click on long-press release. Legacy
+                // page-specific long-press menus remain separate parity work.
+                self.cancel_pointer();
+                false
+            }
+            PointerGesture::Scroll {
+                x,
+                y,
+                horizontal,
+                vertical,
+            } => self
+                .ui
+                .scroll_pointer((x, y), horizontal, vertical, viewport),
+            PointerGesture::Drag {
+                start,
+                end,
+                delta,
+                horizontal,
+                finished,
+            } => {
+                if self.ui.page() == &Page::Player && self.video_visible {
+                    self.show_controls();
+                    if horizontal {
+                        let origin = *self
+                            .pointer_seek_origin
+                            .get_or_insert_with(|| self.ui.player_position_ms().unwrap_or(0));
+                        self.pointer_seek_preview =
+                            self.ui.pointer_seek(start, end, viewport, origin);
+                        if finished {
+                            if let Some(target) = self.pointer_seek_preview.take() {
+                                self.media_action(MediaAction::SeekTo(
+                                    target.saturating_mul(1000).min(i64::MAX as u64) as i64,
+                                ));
+                            }
+                            self.pointer_seek_origin = None;
+                        } else {
+                            self.pointer_seek_origin = None;
+                            self.pointer_seek_preview = None;
+                        }
+                    }
+                    // Native brightness/volume gestures are not replaced with
+                    // shader brightness/tone mapping. They are still unported.
+                    return true;
+                }
+                if self.ui.page() == &Page::Live && horizontal {
+                    if finished && (end.0 - start.0).abs() >= 100.0 * viewport.scale() {
+                        if let Some(action) = self.ui.live_pointer_fling(end.0 - start.0) {
+                            self.dispatch(action);
+                        }
+                    }
+                    return true;
+                }
+                let scale = viewport.scale();
+                if scale <= 0.0 {
+                    return false;
+                }
+                self.pointer_scroll.0 -= delta.0 / scale;
+                self.pointer_scroll.1 -= delta.1 / scale;
+                let step = if horizontal { 120.0 } else { 50.0 };
+                let offset = if horizontal {
+                    &mut self.pointer_scroll.0
+                } else {
+                    &mut self.pointer_scroll.1
+                };
+                let steps = (*offset / step).trunc().clamp(-8.0, 8.0) as i32;
+                *offset -= steps as f32 * step;
+                let changed = self.ui.scroll_pointer(
+                    start,
+                    if horizontal { steps } else { 0 },
+                    if horizontal { 0 } else { steps },
+                    viewport,
+                );
+                if finished {
+                    self.pointer_scroll = (0.0, 0.0);
+                }
+                changed
+            }
+        }
+    }
     fn timer(&self, enabled: bool) {
         let value = TimerSpec {
             interval: Timespec {
@@ -284,54 +704,43 @@ impl ActivityState {
         ]
         .into_iter()
         .map(|(title, action)| Item {
-            card: UiCard {
-                title: title.into(),
-                subtitle: String::new(),
-                badge: None,
-                enabled: true,
-            },
+            card: UiCard::glass(title, "").styled(crate::ui_scene::CardStyle::PlayerControl),
             action: Action::Media(action),
         })
         .collect();
         controls.extend([
             Item {
-                card: UiCard {
-                    title: "外挂字幕".into(),
-                    subtitle: "输入 SRT / VTT / ASS / SUP URL".into(),
-                    badge: None,
-                    enabled: true,
+                card: UiCard::glass("外挂字幕", "输入字幕文件 URL")
+                    .styled(crate::ui_scene::CardStyle::PlayerControl),
+                action: if source == "__webdav" {
+                    result
+                        .get("url")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(crate::ui_webdav::parent_directory)
+                        .map(Action::OpenDavSubtitles)
+                        .unwrap_or(Action::Edit(crate::ui::InputKind::SubtitleUrl))
+                } else {
+                    Action::Edit(crate::ui::InputKind::SubtitleUrl)
                 },
-                action: Action::Edit(crate::ui::InputKind::SubtitleUrl),
             },
             Item {
-                card: UiCard {
-                    title: "字幕提前".into(),
-                    subtitle: "提前 500 ms".into(),
-                    badge: None,
-                    enabled: true,
-                },
+                card: UiCard::glass("字幕提前", "提前 500 ms")
+                    .styled(crate::ui_scene::CardStyle::PlayerControl),
                 action: Action::SubtitleOffset(-500),
             },
             Item {
-                card: UiCard {
-                    title: "字幕延后".into(),
-                    subtitle: "延后 500 ms".into(),
-                    badge: None,
-                    enabled: true,
-                },
+                card: UiCard::glass("字幕延后", "延后 500 ms")
+                    .styled(crate::ui_scene::CardStyle::PlayerControl),
                 action: Action::SubtitleOffset(500),
             },
             Item {
-                card: UiCard {
-                    title: "关闭字幕".into(),
-                    subtitle: String::new(),
-                    badge: None,
-                    enabled: true,
-                },
+                card: UiCard::glass("关闭字幕", "")
+                    .styled(crate::ui_scene::CardStyle::PlayerControl),
                 action: Action::SubtitleOff,
             },
         ]);
-        self.controls_touched = std::time::Instant::now();
+        self.cancel_pointer();
+        self.show_controls();
         self.source_serial = self.source_serial.wrapping_add(1).max(1);
         self.subtitle = None;
         self.save_history(true);
@@ -360,8 +769,25 @@ impl ActivityState {
             .and_then(serde_json::Value::as_u64)
             .filter(|position| *position > 0)
             .map(|position| position.saturating_mul(1000).min(i64::MAX as u64) as i64);
-        let generation = self.ui.open(Page::Player, "原生播放器", controls);
+        let is_live = source == "__live";
+        let generation = if is_live {
+            self.ui.generation()
+        } else {
+            self.ui.open(Page::Player, "", controls)
+        };
         self.ui.player_status("正在打开媒体…".into());
+        if !is_live {
+            self.ui.player_hud(crate::ui_scene::PlayerHud {
+                episode_title: result
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .into(),
+                speed_label: "x1".into(),
+                aspect_label: "默认".into(),
+                ..Default::default()
+            });
+        }
         self.video_visible = false;
         if let Some(media) = self.media.take() {
             let _ = media.revoke_video_window();
@@ -454,7 +880,7 @@ impl ActivityState {
         match opened {
             Ok(media) => {
                 self.media = Some(media);
-                if !source.starts_with("__") {
+                if !source.starts_with("__") && source != "push_agent" {
                     self.active_source = Some(source);
                 }
                 self.media_status = "准备中".into();
@@ -473,6 +899,24 @@ impl ActivityState {
         let command = match action {
             MediaAction::Pause => SessionCommand::Pause,
             MediaAction::Resume => SessionCommand::Resume,
+            MediaAction::Toggle => {
+                let Ok(snapshot) = media.snapshot() else {
+                    return;
+                };
+                if snapshot.state == tvbox_player::session::SessionState::Paused {
+                    SessionCommand::Resume
+                } else if snapshot.state == tvbox_player::session::SessionState::Playing {
+                    SessionCommand::Pause
+                } else {
+                    return;
+                }
+            }
+            MediaAction::SeekTo(position_us) => {
+                self.video_visible = false;
+                SessionCommand::Seek {
+                    position_us: position_us.max(0),
+                }
+            }
             MediaAction::SeekBy(delta) => {
                 let Ok(snapshot) = media.snapshot() else {
                     return;
@@ -490,7 +934,22 @@ impl ActivityState {
     }
     fn poll_media(&mut self) -> bool {
         self.open_pending_player();
-        let mut changed = false;
+        let draw_hud =
+            !self.video_visible || self.ui.page() != &Page::Player || self.controls_visible();
+        let mut changed =
+            self.ui.page() == &Page::Player && draw_hud != self.painted_controls.get();
+        if let Some(point) = self
+            .tap_confirmation
+            .take_ready(self.ui.generation(), std::time::Instant::now())
+        {
+            changed |= self.pointer_gesture(
+                crate::pointer::PointerGesture::Tap {
+                    start: point.start,
+                    end: point.end,
+                },
+                true,
+            );
+        }
         if let Some(media) = &self.media {
             let current_generation = media.snapshot().ok().map(|snapshot| snapshot.generation);
             while let Some(event) = media.try_event() {
@@ -507,14 +966,21 @@ impl ActivityState {
                 }
                 match event {
                     SessionEvent::Prepared { video, audio } => {
+                        let duration_ms = video
+                            .as_ref()
+                            .and_then(|track| track.duration_us)
+                            .or_else(|| audio.as_ref().and_then(|track| track.duration_us))
+                            .unwrap_or(0)
+                            .max(0) as u64
+                            / 1000;
+                        let resolution = video
+                            .as_ref()
+                            .and_then(|track| track.width.zip(track.height))
+                            .map(|(w, h)| format!("{w} × {h}"))
+                            .unwrap_or_default();
+                        self.ui.player_prepared(duration_ms, resolution);
                         if let Some(record) = &mut self.history {
-                            record.duration_ms = video
-                                .as_ref()
-                                .and_then(|track| track.duration_us)
-                                .or_else(|| audio.as_ref().and_then(|track| track.duration_us))
-                                .unwrap_or(0)
-                                .max(0) as u64
-                                / 1000;
+                            record.duration_ms = duration_ms;
                         }
                         if let Some(position_us) = self.resume_position_us.take() {
                             let _ = media.command(SessionCommand::Seek { position_us });
@@ -535,6 +1001,7 @@ impl ActivityState {
                         self.media_status = decision
                             .map(|decision| format!("{:?}", decision.mode))
                             .unwrap_or_else(|| "SDR / 检测中".into());
+                        self.ui.player_hdr(self.media_status.clone());
                         changed = true;
                     }
                     SessionEvent::Error(error) => {
@@ -550,16 +1017,15 @@ impl ActivityState {
                 }
             }
             if let Ok(snapshot) = media.snapshot() {
-                let seconds = snapshot.position_us.max(0) / 1_000_000;
-                self.ui.player_status(format!(
-                    "{:02}:{:02}:{:02} · {}",
-                    seconds / 3600,
-                    (seconds / 60) % 60,
-                    seconds % 60,
-                    self.media_status
-                ));
-                changed = true;
+                let hud_changed = self.ui.player_snapshot(
+                    snapshot.position_us.max(0) as u64 / 1000,
+                    snapshot.state == tvbox_player::session::SessionState::Paused,
+                );
+                // Keep the clock in Rust for history/seeks, but do not paint an
+                // unchanged transparent UI four times a second under 4K video.
+                changed |= hud_changed && draw_hud;
             }
+            changed |= self.subtitle.is_some() && self.video_visible;
             if media.is_released() {
                 self.media.take();
                 self.video_visible = false;
@@ -572,6 +1038,7 @@ impl ActivityState {
         changed
     }
     fn stop_media_for_window(&mut self) {
+        self.cancel_pointer();
         self.save_history(true);
         self.pending_player = None;
         self.video_visible = false;
@@ -603,9 +1070,73 @@ impl ActivityState {
             }
         }
     }
+    fn push_clipboard(&mut self) {
+        if self.ui.page() != &Page::Push {
+            return;
+        }
+        let Some(clipboard) = &self.clipboard else {
+            self.ui.error(self.ui.generation(), "剪贴板不可用");
+            return;
+        };
+        let Some(url) = clipboard.read_text() else {
+            self.ui.error(self.ui.generation(), "剪贴板没有可播放地址");
+            return;
+        };
+        self.prepare_player(
+            self.ui.generation(),
+            "push_agent".into(),
+            serde_json::json!({"url": url, "parse": 0, "title": "剪贴板推送"}),
+        );
+    }
     fn dispatch(&mut self, action: Action) {
-        self.controls_touched = std::time::Instant::now();
+        self.tap_confirmation.cancel();
+        self.show_controls();
         match action {
+            Action::Back => {
+                self.navigate_back();
+            }
+            Action::PushClipboard => self.push_clipboard(),
+            Action::Clear => self.ui.clear_text(),
+            Action::HomeTab(index) => {
+                if let Some(action) = self.ui.select_home_tab(index) {
+                    self.dispatch(action);
+                }
+            }
+            Action::SelectFlag(index) => self.ui.select_flag(index),
+            Action::ReverseEpisodes => self.ui.reverse_episodes(),
+            Action::EpisodeRange(index) => self.ui.episode_range(index),
+            Action::Description(body) => self.ui.description("简介", body),
+            Action::SearchSources => {
+                self.ui.open(Page::SearchSources, "指定搜索源", Vec::new());
+                self.request(runtime::Command::SearchSources);
+            }
+            Action::ToggleSearchSource(source) => {
+                self.request(runtime::Command::ToggleSearchSource(source))
+            }
+            Action::RemoteSearch => {
+                let (address, code) = self.management.credentials();
+                let address = address
+                    .map(|a| format!("http://{a}"))
+                    .unwrap_or_else(|| "本地管理不可用".into());
+                self.ui.description(
+                    "远程搜索",
+                    format!(
+                        "在同一局域网打开 {address}\n访问码: {code}\n在管理页面输入搜索词并提交。"
+                    ),
+                );
+            }
+            Action::LiveGroup(index) => self.ui.live_group(index),
+            Action::LiveChannel { channel, number } => {
+                self.ui.select_live_channel(&channel, number);
+                if let Some(url) = channel.urls.first() {
+                    self.prepare_player(
+                        self.ui.generation(),
+                        "__live".into(),
+                        serde_json::json!({
+                        "url":url,"parse":0,"title":channel.name,"channel_number":number}),
+                    );
+                }
+            }
             Action::SubtitleUrl(url) => self.request(runtime::Command::Subtitle {
                 url,
                 headers: serde_json::json!({}),
@@ -614,25 +1145,163 @@ impl ActivityState {
                 self.subtitle_offset = self.subtitle_offset.saturating_add(delta);
             }
             Action::SubtitleOff => {
+                self.ui.subtitle_label("关闭");
                 self.subtitle = None;
+                self.subtitle_serial = self.subtitle_serial.wrapping_add(1).max(1);
             }
             Action::Media(action) => self.media_action(action),
-            Action::Edit(kind) => self.ui.begin_input(kind),
+            Action::Edit(kind) => self.open_input(kind),
+            Action::EditText { kind, text } => self.open_input_with_text(kind, text),
+            Action::LoadForm {
+                kind,
+                active,
+                value,
+            } => {
+                self.clear_active_input();
+                self.request(runtime::Command::Form {
+                    kind,
+                    active,
+                    value,
+                });
+            }
+            Action::AddressHistory(kind) => {
+                self.clear_active_input();
+                self.ui.end_form_input();
+                self.request(runtime::Command::AddressHistory { kind });
+            }
+            Action::SelectAddressHistory(index) => {
+                if let Some(action) = self.ui.select_address_history(index) {
+                    self.dispatch(action);
+                }
+            }
+            Action::DeleteAddressHistory(index) => {
+                if let Some(action) = self.ui.delete_address_history(index) {
+                    self.dispatch(action);
+                }
+            }
+            Action::ApplyLiveHistory(value) => {
+                self.request(runtime::Command::ApplyLiveHistory(value))
+            }
+            Action::RemoveAddressHistory {
+                kind,
+                value,
+                protected,
+            } => {
+                self.request(runtime::Command::RemoveAddressHistory {
+                    kind,
+                    value,
+                    protected,
+                });
+            }
+            Action::OpenForm(config) => {
+                self.clear_active_input();
+                if !self.ui.open_form(config) {
+                    self.ui.error(self.ui.generation(), "表单内容无效");
+                }
+            }
+            Action::EditFormField(index) => {
+                self.ui.edit_form_field(index);
+            }
+            Action::ConfirmFormField(index) => {
+                if let Some(action) = self.ui.confirm_form_field(index) {
+                    self.dispatch(action);
+                }
+            }
+            Action::CommitForm => {
+                if let Some(action) = self.ui.commit_form() {
+                    self.dispatch(action);
+                }
+            }
+            Action::EndFormInput => {
+                self.ui.end_form_input();
+            }
+            Action::Configure {
+                subscription_url,
+                live_url,
+            } => {
+                self.clear_active_input();
+                self.request(runtime::Command::Configure {
+                    subscription_url,
+                    live_url,
+                });
+            }
+            Action::WebDavConfigure {
+                base,
+                username,
+                password,
+            } => {
+                self.request(runtime::Command::WebDavConfigure {
+                    base,
+                    username,
+                    password,
+                });
+            }
             Action::Type(character) => self.ui.type_text(character),
             Action::Erase => self.ui.erase_text(),
             Action::Commit => {
-                if let Some(action) = self.ui.commit_text() {
+                let action = self.ui.commit_text();
+                self.clear_active_input();
+                if let Some(action) = action {
                     self.dispatch(action);
                 }
             }
             Action::Subscription(url) => self.request(runtime::Command::Subscription { url }),
+            Action::LiveUrl(url) => {
+                self.clear_active_input();
+                self.ui.open(Page::Live, "直播频道", Vec::new());
+                self.request(runtime::Command::LiveUrl(url));
+            }
             Action::WebDavSetting { field, value } => {
                 self.request(runtime::Command::WebDavSetting { field, value })
             }
             Action::Open(page) => {
+                self.clear_active_input();
+                if page == Page::Push {
+                    let (address, code) = self.management.credentials();
+                    let payload = address.map(|a| format!("http://{a}/push.html"));
+                    let body = payload
+                        .as_deref()
+                        .map(|url| {
+                            format!(
+                                "同一局域网打开 {url}\n访问码: {code}\n输入视频地址并推送到电视。"
+                            )
+                        })
+                        .unwrap_or_else(|| "本地推送服务不可用".into());
+                    let qr = payload
+                        .as_deref()
+                        .and_then(|url| self.qr_cache.get_or_encode(url).ok());
+                    self.ui.open(
+                        Page::Push,
+                        "推送",
+                        vec![
+                            Item {
+                                card: UiCard::glass("推送剪贴板内容", ""),
+                                action: Action::PushClipboard,
+                            },
+                            Item {
+                                card: UiCard::glass("关闭", ""),
+                                action: Action::Back,
+                            },
+                        ],
+                    );
+                    self.ui.set_dialog_with_image(body, qr);
+                    return;
+                }
+                if page == Page::WebDav {
+                    if self
+                        .ui
+                        .open_webdav(crate::ui_webdav::DavMode::Browser, String::new())
+                    {
+                        self.request(runtime::Command::WebDav {
+                            directory: String::new(),
+                            mode: crate::ui_webdav::DavMode::Browser,
+                        });
+                    }
+                    return;
+                }
                 let command = match page {
                     Page::Search => {
-                        self.ui.begin_input(crate::ui::InputKind::Search);
+                        self.open_input(crate::ui::InputKind::Search);
                         return;
                     }
                     Page::Live => Some(runtime::Command::Live),
@@ -645,9 +1314,6 @@ impl ActivityState {
                     Page::History => Some(runtime::Command::Library { favorites: false }),
                     Page::Favorites => Some(runtime::Command::Library { favorites: true }),
                     Page::Settings => Some(runtime::Command::Settings),
-                    Page::WebDav => Some(runtime::Command::WebDav {
-                        directory: String::new(),
-                    }),
                     _ => None,
                 };
                 self.ui.open(page, "TVBox", Vec::new());
@@ -660,11 +1326,13 @@ impl ActivityState {
             }
             Action::LoadHome(source) => {
                 self.active_source = Some(source.clone());
-                self.ui.open(Page::Catalog, "分类与推荐", Vec::new());
+                self.ui.return_home();
                 self.request(runtime::Command::Home { source });
             }
             Action::Category { source, id, page } => {
-                self.ui.open(Page::Catalog, "影视目录", Vec::new());
+                if self.ui.page() != &Page::Home {
+                    self.ui.open(Page::Catalog, "影视目录", Vec::new());
+                }
                 self.request(runtime::Command::Catalog { source, id, page });
             }
             Action::Detail { source, id } => {
@@ -687,13 +1355,37 @@ impl ActivityState {
                 });
             }
             Action::BrowseDav(directory) => {
-                self.ui.open(Page::WebDav, "WebDAV", Vec::new());
-                self.request(runtime::Command::WebDav { directory });
+                if let Some((directory, mode)) = self.ui.browse_webdav(directory) {
+                    self.request(runtime::Command::WebDav { directory, mode });
+                }
+            }
+            Action::DavRefresh => {
+                if let Some((directory, mode)) = self.ui.refresh_webdav() {
+                    self.request(runtime::Command::WebDav { directory, mode });
+                }
+            }
+            Action::SelectDavEntry(index) => {
+                if let Some(action) = self.ui.select_webdav_entry(index) {
+                    self.dispatch(action);
+                }
+            }
+            Action::DavSelect { listing, index } => {
+                self.request(runtime::Command::DavSelect { listing, index });
+            }
+            Action::OpenDavSubtitles(directory) => {
+                self.clear_active_input();
+                let mode = crate::ui_webdav::DavMode::SubtitlePicker;
+                if self.ui.open_webdav(mode, directory.clone()) {
+                    self.request(runtime::Command::WebDav { directory, mode });
+                }
             }
             Action::DavMedia { url, title } => {
                 self.request(runtime::Command::DavMedia { url, title })
             }
-            Action::Search(keyword) => self.request(runtime::Command::SearchAll { keyword }),
+            Action::Search(keyword) => {
+                self.ui.begin_search(&keyword);
+                self.request(runtime::Command::SearchAll { keyword });
+            }
             Action::Setting { key, value } => {
                 self.request(runtime::Command::Setting { key, value })
             }
@@ -702,10 +1394,19 @@ impl ActivityState {
                     self.request(runtime::Command::Home { source });
                 }
             }
-            Action::Favorite { source, id, title } => {
-                self.request(runtime::Command::Favorite { source, id, title })
-            }
+            Action::Favorite {
+                source,
+                id,
+                title,
+                poster,
+            } => self.request(runtime::Command::Favorite {
+                source,
+                id,
+                title,
+                poster,
+            }),
         }
+        let _ = self.sync_remote_input();
     }
     fn services(&mut self) -> bool {
         let mut changed = false;
@@ -720,6 +1421,22 @@ impl ActivityState {
                     self.ui.open(Page::Live, "直播频道", Vec::new());
                     self.request(runtime::Command::LiveUrl(url));
                 }
+                RemoteAction::Configure {
+                    subscription_url,
+                    live_url,
+                } => {
+                    self.clear_active_input();
+                    let page = if subscription_url.is_some() {
+                        Page::Sources
+                    } else {
+                        Page::Settings
+                    };
+                    self.ui.open(page, "配置", Vec::new());
+                    self.request(runtime::Command::Configure {
+                        subscription_url,
+                        live_url,
+                    });
+                }
                 RemoteAction::Search(keyword) => self.dispatch(Action::Search(keyword)),
                 RemoteAction::Push { url, headers } => self.prepare_player(
                     self.ui.generation(),
@@ -727,16 +1444,12 @@ impl ActivityState {
                     serde_json::json!({"url":url,"headers":headers,"parse":0}),
                 ),
                 RemoteAction::Key(code) => {
-                    if code == 4 {
-                        self.ui.back();
-                        if let Some(runtime) = &self.runtime {
-                            runtime.cancel(self.ui.generation());
-                        }
-                    } else if let Some(action) = self.ui.key(code) {
-                        self.dispatch(action);
-                    }
+                    self.handle_key(code, 0);
                 }
-                RemoteAction::Media(action) => self.media_action(action),
+                RemoteAction::Media(action) => {
+                    self.show_controls();
+                    self.media_action(action);
+                }
                 RemoteAction::Open(page) => self.dispatch(Action::Open(page)),
             }
             changed = true;
@@ -748,6 +1461,81 @@ impl ActivityState {
                 continue;
             }
             match event {
+                runtime::Event::WebDav {
+                    generation,
+                    listing,
+                } => {
+                    changed |= self.ui.show_webdav(generation, listing);
+                }
+                runtime::Event::DavPlayback {
+                    generation,
+                    result,
+                    subtitle,
+                    message,
+                } => {
+                    if self.ui.webdav_playback_ready(generation, String::new()) {
+                        self.prepare_player(generation, "__webdav".into(), result);
+                        self.subtitle = subtitle;
+                        self.subtitle_serial = self.subtitle_serial.wrapping_add(1).max(1);
+                        if self.subtitle.is_some() {
+                            self.ui.subtitle_label("同名字幕");
+                        }
+                        if !message.is_empty() {
+                            self.ui.error(self.ui.generation(), message);
+                        }
+                        changed = true;
+                    }
+                }
+                runtime::Event::DavSubtitle {
+                    generation,
+                    track,
+                    label,
+                } => {
+                    if self.ui.complete_webdav_subtitle(generation) {
+                        self.subtitle = Some(track);
+                        self.subtitle_serial = self.subtitle_serial.wrapping_add(1).max(1);
+                        self.ui.subtitle_label(&label);
+                        changed = true;
+                    }
+                }
+                runtime::Event::AddressHistory { generation, config } => {
+                    self.clear_active_input();
+                    changed |= self.ui.show_address_history(generation, config);
+                }
+                runtime::Event::LiveHistoryApplied { generation, value } => {
+                    changed |= self.ui.live_history_applied(generation, value);
+                }
+                runtime::Event::Form { generation, config } => {
+                    self.clear_active_input();
+                    changed |= self.ui.show_form(generation, config);
+                }
+                runtime::Event::WebDavSaved { generation } => {
+                    changed |= self.ui.webdav_saved(generation);
+                    if let Some((directory, mode)) = self.ui.reload_webdav_after_settings() {
+                        self.request(runtime::Command::WebDav { directory, mode });
+                        changed = true;
+                    }
+                }
+                runtime::Event::Home {
+                    generation,
+                    data,
+                    message,
+                } => {
+                    self.active_source = (!data.source.is_empty()).then(|| data.source.clone());
+                    changed |= self.ui.show_home(generation, data, message);
+                }
+                runtime::Event::Detail { generation, model } => {
+                    self.active_source = Some(model.source.clone());
+                    changed |= self.ui.show_detail(generation, model);
+                }
+                runtime::Event::Favorite {
+                    generation,
+                    source,
+                    id,
+                    added,
+                } => {
+                    changed |= self.ui.favorite_changed(generation, &source, &id, added);
+                }
                 runtime::Event::Subtitle { track, .. } => {
                     self.subtitle = Some(track);
                     self.subtitle_serial = self.subtitle_serial.wrapping_add(1).max(1);
@@ -795,6 +1583,7 @@ impl ActivityState {
                 }
             }
         }
+        changed |= self.sync_remote_input();
         changed
     }
     fn redraw(&self, wait: bool) {
@@ -803,25 +1592,140 @@ impl ActivityState {
         }
         let snapshot = self.shell.snapshot();
         let mut scene = (*self.ui.scene()).clone();
+        if let Some(posters) = &self.posters {
+            for card in Arc::make_mut(&mut scene.items) {
+                if let Some(url) = &card.poster_url {
+                    card.poster = posters.get_or_request(url);
+                }
+            }
+            if let crate::ui_scene::SceneKind::Detail(header) = &mut scene.kind {
+                if let Some(url) = &header.poster_url {
+                    header.poster = posters.get_or_request(url);
+                }
+            }
+        }
         self.management
             .update_status(format!("{:?}", self.ui.page()), self.media_status.clone());
+        if let crate::ui_scene::SceneKind::Form(form) = &mut scene.kind {
+            let (address, code) = self.management.credentials();
+            form.remote_address = match address {
+                Some(address) if address.ip().is_unspecified() => format!(
+                    "同一局域网浏览器打开\nhttp://设备局域网IP:{}/api.html\n访问码: {code}\n远程输入只填写草稿", address.port()),
+                Some(address) => format!(
+                    "同一局域网浏览器打开\nhttp://{address}/api.html\n访问码: {code}\n远程输入只填写草稿"),
+                None => "本地管理服务不可用".into(),
+            };
+        }
         scene.overlay = self.video_visible;
-        scene.controls_visible = !scene.overlay
-            || self.controls_touched.elapsed() < std::time::Duration::from_secs(5)
-            || self.ui.page() != &Page::Player;
+        scene.controls_visible =
+            !scene.overlay || self.controls_visible() || self.ui.page() != &Page::Player;
+        self.painted_controls.set(scene.controls_visible);
+        if let Some(position_ms) = self.pointer_seek_preview {
+            if let crate::ui_scene::SceneKind::Player(hud) = &mut scene.kind {
+                hud.position_ms = position_ms;
+            }
+        }
         let mut target = unsafe { WindowReference::acquire(self.window, Arc::new(scene)) };
+        target.content_rect = self.content_rect;
         if let Some(media) = &self.media {
             if let Ok(snapshot) = media.snapshot() {
                 target.media_generation = snapshot.generation;
                 target.position_ms = snapshot.position_us.max(0) as u64 / 1000;
             }
         }
-        target.subtitle = self.subtitle.clone();
+        target.subtitle = if self.ui.page() == &Page::WebDav {
+            None
+        } else {
+            self.subtitle.clone()
+        };
         target.subtitle_offset = self.subtitle_offset;
         target.source_id = self.source_serial;
         target.track_id = self.subtitle_serial;
         self.renderer.submit(target, snapshot, wait);
     }
+}
+
+/// Read the framework's laid-out UI extent on its callback thread. A codec may
+/// own source-sized native buffers (e.g. 3840x2160 beneath a 1920x1080 UI), so
+/// querying its ANativeWindow after playback starts is not a UI size oracle.
+unsafe fn activity_layout_size(activity: *mut NativeActivity) -> Option<(i32, i32)> {
+    let activity = unsafe { activity.as_ref() }?;
+    if activity.env.is_null() || activity.clazz.is_null() {
+        return None;
+    }
+    let mut env = unsafe { jni::JNIEnv::from_raw(activity.env.cast()) }.ok()?;
+    let result: jni::errors::Result<(i32, i32)> = env.with_local_frame(8, |env| {
+        let object = unsafe { jni::objects::JObject::from_raw(activity.clazz.cast()) };
+        let window = env
+            .call_method(&object, "getWindow", "()Landroid/view/Window;", &[])?
+            .l()?;
+        let view = env
+            .call_method(&window, "getDecorView", "()Landroid/view/View;", &[])?
+            .l()?;
+        let width = env.call_method(&view, "getWidth", "()I", &[])?.i()?;
+        let height = env.call_method(&view, "getHeight", "()I", &[])?.i()?;
+        Ok((width, height))
+    });
+    if result.is_err() && env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    result
+        .ok()
+        .filter(|(width, height)| *width > 0 && *height > 0)
+}
+
+unsafe fn activity_pointer_config(
+    activity: *mut NativeActivity,
+) -> Option<crate::pointer::PointerTracker> {
+    let activity = unsafe { activity.as_ref() }?;
+    if activity.env.is_null() || activity.clazz.is_null() {
+        return None;
+    }
+    let mut env = unsafe { jni::JNIEnv::from_raw(activity.env.cast()) }.ok()?;
+    let result: jni::errors::Result<crate::pointer::PointerTracker> =
+        env.with_local_frame(8, |env| {
+            let object = unsafe { jni::objects::JObject::from_raw(activity.clazz.cast()) };
+            let config = env
+                .call_static_method(
+                    "android/view/ViewConfiguration",
+                    "get",
+                    "(Landroid/content/Context;)Landroid/view/ViewConfiguration;",
+                    &[jni::objects::JValue::Object(&object)],
+                )?
+                .l()?;
+            let slop = env
+                .call_method(&config, "getScaledTouchSlop", "()I", &[])?
+                .i()?;
+            let double_slop = env
+                .call_method(&config, "getScaledDoubleTapSlop", "()I", &[])?
+                .i()?;
+            let double_ms = env
+                .call_static_method(
+                    "android/view/ViewConfiguration",
+                    "getDoubleTapTimeout",
+                    "()I",
+                    &[],
+                )?
+                .i()?;
+            let long_ms = env
+                .call_static_method(
+                    "android/view/ViewConfiguration",
+                    "getLongPressTimeout",
+                    "()I",
+                    &[],
+                )?
+                .i()?;
+            Ok(crate::pointer::PointerTracker::new(
+                slop as f32,
+                double_slop as f32,
+                double_ms,
+                long_ms,
+            ))
+        });
+    if result.is_err() && env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    result.ok()
 }
 
 unsafe fn state<'a>(activity: *mut NativeActivity) -> Option<&'a mut ActivityState> {
@@ -837,11 +1741,15 @@ unsafe extern "C" fn on_start(activity: *mut NativeActivity) {
 unsafe extern "C" fn on_resume(activity: *mut NativeActivity) {
     if let Some(state) = unsafe { state(activity) } {
         state.shell.lifecycle(shell::TVBOX_SHELL_LIFECYCLE_RESUMED);
+        let _ = state.sync_remote_input();
         state.redraw(false);
     }
 }
 unsafe extern "C" fn on_pause(activity: *mut NativeActivity) {
     if let Some(state) = unsafe { state(activity) } {
+        state.clear_active_input();
+        state.cancel_pointer();
+        state.pointer.reset();
         state.shell.lifecycle(shell::TVBOX_SHELL_LIFECYCLE_PAUSED);
         if let Some(media) = &state.media {
             let _ = media.command(SessionCommand::Pause);
@@ -850,12 +1758,21 @@ unsafe extern "C" fn on_pause(activity: *mut NativeActivity) {
 }
 unsafe extern "C" fn on_stop(activity: *mut NativeActivity) {
     if let Some(state) = unsafe { state(activity) } {
+        state.clear_active_input();
+        state.cancel_pointer();
+        state.pointer.reset();
         state.shell.lifecycle(shell::TVBOX_SHELL_LIFECYCLE_STOPPED);
     }
 }
 unsafe extern "C" fn on_focus(activity: *mut NativeActivity, focus: c_int) {
     if let Some(state) = unsafe { state(activity) } {
+        if focus == 0 {
+            state.clear_active_input();
+            state.cancel_pointer();
+            state.pointer.reset();
+        }
         state.shell.focus(focus != 0);
+        let _ = state.sync_remote_input();
         state.redraw(false);
     }
 }
@@ -866,6 +1783,7 @@ unsafe extern "C" fn on_destroy(activity: *mut NativeActivity) {
     let instance = std::mem::replace(&mut activity.instance, std::ptr::null_mut());
     if !instance.is_null() {
         let mut state = unsafe { Box::from_raw(instance.cast::<ActivityState>()) };
+        state.clear_active_input();
         state.stop_media_for_window();
         if !state.input_queue.is_null() {
             unsafe { AInputQueue_detachLooper(state.input_queue) };
@@ -895,32 +1813,39 @@ unsafe extern "C" fn on_window_created(activity: *mut NativeActivity, window: *m
     if window.is_null() {
         return;
     }
+    let (width, height) = unsafe { activity_layout_size(activity) }.unwrap_or_else(|| unsafe {
+        // Initial unowned window only: MediaCodec has not configured it yet.
+        (
+            ANativeWindow_getWidth(window),
+            ANativeWindow_getHeight(window),
+        )
+    });
     let Some(state) = (unsafe { state(activity) }) else {
         return;
     };
     state.renderer.flush();
     state.window = window;
-    // The GPU UI only produces a child layer; leave primary video geometry alone.
-    state.shell.surface_created(
-        window as usize,
-        unsafe { ANativeWindow_getWidth(window) },
-        unsafe { ANativeWindow_getHeight(window) },
-    );
+    state.content_rect = None;
+    // Neither the UI layout nor its raster budget is applied to the video queue.
+    state.shell.surface_created(window as usize, width, height);
     state.open_pending_player();
+    let _ = state.sync_remote_input();
     state.redraw(false);
 }
 unsafe extern "C" fn on_window_resized(activity: *mut NativeActivity, window: *mut c_void) {
+    let extent = unsafe { activity_layout_size(activity) };
     let Some(state) = (unsafe { state(activity) }) else {
         return;
     };
     if window.is_null() || state.window != window {
         return;
     }
-    state.shell.surface_resized(
-        window as usize,
-        unsafe { ANativeWindow_getWidth(window) },
-        unsafe { ANativeWindow_getHeight(window) },
-    );
+    if let Some((width, height)) = extent {
+        state.cancel_pointer();
+        state.shell.surface_resized(window as usize, width, height);
+    }
+    // If layout is temporarily unavailable, retain its last extent; never
+    // replace a 1080p UI size with the codec's 4K producer-buffer dimensions.
     state.redraw(false);
 }
 unsafe extern "C" fn on_window_redraw(activity: *mut NativeActivity, window: *mut c_void) {
@@ -937,8 +1862,10 @@ unsafe extern "C" fn on_window_destroyed(activity: *mut NativeActivity, window: 
     if state.window != window {
         return;
     }
+    state.clear_active_input();
     state.stop_media_for_window();
     state.window = std::ptr::null_mut();
+    state.content_rect = None;
     state.renderer.flush();
     state.shell.surface_destroyed(window as usize);
 }
@@ -975,9 +1902,10 @@ unsafe extern "C" fn on_services_event(_: i32, _: i32, data: *mut c_void) -> i32
         )
     } > 0
     {}
-    if state.services() {
-        state.redraw(false);
-    }
+    // Services and poster workers share the eventfd. A poster completion may
+    // have no Runtime event, but still requires repainting the latest scene.
+    state.services();
+    state.redraw(false);
     1
 }
 
@@ -1036,59 +1964,126 @@ unsafe extern "C" fn on_input(_: c_int, _: c_int, data: *mut c_void) -> c_int {
             _ => (0, 0, 0, 0.0, 0.0),
         };
         let handled = if input_type == 1
-            && action == 0
             && state.shell.snapshot().lifecycle == shell::TVBOX_SHELL_LIFECYCLE_RESUMED
             && state.shell.snapshot().has_focus != 0
         {
-            if code == 4 {
-                let consumed = state.ui.back();
-                if consumed {
-                    if let Some(runtime) = &state.runtime {
-                        runtime.cancel(state.ui.generation());
-                    }
-                }
-                i32::from(consumed)
-            } else if matches!(code, 19..=23 | 66) {
-                state.controls_touched = std::time::Instant::now();
-                if let Some(command) = state.ui.key(code) {
-                    state.dispatch(command);
-                }
-                1
-            } else if state.ui.editing() {
-                if code == 67 {
-                    state.ui.erase_text();
+            let confirm = matches!(code, 23 | 66 | 96 | 160);
+            if action == 0 {
+                // A held confirm key has one activation, unlike repeatable
+                // directional keys/text. Keep its settled visual press without
+                // repeatedly submitting jobs or toggling playback.
+                if confirm && unsafe { AKeyEvent_getRepeatCount(event) } > 0 {
                     1
                 } else {
-                    let character = match code {
-                        29..=54 => {
-                            let byte = if meta & 1 != 0 { b'A' } else { b'a' };
-                            Some((byte + (code - 29) as u8) as char)
-                        }
-                        7..=16 => Some((b'0' + (code - 7) as u8) as char),
-                        62 => Some(' '),
-                        56 => Some('.'),
-                        55 => Some(','),
-                        76 => Some('/'),
-                        69 => Some('-'),
-                        70 => Some('='),
-                        77 => Some('@'),
-                        81 => Some('+'),
-                        _ => None,
-                    };
-                    if let Some(character) = character {
-                        state.ui.type_text(character);
-                        1
-                    } else {
-                        0
+                    redraw |= state.ui.clear_press();
+                    let generation = state.ui.generation();
+                    let changed = state.handle_key(code, meta);
+                    if confirm && generation == state.ui.generation() {
+                        redraw |= state.ui.press_focused();
                     }
+                    redraw |= changed;
+                    changed as i32
                 }
             } else {
+                redraw |= state.ui.clear_press();
+                confirm as i32
+            }
+        } else if input_type == 2
+            && state.shell.snapshot().lifecycle == shell::TVBOX_SHELL_LIFECYCLE_RESUMED
+            && state.shell.snapshot().has_focus != 0
+        {
+            use crate::pointer::{PointerEvent, PointerKind, PointerPhase};
+            let phase = match action & 0xff {
+                0 => Some(PointerPhase::Down),
+                1 => Some(PointerPhase::Up),
+                2 => Some(PointerPhase::Move),
+                3 | 4 => Some(PointerPhase::Cancel),
+                5 | 6 => Some(PointerPhase::AdditionalPointer),
+                7 | 9 => Some(PointerPhase::Hover),
+                8 => Some(PointerPhase::Scroll),
+                10 => None,
+                11 => Some(PointerPhase::ButtonPress),
+                12 => Some(PointerPhase::ButtonRelease),
+                _ => None,
+            };
+            let count = unsafe { AMotionEvent_getPointerCount(event) };
+            if let Some(phase) = phase.filter(|_| count != 0) {
+                let index = (((action & 0xff00) >> 8) as usize).min(count - 1);
+                let source = unsafe { AInputEvent_getSource(event) };
+                let kind = match unsafe { AMotionEvent_getToolType(event, index) } {
+                    3 => PointerKind::Mouse,
+                    2 | 4 => PointerKind::Stylus,
+                    _ if source & 0x2002 == 0x2002 => PointerKind::Mouse,
+                    _ => PointerKind::Touch,
+                };
+                let gesture = state.pointer.event(
+                    PointerEvent {
+                        phase,
+                        kind,
+                        id: code,
+                        x: _x,
+                        y: _y,
+                        time_ns: unsafe { AMotionEvent_getEventTime(event) },
+                        buttons: unsafe { AMotionEvent_getButtonState(event) },
+                        wheel_x: if phase == PointerPhase::Scroll {
+                            unsafe { AMotionEvent_getAxisValue(event, 10, index) }
+                        } else {
+                            0.0
+                        },
+                        wheel_y: if phase == PointerPhase::Scroll {
+                            unsafe { AMotionEvent_getAxisValue(event, 9, index) }
+                        } else {
+                            0.0
+                        },
+                    },
+                    state.ui.generation(),
+                );
+                if phase == PointerPhase::Down && state.pointer.is_pressed() {
+                    state.pointer_target = state.ui.pointer_hit(_x, _y, state.viewport());
+                    state.pointer_scroll = (0.0, 0.0);
+                    state.pointer_seek_origin = state.ui.player_position_ms();
+                    state.pointer_seek_preview = None;
+                    if state.ui.page() != &Page::Player || state.controls_visible() {
+                        redraw |= state.ui.press_pointer(_x, _y, state.viewport());
+                    }
+                } else if matches!(
+                    phase,
+                    PointerPhase::Cancel | PointerPhase::AdditionalPointer
+                ) {
+                    redraw |= state.pointer_seek_preview.is_some();
+                    state.pointer_target = None;
+                    state.tap_confirmation.cancel();
+                    state.pointer_scroll = (0.0, 0.0);
+                    state.pointer_seek_origin = None;
+                    state.pointer_seek_preview = None;
+                }
+                if !state.pointer.is_pressed()
+                    || matches!(
+                        phase,
+                        PointerPhase::Scroll
+                            | PointerPhase::Cancel
+                            | PointerPhase::AdditionalPointer
+                    )
+                    || matches!(gesture, Some(crate::pointer::PointerGesture::Drag { .. }))
+                    || (phase == PointerPhase::Move
+                        && state.ui.pointer_hit(_x, _y, state.viewport()) != state.pointer_target)
+                {
+                    redraw |= state.ui.clear_press();
+                }
+                if let Some(gesture) = gesture {
+                    redraw |= state.pointer_gesture(gesture, false);
+                }
+                1
+            } else {
+                redraw |= state.ui.clear_press();
+                state.cancel_pointer();
                 0
             }
         } else {
+            redraw |= state.ui.clear_press();
+            state.cancel_pointer();
             0
         };
-        redraw |= handled != 0;
         unsafe { AInputQueue_finishEvent(state.input_queue, event, handled) };
     }
     if redraw {
@@ -1103,6 +2098,8 @@ unsafe extern "C" fn on_queue_created(activity: *mut NativeActivity, queue: *mut
     if queue.is_null() {
         return;
     }
+    state.cancel_pointer();
+    state.pointer.reset();
     if !state.input_queue.is_null() {
         unsafe { AInputQueue_detachLooper(state.input_queue) };
     }
@@ -1119,23 +2116,50 @@ unsafe extern "C" fn on_queue_created(activity: *mut NativeActivity, queue: *mut
             );
         }
     }
+    if state.sync_remote_input() {
+        state.redraw(false);
+    }
 }
 unsafe extern "C" fn on_queue_destroyed(activity: *mut NativeActivity, queue: *mut c_void) {
     let Some(state) = (unsafe { state(activity) }) else {
         return;
     };
     if !queue.is_null() && state.input_queue == queue {
+        state.clear_active_input();
+        state.cancel_pointer();
+        state.pointer.reset();
         unsafe { AInputQueue_detachLooper(queue) };
         state.input_queue = std::ptr::null_mut();
     }
 }
-unsafe extern "C" fn on_content_rect(activity: *mut NativeActivity, _: *const Rect) {
+unsafe extern "C" fn on_content_rect(activity: *mut NativeActivity, rect: *const Rect) {
+    let extent = unsafe { activity_layout_size(activity) };
+    let content = unsafe { rect.as_ref() }.map(|rect| UiRect {
+        x: rect.left as f32,
+        y: rect.top as f32,
+        w: rect.right as f32 - rect.left as f32,
+        h: rect.bottom as f32 - rect.top as f32,
+    });
     if let Some(state) = unsafe { state(activity) } {
+        if let Some((width, height)) = extent {
+            state
+                .shell
+                .surface_resized(state.window as usize, width, height);
+        }
+        state.cancel_pointer();
+        state.content_rect = content;
         state.redraw(false);
     }
 }
 unsafe extern "C" fn on_configuration(activity: *mut NativeActivity) {
+    let extent = unsafe { activity_layout_size(activity) };
     if let Some(state) = unsafe { state(activity) } {
+        state.cancel_pointer();
+        if let Some((width, height)) = extent {
+            state
+                .shell
+                .surface_resized(state.window as usize, width, height);
+        }
         state.redraw(false);
     }
 }
@@ -1315,6 +2339,28 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
         }
     };
     let local_server = management.start().ok();
+    if !activity_ref.internal_data_path.is_null() {
+        let root = std::path::PathBuf::from(
+            unsafe { CStr::from_ptr(activity_ref.internal_data_path) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .join("files");
+        let _ = management.set_file_root(root);
+    }
+    // Framework image decoding retains only JavaVM/eventfd, no Activity pointer.
+    let vm = unsafe { jni::JavaVM::from_raw(activity_ref.vm.cast()) }
+        .ok()
+        .map(Arc::new);
+    let clipboard = vm.as_ref().and_then(|vm| {
+        let mut env = unsafe { jni::JNIEnv::from_raw(activity_ref.env.cast()) }.ok()?;
+        let activity = unsafe { jni::objects::JObject::from_raw(activity_ref.clazz.cast()) };
+        ClipboardBridge::new(Arc::clone(vm), &mut env, &activity)
+    });
+    let http = tvbox_network::ReqwestTransport::new().ok();
+    let posters = vm.as_ref().zip(http.as_ref()).and_then(|(vm, http)| {
+        crate::poster::PosterCache::for_android(Arc::clone(&wake), http.clone(), Arc::clone(vm))
+    });
     let runtime = if !activity_ref.internal_data_path.is_null() {
         let directory = std::path::PathBuf::from(
             unsafe { CStr::from_ptr(activity_ref.internal_data_path) }
@@ -1322,10 +2368,10 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
                 .into_owned(),
         );
         let platform = (|| -> Result<tvbox_compat::JarPlatform, String> {
-            let vm = Arc::new(
-                unsafe { jni::JavaVM::from_raw(activity_ref.vm.cast()) }
-                    .map_err(|error| error.to_string())?,
-            );
+            let vm = vm
+                .as_ref()
+                .map(Arc::clone)
+                .ok_or("Android JavaVM unavailable")?;
             let mut env = unsafe { jni::JNIEnv::from_raw(activity_ref.env.cast()) }
                 .map_err(|error| error.to_string())?;
             let activity = unsafe { jni::objects::JObject::from_raw(activity_ref.clazz.cast()) };
@@ -1340,19 +2386,34 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
         })()
         .ok();
         let python_interpreter = provision_python_runtime(activity_ref, &directory);
-        runtime::Runtime::with_android_platform(directory, wake, platform, python_interpreter).ok()
+        http.and_then(|http| {
+            runtime::Runtime::with_android_http(directory, wake, platform, python_interpreter, http)
+                .ok()
+        })
     } else {
         None
     };
     let mut ui = UiController::new();
     if runtime.is_none() {
         ui.error(ui.generation(), "原生应用存储或服务初始化失败");
+    } else if let Some(runtime) = &runtime {
+        let generation = ui.pending("正在读取首页来源…");
+        if runtime
+            .submit(generation, runtime::Command::Startup)
+            .is_err()
+        {
+            ui.error(generation, "首页加载任务未启动");
+        }
     }
+    let pointer = unsafe { activity_pointer_config(activity) }.unwrap_or_default();
     activity_ref.instance = Box::into_raw(Box::new(ActivityState {
         shell,
         ui,
         runtime,
+        posters,
         management,
+        clipboard,
+        qr_cache: crate::qr::QrCache::default(),
         local_server,
         services_fd,
         timer_fd,
@@ -1369,9 +2430,18 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
         source_serial: 0,
         subtitle_serial: 0,
         controls_touched: std::time::Instant::now(),
+        controls_hidden: false,
+        painted_controls: std::cell::Cell::new(true),
+        pointer,
+        tap_confirmation: crate::pointer_tap::TapConfirmation::default(),
+        pointer_target: None,
+        pointer_scroll: (0.0, 0.0),
+        pointer_seek_origin: None,
+        pointer_seek_preview: None,
         active_source: None,
         renderer,
         window: std::ptr::null_mut(),
+        content_rect: None,
         input_queue: std::ptr::null_mut(),
     }))
     .cast();

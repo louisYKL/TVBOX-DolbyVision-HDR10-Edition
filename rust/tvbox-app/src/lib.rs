@@ -6,15 +6,22 @@ pub mod dom_host;
 mod footprint;
 pub mod gpu_ui;
 pub mod host;
+pub mod icons;
 pub mod live;
 pub mod management;
+pub mod motion;
 #[cfg(target_os = "android")]
 mod native_activity;
 #[cfg(any(target_os = "android", test))]
 mod ndk;
 pub mod play_resolver;
+pub mod pointer;
+#[cfg(any(target_os = "android", test))]
+mod pointer_tap;
+pub mod poster;
 pub mod proxy;
 pub mod python_host;
+pub mod qr;
 #[cfg(any(target_os = "android", test))]
 mod render_worker;
 pub mod renderer;
@@ -22,7 +29,15 @@ pub mod runtime;
 pub mod shell;
 pub mod subtitle;
 pub mod ui;
+pub mod ui_address_history;
+pub mod ui_form;
+pub mod ui_layout;
 pub mod ui_scene;
+#[cfg(any(target_os = "android", test))]
+mod ui_text;
+#[cfg(any(target_os = "android", test))]
+mod ui_theme;
+pub mod ui_webdav;
 pub mod webdav;
 
 pub use tvbox_network as network;

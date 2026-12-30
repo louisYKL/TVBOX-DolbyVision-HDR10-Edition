@@ -28,10 +28,17 @@ use tvbox_network::{NetworkClient, Request, ReqwestTransport, Transport};
 
 const COMMAND_CAPACITY: usize = 8;
 const EVENT_CAPACITY: usize = 8;
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum Command {
+    Startup,
+    SearchSources,
+    ToggleSearchSource(String),
     Subscription {
         url: String,
+    },
+    Configure {
+        subscription_url: Option<String>,
+        live_url: Option<String>,
     },
     Subtitle {
         url: String,
@@ -75,6 +82,25 @@ pub enum Command {
         key: String,
         value: Value,
     },
+    AddressHistory {
+        kind: ui::InputKind,
+    },
+    RemoveAddressHistory {
+        kind: ui::InputKind,
+        value: String,
+        protected: String,
+    },
+    ApplyLiveHistory(String),
+    Form {
+        kind: crate::ui_form::FormKind,
+        active: usize,
+        value: Option<String>,
+    },
+    WebDavConfigure {
+        base: String,
+        username: String,
+        password: String,
+    },
     WebDavSetting {
         field: String,
         value: String,
@@ -83,6 +109,7 @@ pub enum Command {
         source: String,
         id: String,
         title: String,
+        poster: String,
     },
     DavMedia {
         url: String,
@@ -90,13 +117,33 @@ pub enum Command {
     },
     WebDav {
         directory: String,
+        mode: crate::ui_webdav::DavMode,
     },
+    DavSelect {
+        listing: Arc<crate::ui_webdav::DavListing>,
+        index: usize,
+    },
+}
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Command")
+            .field("variant", &std::mem::discriminant(self))
+            .finish_non_exhaustive()
+    }
 }
 impl Command {
     fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>().saturating_add(match self {
+            Self::ToggleSearchSource(source) => source.capacity(),
             Self::Subtitle { url, headers } => url.capacity() + crate::footprint::json(headers),
             Self::Subscription { url } | Self::LiveUrl(url) => url.capacity(),
+            Self::Configure {
+                subscription_url,
+                live_url,
+            } => subscription_url
+                .as_ref()
+                .map_or(0, String::capacity)
+                .saturating_add(live_url.as_ref().map_or(0, String::capacity)),
             Self::Home { source } => source.capacity(),
             Self::Catalog { source, id, .. } | Self::Detail { source, id } => {
                 source.capacity() + id.capacity()
@@ -125,18 +172,80 @@ impl Command {
             Self::Setting { key, value } => {
                 key.capacity().saturating_add(crate::footprint::json(value))
             }
+            Self::ApplyLiveHistory(value) => value.capacity(),
+            Self::RemoveAddressHistory {
+                value, protected, ..
+            } => value.capacity().saturating_add(protected.capacity()),
+            Self::Form { value, .. } => value.as_ref().map_or(0, String::capacity),
+            Self::WebDavConfigure {
+                base,
+                username,
+                password,
+            } => base
+                .capacity()
+                .saturating_add(username.capacity())
+                .saturating_add(password.capacity()),
             Self::WebDavSetting { field, value } => field.capacity() + value.capacity(),
-            Self::Favorite { source, id, title } => {
-                source.capacity() + id.capacity() + title.capacity()
-            }
+            Self::Favorite {
+                source,
+                id,
+                title,
+                poster,
+            } => source.capacity() + id.capacity() + title.capacity() + poster.capacity(),
             Self::DavMedia { url, title } => url.capacity() + title.capacity(),
-            Self::WebDav { directory } => directory.capacity(),
+            Self::WebDav { directory, .. } => directory.capacity(),
+            Self::DavSelect { listing, .. } => listing.retained_bytes(),
             _ => 0,
         })
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum Event {
+    WebDav {
+        generation: u64,
+        listing: Arc<crate::ui_webdav::DavListing>,
+    },
+    DavPlayback {
+        generation: u64,
+        result: Value,
+        subtitle: Option<crate::subtitle::SubtitleHandle>,
+        message: String,
+    },
+    DavSubtitle {
+        generation: u64,
+        track: crate::subtitle::SubtitleHandle,
+        label: String,
+    },
+    AddressHistory {
+        generation: u64,
+        config: crate::ui_address_history::AddressHistoryConfig,
+    },
+    LiveHistoryApplied {
+        generation: u64,
+        value: String,
+    },
+    Form {
+        generation: u64,
+        config: crate::ui_form::FormConfig,
+    },
+    WebDavSaved {
+        generation: u64,
+    },
+    Home {
+        generation: u64,
+        data: ui::HomeData,
+        message: String,
+    },
+    Detail {
+        generation: u64,
+        model: ui::DetailModel,
+    },
+    Favorite {
+        generation: u64,
+        source: String,
+        id: String,
+        added: bool,
+    },
     Subtitle {
         generation: u64,
         track: crate::subtitle::SubtitleHandle,
@@ -163,9 +272,43 @@ pub enum Event {
         message: String,
     },
 }
+impl std::fmt::Debug for Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Playback headers/form drafts/address tokens must not enter diagnostics.
+        f.debug_struct("Event")
+            .field("variant", &std::mem::discriminant(self))
+            .field("generation", &self.generation())
+            .finish_non_exhaustive()
+    }
+}
 impl Event {
     fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>().saturating_add(match self {
+            Self::WebDav { listing, .. } => listing.retained_bytes(),
+            Self::DavPlayback {
+                result,
+                subtitle,
+                message,
+                ..
+            } => crate::footprint::json(result)
+                .saturating_add(
+                    subtitle
+                        .as_ref()
+                        .map_or(0, crate::subtitle::SubtitleHandle::retained_bytes),
+                )
+                .saturating_add(message.capacity()),
+            Self::DavSubtitle { track, label, .. } => {
+                track.retained_bytes().saturating_add(label.capacity())
+            }
+            Self::AddressHistory { config, .. } => config.retained_bytes(),
+            Self::LiveHistoryApplied { value, .. } => value.capacity(),
+            Self::Form { config, .. } => config.retained_bytes(),
+            Self::WebDavSaved { .. } => 0,
+            Self::Home { data, message, .. } => {
+                data.retained_bytes().saturating_add(message.capacity())
+            }
+            Self::Detail { model, .. } => model.retained_bytes(),
+            Self::Favorite { source, id, .. } => source.capacity().saturating_add(id.capacity()),
             Self::Subtitle { track, .. } => track.retained_bytes(),
             Self::Notice { message, .. } | Self::Error { message, .. } => message.capacity(),
             Self::Player { source, result, .. } => source
@@ -194,7 +337,17 @@ impl Event {
     }
     pub fn generation(&self) -> u64 {
         match self {
-            Self::Subtitle { generation, .. }
+            Self::WebDav { generation, .. }
+            | Self::DavPlayback { generation, .. }
+            | Self::DavSubtitle { generation, .. }
+            | Self::AddressHistory { generation, .. }
+            | Self::LiveHistoryApplied { generation, .. }
+            | Self::Form { generation, .. }
+            | Self::WebDavSaved { generation }
+            | Self::Home { generation, .. }
+            | Self::Detail { generation, .. }
+            | Self::Favorite { generation, .. }
+            | Self::Subtitle { generation, .. }
             | Self::Notice { generation, .. }
             | Self::Items { generation, .. }
             | Self::Player { generation, .. }
@@ -254,6 +407,25 @@ impl Runtime {
             platform,
             crate::proxy::ProxyBridge::new()?,
             default_python_interpreter,
+            None,
+        )
+    }
+    /// The service worker, scripts, API sources and poster workers share one
+    /// transport pool. No additional per-page reqwest runtime is constructed.
+    pub fn with_android_http(
+        directory: PathBuf,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        platform: Option<JarPlatform>,
+        default_python_interpreter: Option<PathBuf>,
+        http: ReqwestTransport,
+    ) -> std::io::Result<Self> {
+        Self::with_native_platform_and_python(
+            directory,
+            wake,
+            platform,
+            crate::proxy::ProxyBridge::new()?,
+            default_python_interpreter,
+            Some(http),
         )
     }
     pub fn with_native_platform(
@@ -262,7 +434,7 @@ impl Runtime {
         platform: Option<JarPlatform>,
         proxy: crate::proxy::ProxyBridge,
     ) -> std::io::Result<Self> {
-        Self::with_native_platform_and_python(directory, wake, platform, proxy, None)
+        Self::with_native_platform_and_python(directory, wake, platform, proxy, None, None)
     }
     fn with_native_platform_and_python(
         directory: PathBuf,
@@ -270,6 +442,7 @@ impl Runtime {
         platform: Option<JarPlatform>,
         proxy: crate::proxy::ProxyBridge,
         default_python_interpreter: Option<PathBuf>,
+        http: Option<ReqwestTransport>,
     ) -> std::io::Result<Self> {
         let (sender, receiver) = sync_channel::<Job>(COMMAND_CAPACITY);
         let shared = Arc::new(Shared {
@@ -292,6 +465,7 @@ impl Runtime {
                     platform,
                     worker_proxy,
                     default_python_interpreter,
+                    http,
                 ) {
                     Ok(backend) => backend,
                     Err(error) => {
@@ -474,12 +648,10 @@ fn network_token(token: &CancellationToken) -> tvbox_network::CancellationToken 
 }
 fn item(title: impl Into<String>, subtitle: impl Into<String>, action: ui::Action) -> Item {
     Item {
-        card: UiCard {
-            title: title.into().chars().take(256).collect(),
-            subtitle: subtitle.into().chars().take(128).collect(),
-            badge: None,
-            enabled: true,
-        },
+        card: UiCard::glass(
+            title.into().chars().take(256).collect::<String>(),
+            subtitle.into().chars().take(128).collect::<String>(),
+        ),
         action,
     }
 }
@@ -538,6 +710,65 @@ fn js_json(output: QuickJsOutput) -> Result<Value, String> {
     }
 }
 
+fn normalize_search_history(value: &str) -> Option<String> {
+    let normalized = value
+        .replace("<hl>", "")
+        .replace("</hl>", "")
+        .replace(['《', '》'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let normalized = normalized.chars().take(512).collect::<String>();
+    if normalized.is_empty() {
+        return None;
+    }
+    let lower = normalized.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.contains("127.0.0.1")
+        || lower.contains("localhost")
+        || lower.contains("/proxy/play/")
+        || lower.contains("url=")
+        || normalized
+            .chars()
+            .all(|character| character.is_ascii_punctuation() || character.is_whitespace())
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
+fn dav_authorization(
+    settings: &Value,
+    token: &CancellationToken,
+) -> Result<Option<String>, String> {
+    if let Some(auth) = settings.get("authorization").and_then(Value::as_str) {
+        tvbox_network::Header::new("Authorization", auth).map_err(|error| error.to_string())?;
+        return Ok(Some(auth.to_owned()));
+    }
+    let user = settings
+        .get("username")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let password = settings
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if user.contains(':') {
+        return Err("WebDAV Basic 用户名不能含冒号".into());
+    }
+    if user.is_empty() && password.is_empty() {
+        return Ok(None);
+    }
+    let context = tvbox_compat::crypto::CryptoContext::new(token);
+    Ok(Some(format!(
+        "Basic {}",
+        tvbox_compat::crypto::encode_base64(format!("{user}:{password}").as_bytes(), &context)
+            .map_err(|error| error.to_string())?
+    )))
+}
+
 struct Backend {
     configuration: JsonStore,
     user: UserStateStore,
@@ -565,6 +796,7 @@ impl Backend {
         platform: Option<JarPlatform>,
         proxy: crate::proxy::ProxyBridge,
         default_python_interpreter: Option<PathBuf>,
+        http: Option<ReqwestTransport>,
     ) -> Result<Self, String> {
         let configuration = JsonStore::open(
             directory,
@@ -573,7 +805,10 @@ impl Backend {
         )
         .map_err(|error| error.to_string())?;
         let user = UserStateStore::open(directory).map_err(|error| error.to_string())?;
-        let http = ReqwestTransport::new().map_err(|error| error.to_string())?;
+        let http = match http {
+            Some(http) => http,
+            None => ReqwestTransport::new().map_err(|error| error.to_string())?,
+        };
         let host: Arc<dyn QuickJsHost> =
             Arc::new(tvbox_compat::crypto_host::CryptoHost::new(DomHost::new(
                 NetworkStorageHost::with_http(directory, None, http.clone())
@@ -611,14 +846,16 @@ impl Backend {
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or("invalid stored subscription URI")?;
-            let document = stored
-                .get("subscription")
-                .ok_or("invalid stored subscription")?;
-            let bytes = serde_json::to_vec(document).map_err(|error| error.to_string())?;
-            backend.subscription = Some(Arc::new(
-                Subscription::parse(url, &bytes)
-                    .map_err(|error| format!("invalid subscription: {error:?}"))?,
-            ));
+            if !url.is_empty() {
+                let document = stored
+                    .get("subscription")
+                    .ok_or("invalid stored subscription")?;
+                let bytes = serde_json::to_vec(document).map_err(|error| error.to_string())?;
+                backend.subscription = Some(Arc::new(
+                    Subscription::parse(url, &bytes)
+                        .map_err(|error| format!("invalid subscription: {error:?}"))?,
+                ));
+            }
         }
         Ok(backend)
     }
@@ -641,12 +878,278 @@ impl Backend {
         }
         Ok(())
     }
+    fn remember_history(&self, key: &str, value: &str, limit: usize) -> Result<(), String> {
+        if value.is_empty() || limit == 0 {
+            return Ok(());
+        }
+        let mut history = self
+            .user
+            .setting(key)
+            .map_err(|error| error.to_string())?
+            .and_then(|value| value.as_array().cloned())
+            .unwrap_or_default();
+        if matches!(key, "api_history" | "live_api_history")
+            && history.iter().any(|entry| entry.as_str() == Some(value))
+        {
+            // The original API/live helper preserves the position of an existing
+            // address. Search history deliberately keeps its separate recency rule.
+            if history.len() <= limit {
+                return Ok(());
+            }
+            history.truncate(limit);
+        } else {
+            history.retain(|entry| entry.as_str() != Some(value));
+            history.truncate(limit.saturating_sub(1));
+            history.insert(0, Value::String(value.to_owned()));
+        }
+        self.user
+            .set_setting(key, Value::Array(history))
+            .map_err(|error| error.to_string())
+    }
+    fn history_limit(&self) -> Result<usize, String> {
+        let index = self
+            .user
+            .setting("history_num")
+            .map_err(|error| error.to_string())?
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
+        Ok(match index {
+            1 => 50,
+            2 => 100,
+            _ => 30,
+        })
+    }
+    fn configured_live_url(&self) -> Result<Option<String>, String> {
+        // Explicit empty Rust value is a clear, not permission to resurrect a
+        // stale legacy alias. Only a missing key falls back to live_api_url.
+        let value = match self
+            .user
+            .setting("live_url")
+            .map_err(|error| error.to_string())?
+        {
+            Some(value) => Some(value),
+            None => self
+                .user
+                .setting("live_api_url")
+                .map_err(|error| error.to_string())?,
+        };
+        Ok(value
+            .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
+            .filter(|value| !value.is_empty()))
+    }
+    fn save_live_url(&self, url: &str) -> Result<(), String> {
+        self.remember_history("live_api_history", url, 30)?;
+        self.user
+            .set_settings(vec![
+                ("live_url".into(), Value::String(url.to_owned())),
+                ("live_api_url".into(), Value::String(url.to_owned())),
+            ])
+            .map_err(|error| error.to_string())
+    }
+    fn reset_sources(&mut self, token: &CancellationToken) -> Result<(), String> {
+        if let Some(pool) = &self.jars {
+            for binding in self.jar_sources.values() {
+                let _ = pool.submit(binding.clone(), pool.generation(), JarCall::Destroy);
+            }
+        }
+        self.jar_sources.clear();
+        self.jar_artifacts.clear();
+        if let Some(scripts) = &mut self.scripts {
+            for id in self
+                .loaded
+                .iter()
+                .filter(|id| self.modules.contains_key(*id))
+            {
+                scripts.unload(id, token.clone())?;
+            }
+        }
+        if let Some(pool) = self.python.take() {
+            pool.shutdown();
+        }
+        self.python_sources.clear();
+        self.proxy.clear();
+        self.apis.clear();
+        self.loaded.clear();
+        self.modules.clear();
+        Ok(())
+    }
+    fn address_history(
+        &self,
+        kind: ui::InputKind,
+    ) -> Result<crate::ui_address_history::AddressHistoryConfig, String> {
+        use crate::ui_address_history::{AddressHistoryConfig, MAX_ADDRESS_HISTORY};
+        let (key, current) = match kind {
+            ui::InputKind::Subscription => (
+                "api_history",
+                self.configuration
+                    .read()
+                    .map_err(|error| error.to_string())?
+                    .and_then(|document| {
+                        document
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default(),
+            ),
+            ui::InputKind::LiveUrl => (
+                "live_api_history",
+                self.configured_live_url()?.unwrap_or_default(),
+            ),
+            _ => return Err("地址历史类型无效".into()),
+        };
+        let values = self
+            .user
+            .setting(key)
+            .map_err(|error| error.to_string())?
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        let values = values.as_array().ok_or("地址历史无效")?;
+        let mut history = Vec::with_capacity(MAX_ADDRESS_HISTORY);
+        for value in values {
+            let Some(value) = value
+                .as_str()
+                .filter(|value| !value.is_empty() && value.len() <= 8192)
+            else {
+                continue;
+            };
+            if !history.iter().any(|old| old == value) {
+                history.push(value.to_owned());
+            }
+            if history.len() == MAX_ADDRESS_HISTORY {
+                break;
+            }
+        }
+        if history.is_empty() {
+            return Err(if kind == ui::InputKind::LiveUrl {
+                "直播历史为空"
+            } else {
+                "历史配置为空"
+            }
+            .into());
+        }
+        let selected = history
+            .iter()
+            .position(|value| value == &current)
+            .unwrap_or(0);
+        Ok(AddressHistoryConfig {
+            kind,
+            values: history,
+            selected,
+        })
+    }
+    fn form_config(
+        &self,
+        kind: crate::ui_form::FormKind,
+        active: usize,
+        value: Option<String>,
+    ) -> Result<crate::ui_form::FormConfig, String> {
+        use crate::ui_form::{FormConfig, FormKind};
+        if active >= kind.fields().len() {
+            return Err("表单字段无效".into());
+        }
+        let mut values = match kind {
+            FormKind::Subscription => vec![
+                self.configuration
+                    .read()
+                    .map_err(|error| error.to_string())?
+                    .and_then(|document| {
+                        document
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default(),
+                self.configured_live_url()?.unwrap_or_default(),
+            ],
+            FormKind::WebDav => {
+                let settings = self
+                    .user
+                    .setting("webdav")
+                    .map_err(|error| error.to_string())?
+                    .unwrap_or_else(|| serde_json::json!({}));
+                if !settings.is_object() {
+                    return Err("WebDAV 设置无效".into());
+                }
+                ["base", "username", "password"]
+                    .into_iter()
+                    .map(|key| {
+                        settings
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned()
+                    })
+                    .collect()
+            }
+        };
+        if let Some(value) = value {
+            values[active] = value;
+        }
+        let config = FormConfig {
+            kind,
+            values,
+            active,
+        };
+        if !config.validate() {
+            return Err("表单内容超过输入预算".into());
+        }
+        Ok(config)
+    }
+    fn save_webdav(
+        &self,
+        base: String,
+        username: String,
+        password: String,
+        token: &CancellationToken,
+    ) -> Result<(), String> {
+        if [&base, &username, &password]
+            .into_iter()
+            .any(|field| field.len() > 8192)
+        {
+            return Err("WebDAV 字段不能超过 8192 字节；草稿已保留".into());
+        }
+        let username = username.trim().to_owned();
+        if username.contains(':') {
+            return Err("WebDAV Basic 用户名不能含冒号".into());
+        }
+        let base = crate::webdav::WebDavClient::normalize_address(&base)
+            .map_err(|_| "WebDAV 地址无效；草稿已保留")?;
+        if base.len() > 8192 {
+            return Err("WebDAV 地址超过保存预算；草稿已保留".into());
+        }
+        let mut settings = self
+            .user
+            .setting("webdav")
+            .map_err(|error| error.to_string())?
+            .unwrap_or_else(|| serde_json::json!({}));
+        let fields = settings.as_object_mut().ok_or("WebDAV 设置无效")?;
+        fields.insert("base".into(), Value::String(base));
+        fields.insert("username".into(), Value::String(username));
+        fields.insert("password".into(), Value::String(password));
+        // New manual credentials must not be shadowed by a previous header.
+        fields.remove("authorization");
+        if token.is_cancelled() {
+            return Err("请求已取消".into());
+        }
+        self.user
+            .set_setting("webdav", settings)
+            .map_err(|error| error.to_string())
+    }
     fn sources(&self) -> Result<Vec<Item>, String> {
         let mut items = vec![item(
             "添加 / 切换订阅",
-            "输入订阅 URL",
-            ui::Action::Edit(ui::InputKind::Subscription),
+            "设置点播与直播地址",
+            ui::Action::LoadForm {
+                kind: crate::ui_form::FormKind::Subscription,
+                active: 0,
+                value: None,
+            },
         )];
+        items.push(item(
+            "历史配置列表",
+            "选择或删除历史地址",
+            ui::Action::AddressHistory(ui::InputKind::Subscription),
+        ));
         if let Some(subscription) = &self.subscription {
             items.extend(subscription.sources().map(|source| {
                 item(
@@ -1149,10 +1652,25 @@ impl Backend {
         if keyword.is_empty() || keyword.len() > 512 {
             return Err("搜索关键词无效".into());
         }
+        if let Some(keyword) = normalize_search_history(&keyword) {
+            self.remember_history("search_history", &keyword, 15)?;
+        }
         let subscription = Arc::clone(self.subscription.as_ref().ok_or("请先设置订阅")?);
+        let source_filter = self
+            .user
+            .setting("search_sources")
+            .map_err(|error| error.to_string())?;
         let ids = subscription
             .sources()
             .filter(|source| source.searchable())
+            .filter(|source| {
+                source_filter
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .and_then(|fields| fields.get(source.key()))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+            })
             .map(|source| source.key().to_string())
             .collect::<Vec<_>>();
         let mut combined = Vec::new();
@@ -1435,7 +1953,10 @@ impl Backend {
         })
     }
 
-    fn dav(&self) -> Result<(crate::webdav::WebDavClient, Option<String>), String> {
+    fn dav(
+        &self,
+        token: &CancellationToken,
+    ) -> Result<(crate::webdav::WebDavClient, Option<String>), String> {
         let settings = self
             .user
             .setting("webdav")
@@ -1445,37 +1966,14 @@ impl Backend {
             .get("base")
             .and_then(Value::as_str)
             .ok_or("WebDAV 地址无效")?;
-        let authorization =
-            if let Some(auth) = settings.get("authorization").and_then(Value::as_str) {
-                Some(auth.to_string())
-            } else if let Some(user) = settings
-                .get("username")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-            {
-                if user.contains(':') {
-                    return Err("WebDAV Basic 用户名不能含冒号".into());
-                }
-                let password = settings
-                    .get("password")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let token = CancellationToken::new();
-                let context = tvbox_compat::crypto::CryptoContext::new(&token);
-                Some(format!(
-                    "Basic {}",
-                    tvbox_compat::crypto::encode_base64(
-                        format!("{user}:{password}").as_bytes(),
-                        &context
-                    )
-                    .map_err(|error| error.to_string())?
-                ))
-            } else {
-                None
-            };
+        let authorization = dav_authorization(&settings, token)?;
         Ok((
-            crate::webdav::WebDavClient::new(base, authorization.clone())
-                .map_err(|error| error.to_string())?,
+            crate::webdav::WebDavClient::with_transport(
+                base,
+                authorization.clone(),
+                self.http.clone(),
+            )
+            .map_err(|error| error.to_string())?,
             authorization,
         ))
     }
@@ -1495,9 +1993,181 @@ impl Backend {
         let items;
         let mut message = String::new();
         match command {
+            Command::AddressHistory { kind } => {
+                let config = self.address_history(kind)?;
+                if token.is_cancelled() {
+                    return Err("请求已取消".into());
+                }
+                return Ok(Event::AddressHistory { generation, config });
+            }
+            Command::RemoveAddressHistory {
+                kind,
+                value,
+                protected,
+            } => {
+                let mut config = self.address_history(kind)?;
+                if value.len() > 8192
+                    || protected.len() > 8192
+                    || value == protected
+                    || config.values[config.selected] == value
+                {
+                    return Err("当前选中的地址不能删除".into());
+                }
+                let index = config
+                    .values
+                    .iter()
+                    .position(|entry| entry == &value)
+                    .ok_or("地址历史已变化")?;
+                config.values.remove(index);
+                if index < config.selected {
+                    config.selected -= 1;
+                }
+                let key = if kind == ui::InputKind::Subscription {
+                    "api_history"
+                } else {
+                    "live_api_history"
+                };
+                if token.is_cancelled() {
+                    return Err("请求已取消".into());
+                }
+                self.user
+                    .set_setting(key, serde_json::json!(config.values))
+                    .map_err(|error| error.to_string())?;
+                return Ok(Event::AddressHistory { generation, config });
+            }
+            Command::ApplyLiveHistory(value) => {
+                let config = self.address_history(ui::InputKind::LiveUrl)?;
+                if !config.values.contains(&value)
+                    || tvbox_network::ValidatedUrl::new(&value).is_err()
+                {
+                    return Err("直播历史地址无效".into());
+                }
+                if token.is_cancelled() {
+                    return Err("请求已取消".into());
+                }
+                // Explicit history selection updates both aliases, without
+                // launching playback or changing history order.
+                self.user
+                    .set_settings(vec![
+                        ("live_url".into(), Value::String(value.clone())),
+                        ("live_api_url".into(), Value::String(value.clone())),
+                    ])
+                    .map_err(|error| error.to_string())?;
+                return Ok(Event::LiveHistoryApplied { generation, value });
+            }
+            Command::Form {
+                kind,
+                active,
+                value,
+            } => {
+                let config = self.form_config(kind, active, value)?;
+                if token.is_cancelled() {
+                    return Err("请求已取消".into());
+                }
+                return Ok(Event::Form { generation, config });
+            }
+            Command::WebDavConfigure {
+                base,
+                username,
+                password,
+            } => {
+                self.save_webdav(base, username, password, token)?;
+                return Ok(Event::WebDavSaved { generation });
+            }
+            Command::Startup => {
+                let default_live = self
+                    .user
+                    .setting("DEFAULT_LOAD_LIVE")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                let configured_live = self.configured_live_url()?.is_some()
+                    || self
+                        .subscription
+                        .as_ref()
+                        .and_then(|subscription| subscription.live_config())
+                        .is_some();
+                if default_live && configured_live {
+                    return self.run(generation, Command::Live, token);
+                }
+                let selected = self
+                    .user
+                    .active_source()
+                    .map_err(|e| e.to_string())?
+                    .filter(|id| {
+                        self.subscription
+                            .as_ref()
+                            .is_some_and(|s| s.source(id).is_some())
+                    })
+                    .or_else(|| {
+                        self.subscription
+                            .as_ref()
+                            .and_then(|s| s.sources().next().map(|s| s.key().to_owned()))
+                    });
+                if let Some(source) = selected {
+                    return self.run(generation, Command::Home { source }, token);
+                }
+                return Ok(Event::Home {
+                    generation,
+                    data: ui::HomeData {
+                        source: String::new(),
+                        name: "影视仓".into(),
+                        categories: Vec::new(),
+                        recommendations: Vec::new(),
+                    },
+                    message: "请点击左上角来源名称，设置订阅与首页来源".into(),
+                });
+            }
+            Command::SearchSources => {
+                let subscription = self.subscription.as_ref().ok_or("请先设置订阅")?;
+                let selected = self
+                    .user
+                    .setting("search_sources")
+                    .map_err(|e| e.to_string())?;
+                items = subscription
+                    .sources()
+                    .filter(|source| source.searchable())
+                    .map(|source| {
+                        let checked = selected
+                            .as_ref()
+                            .and_then(Value::as_object)
+                            .and_then(|fields| fields.get(source.key()))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        item(
+                            format!("{} {}", if checked { "✓" } else { "□" }, source.name()),
+                            "",
+                            ui::Action::ToggleSearchSource(source.key().into()),
+                        )
+                    })
+                    .collect();
+                page = Page::SearchSources;
+                title = "指定搜索源".into();
+            }
+            Command::ToggleSearchSource(source) => {
+                if !self
+                    .subscription
+                    .as_ref()
+                    .is_some_and(|s| s.source(&source).is_some())
+                {
+                    return Err("搜索来源不存在".into());
+                }
+                let mut selected = self
+                    .user
+                    .setting("search_sources")
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let fields = selected.as_object_mut().ok_or("搜索源设置无效")?;
+                let old = fields.get(&source).and_then(Value::as_bool).unwrap_or(true);
+                fields.insert(source, Value::Bool(!old));
+                self.user
+                    .set_setting("search_sources", selected)
+                    .map_err(|e| e.to_string())?;
+                return self.run(generation, Command::SearchSources, token);
+            }
             Command::Subtitle { url, headers } => {
                 let format = crate::subtitle::Format::infer(&url)
-                    .ok_or("字幕扩展名不支持，请选择 SRT/VTT/ASS/SSA/SUP")?;
+                    .ok_or("字幕扩展名不支持，请选择 SRT/VTT/ASS/SSA/SUP/TTML/SCC/STL")?;
                 let mut request = Request::builder(&url)
                     .map_err(|error| error.to_string())?
                     .max_response_body_bytes(tvbox_subtitle::MAX_INPUT_BYTES)
@@ -1533,19 +2203,65 @@ impl Backend {
                 )?);
                 return Ok(Event::Subtitle { generation, track });
             }
+            Command::Configure {
+                subscription_url,
+                live_url,
+            } => {
+                if subscription_url.is_none() && live_url.is_none() {
+                    return Err("没有配置变更".into());
+                }
+                for value in [&subscription_url, &live_url].into_iter().flatten() {
+                    let value = value.trim();
+                    if value.len() > 8192
+                        || (!value.is_empty() && tvbox_network::ValidatedUrl::new(value).is_err())
+                    {
+                        return Err("配置地址无效".into());
+                    }
+                }
+                // The legacy endpoint changes these independently. Keep the
+                // live change even if fetching a subscription later fails; one
+                // job/generation owns both changes and reports partial failure.
+                let live_changed = live_url.is_some();
+                if let Some(url) = live_url {
+                    self.save_live_url(url.trim())?;
+                }
+                let result = match subscription_url {
+                    Some(url) => self.run(generation, Command::Subscription { url }, token),
+                    None => self.run(generation, Command::Settings, token),
+                };
+                match result {
+                    Ok(mut event) => {
+                        if live_changed {
+                            if let Event::Items { message, .. } = &mut event {
+                                let prefix = "直播地址已保存";
+                                *message = if message.is_empty() {
+                                    prefix.into()
+                                } else {
+                                    format!("{prefix}；{message}")
+                                };
+                            }
+                        }
+                        return Ok(event);
+                    }
+                    Err(error) if live_changed => {
+                        return Err(format!("直播地址已保存；订阅未应用: {error}"));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             Command::LiveUrl(url) => {
-                self.user
-                    .set_setting("live_url", Value::String(url))
-                    .map_err(|error| error.to_string())?;
+                let url = url.trim().to_owned();
+                if url.len() > 8192
+                    || (!url.is_empty() && tvbox_network::ValidatedUrl::new(&url).is_err())
+                {
+                    return Err("直播 URL 无效".into());
+                }
+                self.save_live_url(&url)?;
                 return self.run(generation, Command::Live, token);
             }
             Command::Live => {
                 let subscription = self.subscription.as_ref().cloned();
-                let override_url = self
-                    .user
-                    .setting("live_url")
-                    .map_err(|error| error.to_string())?
-                    .and_then(|value| value.as_str().map(str::to_string));
+                let override_url = self.configured_live_url()?;
                 let external =
                     override_url.map(|url| serde_json::json!([{"name":"自定义直播","url":url}]));
                 let lives = external
@@ -1607,26 +2323,33 @@ impl Backend {
                         return Err("直播频道数量超过上限".into());
                     }
                 }
-                items = channels
-                    .into_iter()
-                    .map(|channel| {
-                        item(
-                            channel.name.clone(),
-                            channel.group,
-                            ui::Action::Play {
-                                source: "__live".into(),
-                                flag: "live".into(),
-                                id: channel.urls[0].clone(),
-                                video_id: channel.name.clone(),
-                                title: Arc::from("直播"),
-                            },
-                        )
-                    })
-                    .collect();
+                items = ui::live_items(channels);
                 page = Page::Live;
                 title = "直播频道".into();
             }
             Command::Subscription { url } => {
+                let url = url.trim().to_owned();
+                if url.len() > 8192
+                    || (!url.is_empty() && tvbox_network::ValidatedUrl::new(&url).is_err())
+                {
+                    return Err("订阅 URL 无效".into());
+                }
+                if url.is_empty() {
+                    self.reset_sources(token)?;
+                    self.configuration
+                        .write(&serde_json::json!({"url":""}))
+                        .map_err(|error| error.to_string())?;
+                    self.subscription = None;
+                    return Ok(Event::Items {
+                        generation,
+                        page: Page::Sources,
+                        source: None,
+                        title: "订阅与来源".into(),
+                        items: self.sources()?,
+                        message: "订阅地址已清除，历史与收藏未删除".into(),
+                    });
+                }
+                self.remember_history("api_history", &url, 30)?;
                 let request = Request::builder(&url)
                     .map_err(|error| error.to_string())?
                     .max_response_body_bytes(tvbox_config::MAX_DOCUMENT)
@@ -1644,34 +2367,11 @@ impl Backend {
                 if token.is_cancelled() {
                     return Err("请求已取消".into());
                 }
+                self.reset_sources(token)?;
                 self.configuration
                     .write(&serde_json::json!({"url":url,"subscription":subscription.document()}))
                     .map_err(|error| error.to_string())?;
-                if let Some(pool) = &self.jars {
-                    for binding in self.jar_sources.values() {
-                        let _ = pool.submit(binding.clone(), pool.generation(), JarCall::Destroy);
-                    }
-                }
-                self.jar_sources.clear();
-                self.jar_artifacts.clear();
-                if let Some(scripts) = &mut self.scripts {
-                    for id in self
-                        .loaded
-                        .iter()
-                        .filter(|id| self.modules.contains_key(*id))
-                    {
-                        scripts.unload(id, token.clone())?;
-                    }
-                }
-                if let Some(pool) = self.python.take() {
-                    pool.shutdown();
-                }
-                self.python_sources.clear();
-                self.proxy.clear();
                 self.subscription = Some(Arc::new(subscription));
-                self.apis.clear();
-                self.loaded.clear();
-                self.modules.clear();
                 page = Page::Sources;
                 title = "订阅与来源".into();
                 items = self.sources()?;
@@ -1689,10 +2389,35 @@ impl Backend {
                     .activate_source(&id)
                     .map_err(|error| error.to_string())?;
                 let result = self.fetch(&id, ApiOperation::Home, token)?;
-                page = Page::Catalog;
-                title = "分类与推荐".into();
-                items = ui::category_items(&id, &result);
-                source = Some(id);
+                let categories = ui::category_items(&id, &result);
+                let name = self
+                    .subscription
+                    .as_ref()
+                    .and_then(|s| s.source(&id))
+                    .map(|s| s.name().to_owned())
+                    .unwrap_or_else(|| id.clone());
+                let mut recommendations = ui::catalog_items(&id, &result);
+                if recommendations.is_empty() && !token.is_cancelled() {
+                    match self.fetch(&id, ApiOperation::HomeVideos, token) {
+                        Ok(result) => recommendations = ui::catalog_items(&id, &result),
+                        Err(error) => {
+                            message = format!(
+                                "推荐暂不可用: {}",
+                                error.chars().take(256).collect::<String>()
+                            )
+                        }
+                    }
+                }
+                return Ok(Event::Home {
+                    generation,
+                    data: ui::HomeData {
+                        source: id,
+                        name,
+                        categories,
+                        recommendations,
+                    },
+                    message,
+                });
             }
             Command::Catalog {
                 source: id,
@@ -1718,10 +2443,19 @@ impl Backend {
                 id: video,
             } => {
                 let result = self.fetch(&id, ApiOperation::Detail { ids: vec![video] }, token)?;
-                page = Page::Detail;
-                title = "播放列表".into();
-                items = ui::episode_items(&id, &result);
-                source = Some(id);
+                let name = self
+                    .subscription
+                    .as_ref()
+                    .and_then(|s| s.source(&id))
+                    .map(|s| s.name().to_owned())
+                    .unwrap_or_else(|| id.clone());
+                let mut model = ui::DetailModel::from_document(&id, &name, &result)?;
+                model.header.favorited = self
+                    .user
+                    .favorite(&id, &model.id)
+                    .map_err(|e| e.to_string())?
+                    .is_some();
+                return Ok(Event::Detail { generation, model });
             }
             Command::SearchAll { keyword } => return self.search_all(generation, keyword, token),
             Command::Search {
@@ -1784,7 +2518,7 @@ impl Backend {
             }
             Command::History(record) => {
                 self.user
-                    .record_history(record)
+                    .record_history_with_limit(record, self.history_limit()?)
                     .map_err(|error| error.to_string())?;
                 return Ok(Event::Notice {
                     generation,
@@ -1801,14 +2535,18 @@ impl Backend {
                 items = records
                     .into_iter()
                     .map(|record| {
-                        item(
+                        let mut entry = item(
                             record.title,
                             format!("{} ms", record.position_ms),
                             ui::Action::Detail {
                                 source: record.source,
                                 id: record.id,
                             },
-                        )
+                        );
+                        entry.card.style = crate::ui_scene::CardStyle::Poster;
+                        entry.card.poster_url =
+                            (!record.poster.is_empty()).then_some(record.poster);
+                        entry
                     })
                     .collect();
                 page = if favorites {
@@ -1819,9 +2557,16 @@ impl Backend {
                 title = if favorites { "收藏" } else { "观看历史" }.into();
             }
             Command::Setting { key, value } => {
-                self.user
-                    .set_setting(&key, value)
-                    .map_err(|error| error.to_string())?;
+                if key == "history_num" {
+                    let index = value.as_u64().ok_or("历史保留设置无效")?;
+                    self.user
+                        .set_history_retention(index)
+                        .map_err(|error| error.to_string())?;
+                } else {
+                    self.user
+                        .set_setting(&key, value)
+                        .map_err(|error| error.to_string())?;
+                }
                 return self.run(generation, Command::Settings, token);
             }
             Command::Settings => {
@@ -1833,43 +2578,110 @@ impl Backend {
                     .map_err(|error| error.to_string())?
                     .and_then(|value| value.as_bool())
                     .unwrap_or(true);
-                items = vec![
-                    item(
-                        "立体声下混",
-                        if enabled { "开启" } else { "关闭" },
-                        ui::Action::Setting {
-                            key: "downmix".into(),
-                            value: Value::Bool(!enabled),
-                        },
-                    ),
-                    item("来源列表", "更换订阅来源", ui::Action::Open(Page::Sources)),
-                    item(
-                        "订阅 URL",
-                        "添加或切换订阅",
-                        ui::Action::Edit(ui::InputKind::Subscription),
-                    ),
-                    item(
-                        "WebDAV 地址",
-                        "设置挂载地址",
-                        ui::Action::Edit(ui::InputKind::WebDavBase),
-                    ),
-                    item(
-                        "WebDAV 用户名",
-                        "设置用户名",
-                        ui::Action::Edit(ui::InputKind::WebDavUser),
-                    ),
-                    item(
-                        "WebDAV 密码",
-                        "设置密码",
-                        ui::Action::Edit(ui::InputKind::WebDavPassword),
-                    ),
-                ];
+                let history_index = self
+                    .user
+                    .setting("history_num")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_u64())
+                    .filter(|value| *value <= 2)
+                    .unwrap_or(0);
+                let history_label = match history_index {
+                    1 => "50 条",
+                    2 => "100 条",
+                    _ => "30 条",
+                };
+                let default_live = self
+                    .user
+                    .setting("DEFAULT_LOAD_LIVE")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                let live_url = self.configured_live_url()?;
+                let live_summary = live_url
+                    .as_deref()
+                    .map(|value| value.chars().take(160).collect::<String>())
+                    .unwrap_or_else(|| "未配置".into());
+                items = {
+                    let items = vec![
+                        item(
+                            "立体声下混",
+                            if enabled { "开启" } else { "关闭" },
+                            ui::Action::Setting {
+                                key: "downmix".into(),
+                                value: Value::Bool(!enabled),
+                            },
+                        ),
+                        item(
+                            "历史保留",
+                            history_label,
+                            ui::Action::Setting {
+                                key: "history_num".into(),
+                                value: Value::from((history_index + 1) % 3),
+                            },
+                        ),
+                        item("来源列表", "更换订阅来源", ui::Action::Open(Page::Sources)),
+                        item(
+                            "订阅 URL",
+                            "添加或切换订阅",
+                            ui::Action::LoadForm {
+                                kind: crate::ui_form::FormKind::Subscription,
+                                active: 0,
+                                value: None,
+                            },
+                        ),
+                        item(
+                            "历史配置列表",
+                            "选择或删除历史地址",
+                            ui::Action::AddressHistory(ui::InputKind::Subscription),
+                        ),
+                        item(
+                            "直播 URL",
+                            live_summary,
+                            ui::Action::LoadForm {
+                                kind: crate::ui_form::FormKind::Subscription,
+                                active: 1,
+                                value: None,
+                            },
+                        ),
+                        item(
+                            "下次启动页面",
+                            if default_live { "直播" } else { "点播" },
+                            ui::Action::Setting {
+                                key: "DEFAULT_LOAD_LIVE".into(),
+                                value: Value::Bool(!default_live),
+                            },
+                        ),
+                        item(
+                            "WebDAV 设置",
+                            "地址、用户名与密码统一保存",
+                            ui::Action::LoadForm {
+                                kind: crate::ui_form::FormKind::WebDav,
+                                active: 0,
+                                value: None,
+                            },
+                        ),
+                    ];
+                    items
+                };
             }
             Command::WebDavSetting { field, value } => {
                 if !matches!(field.as_str(), "base" | "username" | "password") || value.len() > 8192
                 {
                     return Err("WebDAV 设置无效".into());
                 }
+                let value = match field.as_str() {
+                    "base" => crate::webdav::WebDavClient::normalize_address(&value)
+                        .map_err(|error| error.to_string())?,
+                    "username" => {
+                        let value = value.trim().to_owned();
+                        if value.contains(':') {
+                            return Err("WebDAV Basic 用户名不能含冒号".into());
+                        }
+                        value
+                    }
+                    "password" => value,
+                    _ => unreachable!(),
+                };
                 let mut settings = self
                     .user
                     .setting("webdav")
@@ -1887,29 +2699,37 @@ impl Backend {
                     message: "WebDAV 设置已保存".into(),
                 });
             }
-            Command::Favorite { source, id, title } => {
+            Command::Favorite {
+                source,
+                id,
+                title,
+                poster,
+            } => {
                 let updated_at_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
                     .unwrap_or(0);
-                self.user
-                    .add_favorite(tvbox_config::user_state::LibraryRecord {
-                        source,
-                        id,
+                let added = self
+                    .user
+                    .toggle_favorite(tvbox_config::user_state::LibraryRecord {
+                        source: source.clone(),
+                        id: id.clone(),
                         title,
-                        poster: String::new(),
+                        poster,
                         position_ms: 0,
                         duration_ms: 0,
                         updated_at_ms,
                     })
                     .map_err(|error| error.to_string())?;
-                return Ok(Event::Notice {
+                return Ok(Event::Favorite {
                     generation,
-                    message: "已加入收藏".into(),
+                    source,
+                    id,
+                    added,
                 });
             }
             Command::DavMedia { url, title } => {
-                let (client, authorization) = self.dav()?;
+                let (client, authorization) = self.dav(token)?;
                 let target = client.resolve(&url).map_err(|error| error.to_string())?;
                 let mut headers = serde_json::Map::new();
                 if let Some(authorization) = authorization {
@@ -1921,78 +2741,11 @@ impl Backend {
                     result: serde_json::json!({"url":target.as_str(),"title":title,"headers":headers,"parse":0}),
                 });
             }
-            Command::WebDav { directory } => {
-                let settings = self
-                    .user
-                    .setting("webdav")
-                    .map_err(|error| error.to_string())?
-                    .ok_or("请先配置 WebDAV 地址及授权")?;
-                let base = settings
-                    .get("base")
-                    .and_then(Value::as_str)
-                    .ok_or("WebDAV 地址无效")?;
-                let authorization =
-                    if let Some(auth) = settings.get("authorization").and_then(Value::as_str) {
-                        Some(auth.to_string())
-                    } else if let Some(user) = settings
-                        .get("username")
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty())
-                    {
-                        let password = settings
-                            .get("password")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let control = tvbox_compat::crypto::CryptoContext::new(token);
-                        Some(format!(
-                            "Basic {}",
-                            tvbox_compat::crypto::encode_base64(
-                                format!("{user}:{password}").as_bytes(),
-                                &control
-                            )
-                            .map_err(|error| error.to_string())?
-                        ))
-                    } else {
-                        None
-                    };
-                let client = crate::webdav::WebDavClient::new(base, authorization)
-                    .map_err(|error| error.to_string())?;
-                let entries = client
-                    .list(
-                        if directory.is_empty() {
-                            base
-                        } else {
-                            &directory
-                        },
-                        network_token(token),
-                    )
-                    .map_err(|error| error.to_string())?;
-                items = entries
-                    .into_iter()
-                    .map(|entry| {
-                        item(
-                            entry.name.clone(),
-                            if entry.directory {
-                                "目录".into()
-                            } else {
-                                entry
-                                    .size
-                                    .map(|size| format!("{size} bytes"))
-                                    .unwrap_or_default()
-                            },
-                            if entry.directory {
-                                ui::Action::BrowseDav(entry.url.to_string())
-                            } else {
-                                ui::Action::DavMedia {
-                                    url: entry.url.to_string(),
-                                    title: entry.name.clone(),
-                                }
-                            },
-                        )
-                    })
-                    .collect();
-                page = Page::WebDav;
-                title = "WebDAV".into();
+            Command::WebDav { directory, mode } => {
+                return self.load_dav(generation, directory, mode, token);
+            }
+            Command::DavSelect { listing, index } => {
+                return self.select_dav(generation, listing, index, token);
             }
         }
         Ok(Event::Items {
@@ -2005,3 +2758,10 @@ impl Backend {
         })
     }
 }
+
+#[path = "runtime_webdav.rs"]
+mod webdav_browser;
+
+#[cfg(test)]
+#[path = "runtime_tests.rs"]
+mod tests;

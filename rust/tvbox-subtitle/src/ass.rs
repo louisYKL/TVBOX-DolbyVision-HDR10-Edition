@@ -12,6 +12,11 @@ pub const MAX_RUNS: usize = 131_072;
 pub const MAX_TRACK_BYTES: usize = 48 * 1024 * 1024;
 const MAX_FIELDS: usize = 64;
 
+// TTML and broadcast formats feed structured cues into the same indexed render
+// owner. They do not serialize text into ASS overrides or reparse per frame.
+#[path = "styled.rs"]
+pub mod styled;
+
 /// Straight (not premultiplied) RGBA, with opacity rather than ASS transparency.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rgba {

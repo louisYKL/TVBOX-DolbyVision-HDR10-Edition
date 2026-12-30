@@ -111,7 +111,11 @@ impl UserStateStore {
         })
     }
     pub fn set_setting(&self, key: &str, value: Value) -> Result<(), StoreError> {
-        if !valid_key(key) {
+        self.set_settings(vec![(key.to_owned(), value)])
+    }
+    /// Related keys (e.g. Rust and legacy live URL aliases) publish together.
+    pub fn set_settings(&self, values: Vec<(String, Value)>) -> Result<(), StoreError> {
+        if values.iter().any(|(key, _)| !valid_key(key)) {
             return Err(StoreError::InvalidName);
         }
         self.store.update(|document| {
@@ -121,7 +125,7 @@ impl UserStateStore {
             settings
                 .as_object_mut()
                 .ok_or(StoreError::InvalidDocument)?
-                .insert(key.to_string(), value);
+                .extend(values);
             Ok(())
         })
     }
@@ -151,10 +155,24 @@ impl UserStateStore {
         }))
     }
     pub fn history(&self, source: &str, id: &str) -> Result<Option<LibraryRecord>, StoreError> {
+        self.lookup("history", source, id)
+    }
+    pub fn favorite(&self, source: &str, id: &str) -> Result<Option<LibraryRecord>, StoreError> {
+        self.lookup("favorites", source, id)
+    }
+    fn lookup(
+        &self,
+        collection: &str,
+        source: &str,
+        id: &str,
+    ) -> Result<Option<LibraryRecord>, StoreError> {
+        if !valid_key(source) || !valid_key(id) {
+            return Err(StoreError::InvalidName);
+        }
         let Some(document) = self.store.read()? else {
             return Ok(None);
         };
-        let Some(items) = document.get("history") else {
+        let Some(items) = document.get(collection) else {
             return Ok(None);
         };
         let items = items.as_array().ok_or(StoreError::InvalidDocument)?;
@@ -168,16 +186,84 @@ impl UserStateStore {
             .transpose()
     }
     pub fn record_history(&self, record: LibraryRecord) -> Result<(), StoreError> {
-        self.upsert("history", record, true)
+        self.upsert("history", record, true, None)
+    }
+    /// Insert/update and retain the newest entries in a single atomic write.
+    /// A full old history must not prevent recording a new item before trimming.
+    pub fn record_history_with_limit(
+        &self,
+        record: LibraryRecord,
+        limit: usize,
+    ) -> Result<(), StoreError> {
+        if limit == 0 || limit > MAX_LIBRARY_ENTRIES {
+            return Err(StoreError::TooLarge);
+        }
+        self.upsert("history", record, true, Some(limit))
+    }
+    /// The legacy setting is an index into 30/50/100. Changing it immediately
+    /// trims history and saves the setting together, never favorites or drafts.
+    pub fn set_history_retention(&self, index: u64) -> Result<(), StoreError> {
+        let limit = match index {
+            0 => 30,
+            1 => 50,
+            2 => 100,
+            _ => return Err(StoreError::InvalidDocument),
+        };
+        self.store.update(|document| {
+            let root = root(document)?;
+            let settings = root
+                .entry("settings".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            settings
+                .as_object_mut()
+                .ok_or(StoreError::InvalidDocument)?
+                .insert("history_num".into(), Value::from(index));
+            entries(root, "history")?.truncate(limit);
+            Ok(())
+        })
+    }
+    pub fn trim_history(&self, limit: usize) -> Result<(), StoreError> {
+        if limit == 0 || limit > MAX_LIBRARY_ENTRIES {
+            return Err(StoreError::TooLarge);
+        }
+        self.store.update(|document| {
+            let array = entries(root(document)?, "history")?;
+            array.truncate(limit);
+            Ok(())
+        })
     }
     pub fn add_favorite(&self, record: LibraryRecord) -> Result<(), StoreError> {
-        self.upsert("favorites", record, false)
+        self.upsert("favorites", record, false, None)
+    }
+    /// One atomic update: membership is keyed by both source and video ID, not
+    /// by a paginated screen. Returns the resulting membership.
+    pub fn toggle_favorite(&self, record: LibraryRecord) -> Result<bool, StoreError> {
+        record.validate()?;
+        let mut added = false;
+        self.store.update(|document| {
+            let array = entries(root(document)?, "favorites")?;
+            if let Some(index) = array.iter().position(|item| {
+                item["source"].as_str() == Some(&record.source)
+                    && item["id"].as_str() == Some(&record.id)
+            }) {
+                array.remove(index);
+            } else {
+                if array.len() == MAX_LIBRARY_ENTRIES {
+                    return Err(StoreError::TooLarge);
+                }
+                array.push(Value::Object(record.fields()));
+                added = true;
+            }
+            Ok(())
+        })?;
+        Ok(added)
     }
     fn upsert(
         &self,
         collection: &str,
         record: LibraryRecord,
         most_recent_first: bool,
+        limit: Option<usize>,
     ) -> Result<(), StoreError> {
         record.validate()?;
         self.store.update(|document| {
@@ -186,7 +272,7 @@ impl UserStateStore {
                 item["source"].as_str() == Some(&record.source)
                     && item["id"].as_str() == Some(&record.id)
             });
-            if index.is_none() && array.len() >= MAX_LIBRARY_ENTRIES {
+            if index.is_none() && array.len() >= MAX_LIBRARY_ENTRIES && limit.is_none() {
                 return Err(StoreError::TooLarge);
             }
             let mut fields = match index {
@@ -204,6 +290,9 @@ impl UserStateStore {
                 array.insert(0, value);
             } else {
                 array.insert(index.unwrap_or(array.len()), value);
+            }
+            if let Some(limit) = limit {
+                array.truncate(limit);
             }
             Ok(())
         })
@@ -299,6 +388,24 @@ mod tests {
         }
     }
     #[test]
+    fn favorite_lookup_and_toggle_work_beyond_the_first_page() {
+        let directory = directory();
+        let state = UserStateStore::open(&directory).unwrap();
+        for index in 0..105 {
+            state
+                .add_favorite(record("one", &index.to_string(), 0))
+                .unwrap();
+        }
+        assert!(state.favorite("one", "104").unwrap().is_some());
+        assert!(!state.toggle_favorite(record("one", "104", 0)).unwrap());
+        assert!(state.favorite("one", "104").unwrap().is_none());
+        assert!(state.toggle_favorite(record("two", "104", 0)).unwrap());
+        assert!(state.favorite("two", "104").unwrap().is_some());
+        assert!(state.favorite("one", "104").unwrap().is_none());
+        assert!(state.favorites_page(0, 4096).is_err()); // do not misuse the page limit
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
     fn history_favorites_and_settings_round_trip_without_cross_source_collisions() {
         let directory = directory();
         let state = UserStateStore::open(&directory).unwrap();
@@ -321,6 +428,79 @@ mod tests {
         let reopened = UserStateStore::open(&directory).unwrap();
         assert_eq!(reopened.active_source().unwrap(), Some("two".into()));
         assert_eq!(reopened.setting("audio").unwrap().unwrap()["offset"], -250);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn bounded_history_updates_and_retention_settings_are_atomic() {
+        let directory = directory();
+        let state = UserStateStore::open(&directory).unwrap();
+        for index in 0..110 {
+            state
+                .record_history_with_limit(record("source", &index.to_string(), index), 100)
+                .unwrap();
+        }
+        assert_eq!(state.history_page(0, 100).unwrap().len(), 100);
+        state
+            .record_history_with_limit(record("source", "50", 999), 100)
+            .unwrap();
+        let history = state.history_page(0, 100).unwrap();
+        assert_eq!(history[0].id, "50");
+        assert_eq!(history[0].position_ms, 999);
+        assert_eq!(history.iter().filter(|entry| entry.id == "50").count(), 1);
+        state.add_favorite(record("source", "favorite", 0)).unwrap();
+        state.set_history_retention(1).unwrap();
+        assert_eq!(state.history_page(0, 100).unwrap().len(), 50);
+        state.set_history_retention(0).unwrap();
+        let reopened = UserStateStore::open(&directory).unwrap();
+        assert_eq!(
+            reopened.setting("history_num").unwrap(),
+            Some(Value::from(0))
+        );
+        assert_eq!(reopened.history_page(0, 100).unwrap().len(), 30);
+        assert_eq!(reopened.history_page(0, 100).unwrap()[0].id, "50");
+        assert!(reopened.favorite("source", "favorite").unwrap().is_some());
+        assert!(reopened.set_history_retention(3).is_err());
+        assert!(reopened
+            .record_history_with_limit(record("source", "bad", 0), 0)
+            .is_err());
+        assert!(reopened.history("source", "bad").unwrap().is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn full_legacy_sized_history_accepts_new_record_before_retention() {
+        let directory = directory();
+        let state = UserStateStore::open(&directory).unwrap();
+        let history = (0..MAX_LIBRARY_ENTRIES)
+            .map(|index| Value::Object(record("source", &index.to_string(), 0).fields()))
+            .collect::<Vec<_>>();
+        state
+            .store
+            .write(&serde_json::json!({"schema_version": 1, "history": history}))
+            .unwrap();
+        state
+            .record_history_with_limit(record("source", "newest", 0), 30)
+            .unwrap();
+        let history = state.history_page(0, 100).unwrap();
+        assert_eq!(history.len(), 30);
+        assert_eq!(history[0].id, "newest");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn history_retention_keeps_newest_records() {
+        let directory = directory();
+        let state = UserStateStore::open(&directory).unwrap();
+        for index in 0..4 {
+            state
+                .record_history(record("source", &index.to_string(), index))
+                .unwrap();
+        }
+        state.trim_history(2).unwrap();
+        let history = state.history_page(0, 100).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].id, "3");
+        assert_eq!(history[1].id, "2");
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

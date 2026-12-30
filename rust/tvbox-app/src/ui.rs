@@ -1,9 +1,20 @@
-//! Rust-owned TV navigation and view data. NativeActivity forwards keys here;
-//! background services return generation-tagged data, never mutate the UI.
-
-use crate::ui_scene::{UiCard, UiScene, MAX_SCENE_ITEMS};
+//! Rust-owned screens, navigation and generation-fenced view data. Screen roles
+//! and input geometry follow the legacy application, not a replacement menu.
+use crate::poster::DecodedPoster;
+use crate::ui_address_history::{
+    AddressHistoryConfig, AddressHistoryState, VISIBLE_ADDRESS_HISTORY,
+};
+use crate::ui_form::{Editor, FormConfig, FormKind, FormState};
+use crate::ui_layout::{UiLayout, UiViewport};
+use crate::ui_scene::{
+    CardStyle, DetailHeader, PlayerHud, SceneKind, UiCard, UiScene, MAX_SCENE_ITEMS,
+};
+use crate::ui_webdav::{DavListing, DavMode, DavState, VISIBLE_DAV_ENTRIES};
 use serde_json::Value;
 use std::sync::Arc;
+
+#[path = "ui_webdav_controller.rs"]
+mod webdav_controller;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -12,49 +23,101 @@ pub enum Page {
     Catalog,
     Detail,
     Search,
+    SearchSources,
     Live,
     History,
     Favorites,
     WebDav,
     Settings,
+    Push,
+    Description,
+    RemoteSearch,
     Player,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InputKind {
     SubtitleUrl,
     Subscription,
+    LiveUrl,
     Search,
     WebDavBase,
     WebDavUser,
     WebDavPassword,
 }
-struct Editor {
-    kind: InputKind,
-    text: String,
-}
 #[derive(Clone, Copy, Debug)]
 pub enum MediaAction {
     Pause,
     Resume,
+    Toggle,
     SeekBy(i64),
+    SeekTo(i64),
     Stop,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum Action {
+    Back,
+    Clear,
+    HomeTab(usize),
+    SelectFlag(usize),
+    ReverseEpisodes,
+    EpisodeRange(usize),
+    Description(String),
+    SearchSources,
+    ToggleSearchSource(String),
+    RemoteSearch,
+    LiveGroup(usize),
+    LiveChannel {
+        channel: Arc<crate::live::Channel>,
+        number: usize,
+    },
     SubtitleUrl(String),
     SubtitleOffset(i64),
     SubtitleOff,
     Media(MediaAction),
     Edit(InputKind),
+    EditText {
+        kind: InputKind,
+        text: String,
+    },
+    LoadForm {
+        kind: FormKind,
+        active: usize,
+        value: Option<String>,
+    },
+    AddressHistory(InputKind),
+    SelectAddressHistory(usize),
+    DeleteAddressHistory(usize),
+    ApplyLiveHistory(String),
+    RemoveAddressHistory {
+        kind: InputKind,
+        value: String,
+        protected: String,
+    },
+    OpenForm(FormConfig),
+    EditFormField(usize),
+    ConfirmFormField(usize),
+    CommitForm,
+    EndFormInput,
+    Configure {
+        subscription_url: Option<String>,
+        live_url: Option<String>,
+    },
+    WebDavConfigure {
+        base: String,
+        username: String,
+        password: String,
+    },
     Type(char),
     Erase,
     Commit,
     Subscription(String),
+    LiveUrl(String),
     WebDavSetting {
         field: String,
         value: String,
     },
     Open(Page),
+    PushClipboard,
     LoadHome(String),
     Category {
         source: String,
@@ -73,6 +136,13 @@ pub enum Action {
         title: Arc<str>,
     },
     BrowseDav(String),
+    SelectDavEntry(usize),
+    DavSelect {
+        listing: Arc<DavListing>,
+        index: usize,
+    },
+    DavRefresh,
+    OpenDavSubtitles(String),
     DavMedia {
         url: String,
         title: String,
@@ -82,6 +152,7 @@ pub enum Action {
         source: String,
         id: String,
         title: String,
+        poster: String,
     },
     Refresh,
     Setting {
@@ -89,18 +160,56 @@ pub enum Action {
         value: Value,
     },
 }
+impl std::fmt::Debug for Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Actions may carry credentials or URL tokens. Never derive Debug for
+        // the entire payload, including when an Item/View is logged later.
+        f.debug_struct("Action")
+            .field("variant", &std::mem::discriminant(self))
+            .finish_non_exhaustive()
+    }
+}
 impl Action {
     pub(crate) fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>().saturating_add(match self {
-            Self::Subscription(value)
-            | Self::Search(value)
-            | Self::LoadHome(value)
-            | Self::BrowseDav(value)
-            | Self::SubtitleUrl(value) => value.capacity(),
-            Self::DavMedia { url, title } => url.capacity() + title.capacity(),
-            Self::WebDavSetting { field, value } => field.capacity() + value.capacity(),
+            Self::Subscription(v)
+            | Self::LiveUrl(v)
+            | Self::Search(v)
+            | Self::LoadHome(v)
+            | Self::BrowseDav(v)
+            | Self::OpenDavSubtitles(v)
+            | Self::SubtitleUrl(v)
+            | Self::Description(v)
+            | Self::ToggleSearchSource(v) => v.capacity(),
+            Self::DavMedia { url, title } => url.capacity().saturating_add(title.capacity()),
+            Self::DavSelect { listing, .. } => listing.retained_bytes(),
+            Self::WebDavSetting { field, value } => {
+                field.capacity().saturating_add(value.capacity())
+            }
+            Self::EditText { text, .. } => text.capacity(),
+            Self::LoadForm { value, .. } => value.as_ref().map_or(0, String::capacity),
+            Self::ApplyLiveHistory(value) => value.capacity(),
+            Self::RemoveAddressHistory {
+                value, protected, ..
+            } => value.capacity().saturating_add(protected.capacity()),
+            Self::OpenForm(config) => config.retained_bytes(),
+            Self::Configure {
+                subscription_url,
+                live_url,
+            } => subscription_url
+                .as_ref()
+                .map_or(0, String::capacity)
+                .saturating_add(live_url.as_ref().map_or(0, String::capacity)),
+            Self::WebDavConfigure {
+                base,
+                username,
+                password,
+            } => base
+                .capacity()
+                .saturating_add(username.capacity())
+                .saturating_add(password.capacity()),
             Self::Category { source, id, .. } | Self::Detail { source, id } => {
-                source.capacity() + id.capacity()
+                source.capacity().saturating_add(id.capacity())
             }
             Self::Play {
                 source,
@@ -108,19 +217,38 @@ impl Action {
                 id,
                 video_id,
                 title,
-            } => {
-                source.capacity()
-                    + flag.capacity()
-                    + id.capacity()
-                    + video_id.capacity()
-                    + title.len()
-            }
-            Self::Favorite { source, id, title } => {
-                source.capacity() + id.capacity() + title.capacity()
-            }
+            } => source
+                .capacity()
+                .saturating_add(flag.capacity())
+                .saturating_add(id.capacity())
+                .saturating_add(video_id.capacity())
+                .saturating_add(title.len()),
+            Self::Favorite {
+                source,
+                id,
+                title,
+                poster,
+            } => source
+                .capacity()
+                .saturating_add(id.capacity())
+                .saturating_add(title.capacity())
+                .saturating_add(poster.capacity()),
             Self::Setting { key, value } => {
                 key.capacity().saturating_add(crate::footprint::json(value))
             }
+            Self::LiveChannel { channel, .. } => channel
+                .name
+                .capacity()
+                .saturating_add(channel.group.capacity())
+                .saturating_add(
+                    channel
+                        .urls
+                        .iter()
+                        .map(String::capacity)
+                        .fold(0usize, usize::saturating_add),
+                )
+                .saturating_add(channel.logo.as_ref().map_or(0, String::capacity))
+                .saturating_add(channel.epg_id.as_ref().map_or(0, String::capacity)),
             _ => 0,
         })
     }
@@ -135,31 +263,250 @@ impl Item {
         std::mem::size_of::<Self>()
             .saturating_add(self.card.title.capacity())
             .saturating_add(self.card.subtitle.capacity())
-            .saturating_add(self.card.badge.as_ref().map(String::capacity).unwrap_or(0))
+            .saturating_add(self.card.badge.as_ref().map_or(0, String::capacity))
+            .saturating_add(self.card.poster_url.as_ref().map_or(0, String::capacity))
+            .saturating_add(self.card.poster.as_ref().map_or(0, |p| p.rgba.len()))
             .saturating_add(self.action.retained_bytes())
     }
 }
+fn item(title: impl Into<String>, style: CardStyle, action: Action) -> Item {
+    Item {
+        card: UiCard::glass(title, "").styled(style),
+        action,
+    }
+}
 #[derive(Clone, Debug)]
+pub struct HomeData {
+    pub source: String,
+    pub name: String,
+    pub categories: Vec<Item>,
+    pub recommendations: Vec<Item>,
+}
+impl HomeData {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.source
+            .capacity()
+            .saturating_add(self.name.capacity())
+            .saturating_add(
+                self.categories
+                    .iter()
+                    .chain(&self.recommendations)
+                    .map(Item::retained_bytes)
+                    .fold(0usize, usize::saturating_add),
+            )
+    }
+}
+#[derive(Clone, Debug)]
+pub struct PlayGroup {
+    pub flag: String,
+    pub episodes: Arc<[Item]>,
+}
+#[derive(Clone, Debug)]
+pub struct DetailModel {
+    pub source: String,
+    pub id: String,
+    pub title: String,
+    pub header: DetailHeader,
+    pub groups: Vec<PlayGroup>,
+}
+impl DetailModel {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.source
+            .capacity()
+            .saturating_add(self.id.capacity())
+            .saturating_add(self.title.capacity())
+            .saturating_add(SceneKind::Detail(Box::new(self.header.clone())).text_bytes())
+            .saturating_add(
+                self.groups
+                    .iter()
+                    .map(|g| {
+                        g.flag.capacity().saturating_add(
+                            g.episodes
+                                .iter()
+                                .map(Item::retained_bytes)
+                                .fold(0usize, usize::saturating_add),
+                        )
+                    })
+                    .fold(0usize, usize::saturating_add),
+            )
+    }
+    pub fn from_document(source: &str, site: &str, document: &Value) -> Result<Self, String> {
+        let video = document
+            .get("list")
+            .and_then(Value::as_array)
+            .and_then(|l| l.first())
+            .ok_or("详情没有影片资料")?;
+        let title = label(video, "vod_name");
+        let id = text(video, "vod_id");
+        let from = text(video, "vod_play_from");
+        let urls = text(video, "vod_play_url");
+        let flags: Vec<_> = from.split("$$$").collect();
+        let mut groups = Vec::new();
+        let mut total = 0usize;
+        for (index, group) in urls.split("$$$").enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            if groups.len() >= 128 {
+                return Err("播放线路超过界面预算".into());
+            }
+            let flag = flags.get(index).copied().unwrap_or("").to_owned();
+            let mut episodes = Vec::new();
+            for (position, line) in group.split('#').filter(|line| !line.is_empty()).enumerate() {
+                total += 1;
+                if total > 4096 {
+                    return Err("选集数量超过界面预算".into());
+                }
+                let (name, url) = line
+                    .split_once('$')
+                    .map(|(n, u)| (n.to_owned(), u))
+                    .unwrap_or_else(|| (format!("第 {} 集", position + 1), line));
+                let mut entry = item(
+                    display(&name),
+                    CardStyle::Episode,
+                    Action::Play {
+                        source: source.into(),
+                        flag: flag.clone(),
+                        id: url.into(),
+                        video_id: id.clone(),
+                        title: Arc::from(title.as_str()),
+                    },
+                );
+                entry.card.enabled = valid_id(url);
+                episodes.push(entry);
+            }
+            groups.push(PlayGroup {
+                flag,
+                episodes: episodes.into(),
+            });
+        }
+        let desc = text(video, "vod_content");
+        let desc = scraper::Html::parse_fragment(&desc)
+            .root_element()
+            .text()
+            .flat_map(str::chars)
+            .take(4096)
+            .collect::<String>();
+        let header = DetailHeader {
+            poster_url: poster_url(video),
+            site: display(site),
+            year: label(video, "vod_year"),
+            area: label(video, "vod_area"),
+            language: label(video, "vod_lang"),
+            genre: label(video, "type_name"),
+            director: label(video, "vod_director"),
+            actor: label(video, "vod_actor"),
+            desc,
+            flags: groups.iter().map(|g| display(&g.flag)).collect(),
+            ..Default::default()
+        };
+        let model = Self {
+            source: source.into(),
+            id,
+            title,
+            header,
+            groups,
+        };
+        if model.retained_bytes() > 8 * 1024 * 1024 {
+            return Err("详情超过界面内存预算".into());
+        }
+        Ok(model)
+    }
+}
+#[derive(Clone)]
 struct View {
     page: Page,
     title: String,
     message: String,
     items: Arc<[Item]>,
     focus: usize,
-    first: usize,
     columns: usize,
+    kind: SceneKind,
+    home: Option<Arc<HomeData>>,
+    detail: Option<Arc<DetailModel>>,
+    live: Option<Arc<[Item]>>,
+    live_index: usize,
+    live_line: usize,
+    address_history: Option<AddressHistoryState>,
+    webdav: Option<DavState>,
+    form: Option<FormState>,
 }
 impl View {
     fn new(page: Page, title: impl Into<String>, items: Vec<Item>) -> Self {
+        let (columns, kind) = match page {
+            Page::Home => (
+                5,
+                SceneKind::Home {
+                    tabs: vec!["我的".into()],
+                    active_tab: 0,
+                    source_name: "影视仓".into(),
+                    clock_text: String::new(),
+                    quick_count: 7,
+                },
+            ),
+            Page::Detail => (6, SceneKind::Detail(Box::default())),
+            Page::Search => (
+                3,
+                SceneKind::Search {
+                    keyword: String::new(),
+                    source_filter: "指定搜索源".into(),
+                    result_start: 42,
+                },
+            ),
+            Page::Settings => (
+                2,
+                SceneKind::Settings {
+                    categories: Vec::new(),
+                    active_category: 0,
+                    server_url: String::new(),
+                },
+            ),
+            Page::Player => (8, SceneKind::Player(Box::default())),
+            Page::WebDav => (1, SceneKind::WebDav(Default::default())),
+            Page::Catalog | Page::History | Page::Favorites => (5, SceneKind::Grid),
+            _ => (4, SceneKind::Grid),
+        };
         Self {
             page,
             title: title.into(),
             message: String::new(),
             items: items.into(),
             focus: 0,
-            first: 0,
-            columns: 4,
+            columns,
+            kind,
+            home: None,
+            detail: None,
+            live: None,
+            live_index: 0,
+            live_line: 0,
+            address_history: None,
+            webdav: None,
+            form: None,
         }
+    }
+    fn retained_bytes(&self) -> usize {
+        self.items
+            .iter()
+            .map(Item::retained_bytes)
+            .fold(0usize, usize::saturating_add)
+            .saturating_add(self.kind.text_bytes())
+            .saturating_add(self.kind.image_bytes())
+            .saturating_add(self.title.capacity())
+            .saturating_add(self.message.capacity())
+            .saturating_add(
+                self.address_history
+                    .as_ref()
+                    .map_or(0, |history| history.config.retained_bytes()),
+            )
+            .saturating_add(self.webdav.as_ref().map_or(0, DavState::retained_bytes))
+            .saturating_add(self.form.as_ref().map_or(0, FormState::retained_bytes))
+            .saturating_add(self.home.as_ref().map_or(0, |h| h.retained_bytes()))
+            .saturating_add(self.detail.as_ref().map_or(0, |d| d.retained_bytes()))
+            .saturating_add(self.live.as_ref().map_or(0, |l| {
+                l.iter()
+                    .map(Item::retained_bytes)
+                    .fold(0usize, usize::saturating_add)
+            }))
     }
 }
 pub struct UiController {
@@ -168,6 +515,7 @@ pub struct UiController {
     generation: u64,
     busy: bool,
     editor: Option<Editor>,
+    pressed: Option<(u64, usize)>,
 }
 impl Default for UiController {
     fn default() -> Self {
@@ -176,152 +524,963 @@ impl Default for UiController {
 }
 impl UiController {
     pub fn new() -> Self {
-        let menu = [
-            ("订阅与来源", Page::Sources),
-            ("影视目录", Page::Catalog),
-            ("搜索", Page::Search),
-            ("直播", Page::Live),
-            ("观看历史", Page::History),
-            ("收藏", Page::Favorites),
-            ("WebDAV", Page::WebDav),
-            ("设置", Page::Settings),
-        ];
-        let items = menu
-            .into_iter()
-            .map(|(title, page)| Item {
-                card: UiCard {
-                    title: title.into(),
-                    subtitle: String::new(),
-                    badge: None,
-                    enabled: true,
-                },
-                action: Action::Open(page),
-            })
-            .collect();
+        let mut current = View::new(Page::Home, "影视仓", Vec::new());
+        current.items = home_items(None, 0, &[]).into();
+        current.focus = 2; // first quick action, after header + 我的 tab
         Self {
-            current: View::new(Page::Home, "TVBox", items),
+            current,
             back: Vec::new(),
             generation: 1,
             busy: false,
             editor: None,
+            pressed: None,
         }
     }
-    pub fn player_status(&mut self, message: String) {
-        if self.current.page == Page::Player {
-            self.current.message = message;
-        }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn page(&self) -> &Page {
+        &self.current.page
     }
     pub fn has_back(&self) -> bool {
         !self.back.is_empty()
+    }
+    pub fn editing(&self) -> bool {
+        self.editor.is_some() || self.current.form.as_ref().is_some_and(|form| form.editing)
+    }
+    fn advance(&mut self) {
+        self.clear_press();
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("UI generation exhausted");
+        self.busy = false;
+    }
+    pub fn open(&mut self, page: Page, title: impl Into<String>, items: Vec<Item>) -> u64 {
+        while !self.back.is_empty()
+            && (self.back.len() >= 16
+                || self
+                    .back
+                    .iter()
+                    .map(View::retained_bytes)
+                    .fold(self.current.retained_bytes(), usize::saturating_add)
+                    > 8 * 1024 * 1024)
+        {
+            self.back.remove(0);
+        }
+        self.editor = None;
+        self.back.push(self.current.clone());
+        self.current = View::new(page, title, items);
+        self.advance();
+        self.generation
+    }
+    pub fn return_home(&mut self) {
+        if self.current.page == Page::Home {
+            return;
+        }
+        if let Some(index) = self.back.iter().rposition(|v| v.page == Page::Home) {
+            self.current = self.back[index].clone();
+            self.back.truncate(index);
+            self.editor = None;
+            self.advance();
+        } else {
+            self.open(Page::Home, "影视仓", home_items(None, 0, &[]));
+        }
+    }
+    pub fn pending(&mut self, message: impl Into<String>) -> u64 {
+        self.sync_webdav_focus();
+        self.advance();
+        self.busy = true;
+        self.current.message = bounded_message(message.into());
+        if self.current.form.is_some() {
+            self.rebuild_form();
+        }
+        if self.current.address_history.is_some() {
+            self.rebuild_address_history();
+        }
+        if self.current.webdav.is_some() {
+            self.rebuild_webdav();
+        }
+        self.generation
+    }
+    pub fn error(&mut self, generation: u64, message: impl Into<String>) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.current.message = bounded_message(message.into());
+        let was_busy = self.busy;
+        self.busy = false;
+        if was_busy && self.current.form.is_some() {
+            self.rebuild_form();
+        }
+        if was_busy && self.current.address_history.is_some() {
+            self.rebuild_address_history();
+        }
+        if was_busy && self.current.webdav.is_some() {
+            self.current.webdav.as_mut().unwrap().reject();
+            self.rebuild_webdav();
+        }
+        true
+    }
+    pub fn replace(
+        &mut self,
+        generation: u64,
+        items: Vec<Item>,
+        message: impl Into<String>,
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        if items.len() > 4096
+            || items
+                .iter()
+                .map(Item::retained_bytes)
+                .fold(0usize, usize::saturating_add)
+                > 8 * 1024 * 1024
+        {
+            return self.error(generation, "页面数据超过界面预算");
+        }
+        self.clear_press();
+        self.current.items = items.into();
+        self.current.focus = 0;
+        self.current.message = bounded_message(message.into());
+        self.busy = false;
+        true
     }
     pub fn show(
         &mut self,
         generation: u64,
         page: Page,
         title: String,
-        items: Vec<Item>,
+        mut items: Vec<Item>,
         message: String,
     ) -> bool {
         if generation != self.generation {
             return false;
         }
-        self.current.page = page;
+        self.clear_press();
+        if self.current.page == Page::Home && page == Page::Catalog {
+            let active = match self.current.kind {
+                SceneKind::Home { active_tab, .. } => active_tab,
+                _ => 0,
+            };
+            let all = home_items(self.current.home.as_deref(), active, &items);
+            self.current.items = all.into();
+            // Preserve the category rail focus when its asynchronous catalogue
+            // arrives; moving focus automatically makes remote navigation jump.
+            let tab = active + 1;
+            self.current.focus = tab.min(self.current.items.len().saturating_sub(1));
+            return self.error(generation, message);
+        }
+        if page == Page::Search {
+            if self.current.page != Page::Search {
+                self.begin_search("");
+            }
+            let mut controls = search_items();
+            controls.append(&mut items);
+            // Keep the keyword, keyboard and editor while asynchronous results
+            // replace only the right-hand results pane.
+            let ok = self.replace(self.generation, controls, message);
+            self.sync_editor_label();
+            return ok;
+        }
+        if page == Page::Live {
+            return self.show_live(generation, items, message);
+        }
+        if self.current.page != page {
+            self.current = View::new(page.clone(), title.clone(), Vec::new());
+        }
+        if page == Page::Settings {
+            for entry in &mut items {
+                entry.card.style = CardStyle::SettingTile;
+            }
+        }
         self.current.title = title;
+        self.current.page = page;
         self.replace(generation, items, message)
     }
+    pub fn show_home(&mut self, generation: u64, data: HomeData, message: String) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.clear_press();
+        let mut tabs = vec!["我的".into()];
+        tabs.extend(data.categories.iter().map(|i| i.card.title.clone()));
+        let items = home_items(Some(&data), 0, &data.recommendations);
+        self.current = View::new(Page::Home, "影视仓", items);
+        self.current.focus = 1 + tabs.len();
+        self.current.kind = SceneKind::Home {
+            tabs,
+            active_tab: 0,
+            source_name: data.name.clone(),
+            clock_text: String::new(),
+            quick_count: 7,
+        };
+        self.current.home = Some(Arc::new(data));
+        self.error(generation, message)
+    }
+    pub fn select_home_tab(&mut self, index: usize) -> Option<Action> {
+        self.clear_press();
+        let SceneKind::Home {
+            tabs,
+            active_tab,
+            quick_count,
+            ..
+        } = &mut self.current.kind
+        else {
+            return None;
+        };
+        if index >= tabs.len() {
+            return None;
+        }
+        *active_tab = index;
+        *quick_count = if index == 0 { 7 } else { 0 };
+        let data = self.current.home.as_deref();
+        let body = if index == 0 {
+            data.map_or(&[][..], |h| h.recommendations.as_slice())
+        } else {
+            &[]
+        };
+        self.current.items = home_items(data, index, body).into();
+        self.current.focus = index + 1;
+        if index == 0 {
+            None
+        } else {
+            data?.categories.get(index - 1).map(|i| i.action.clone())
+        }
+    }
+    pub fn show_detail(&mut self, generation: u64, model: DetailModel) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.current = View::new(Page::Detail, model.title.clone(), Vec::new());
+        self.current.kind = SceneKind::Detail(Box::new(model.header.clone()));
+        self.current.detail = Some(Arc::new(model));
+        self.rebuild_detail();
+        self.busy = false;
+        true
+    }
+    fn rebuild_detail(&mut self) {
+        self.clear_press();
+        let Some(model) = &self.current.detail else {
+            return;
+        };
+        let SceneKind::Detail(header) = &mut self.current.kind else {
+            return;
+        };
+        header.active_flag = header.active_flag.min(model.groups.len().saturating_sub(1));
+        let group = model.groups.get(header.active_flag);
+        self.current.columns = episode_columns(group.map_or(&[][..], |g| g.episodes.as_ref()));
+        let count = group.map_or(0, |g| g.episodes.len());
+        let size = episode_group_size(count, self.current.columns);
+        header.group_labels = if count > 1 {
+            (0..count.div_ceil(size))
+                .map(|n| {
+                    let first = n * size + 1;
+                    let last = ((n + 1) * size).min(count);
+                    if header.reversed {
+                        format!("{} - {}", count - first + 1, count - last + 1)
+                    } else {
+                        format!("{first} - {last}")
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        header.active_group = header
+            .active_group
+            .min(header.group_labels.len().saturating_sub(1));
+        let first_play = group
+            .and_then(|g| {
+                if header.reversed {
+                    g.episodes.last()
+                } else {
+                    g.episodes.first()
+                }
+            })
+            .map(|i| i.action.clone())
+            .unwrap_or(Action::Back);
+        let mut entries = vec![
+            item("立即播放", CardStyle::DetailAction, first_play),
+            item(
+                "快速搜索",
+                CardStyle::DetailAction,
+                Action::Search(model.title.clone()),
+            ),
+            item(
+                "简介",
+                CardStyle::DetailAction,
+                Action::Description(model.header.desc.clone()),
+            ),
+            item(
+                if header.favorited {
+                    "取消收藏"
+                } else {
+                    "加入收藏"
+                },
+                CardStyle::DetailAction,
+                Action::Favorite {
+                    source: model.source.clone(),
+                    id: model.id.clone(),
+                    title: model.title.clone(),
+                    poster: model.header.poster_url.clone().unwrap_or_default(),
+                },
+            ),
+        ];
+        entries[0].card.enabled = count != 0;
+        for (index, flag) in header.flags.iter().enumerate() {
+            let mut entry = item(flag.clone(), CardStyle::Tab, Action::SelectFlag(index));
+            if index == header.active_flag {
+                entry.card.badge = Some("当前线路".into());
+            }
+            entries.push(entry);
+        }
+        if count > 1 {
+            entries.push(item(
+                if header.reversed { "倒序" } else { "正序" },
+                CardStyle::EpisodeGroup,
+                Action::ReverseEpisodes,
+            ));
+            for (index, label) in header.group_labels.iter().enumerate() {
+                let mut entry = item(
+                    label.clone(),
+                    CardStyle::EpisodeGroup,
+                    Action::EpisodeRange(index),
+                );
+                if index == header.active_group {
+                    entry.card.badge = Some("当前分组".into());
+                }
+                entries.push(entry);
+            }
+        }
+        if let Some(group) = group {
+            if header.reversed {
+                entries.extend(group.episodes.iter().rev().cloned());
+            } else {
+                entries.extend(group.episodes.iter().cloned());
+            }
+        }
+        self.current.items = entries.into();
+        self.current.focus = self
+            .current
+            .focus
+            .min(self.current.items.len().saturating_sub(1));
+    }
+    pub fn favorite_changed(
+        &mut self,
+        generation: u64,
+        source: &str,
+        id: &str,
+        added: bool,
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        let Some(model) = &self.current.detail else {
+            return false;
+        };
+        if model.source != source || model.id != id {
+            return false;
+        }
+        let SceneKind::Detail(header) = &mut self.current.kind else {
+            return false;
+        };
+        header.favorited = added;
+        self.rebuild_detail();
+        self.current.message = if added {
+            "已加入收藏"
+        } else {
+            "已取消收藏"
+        }
+        .into();
+        self.busy = false;
+        true
+    }
+    pub fn select_flag(&mut self, index: usize) {
+        let SceneKind::Detail(header) = &mut self.current.kind else {
+            return;
+        };
+        if index >= header.flags.len() {
+            return;
+        }
+        header.active_flag = index;
+        header.active_group = 0;
+        self.rebuild_detail();
+        self.current.focus = 4 + index;
+    }
+    pub fn reverse_episodes(&mut self) {
+        let selected = self
+            .current
+            .items
+            .get(self.current.focus)
+            .and_then(|i| match &i.action {
+                Action::Play { id, .. } => Some(id.clone()),
+                _ => None,
+            });
+        let SceneKind::Detail(header) = &mut self.current.kind else {
+            return;
+        };
+        header.reversed = !header.reversed;
+        self.rebuild_detail();
+        if let Some(selected) = selected {
+            if let Some(index) = self
+                .current
+                .items
+                .iter()
+                .position(|i| matches!(&i.action, Action::Play { id, .. } if id == &selected))
+            {
+                self.current.focus = index;
+            }
+        }
+    }
+    pub fn episode_range(&mut self, index: usize) {
+        let SceneKind::Detail(header) = &mut self.current.kind else {
+            return;
+        };
+        if index >= header.group_labels.len() {
+            return;
+        }
+        header.active_group = index;
+        let count = self
+            .current
+            .items
+            .iter()
+            .filter(|i| i.card.style == CardStyle::Episode)
+            .count();
+        let size = episode_group_size(count, self.current.columns);
+        let Some(first) = self
+            .current
+            .items
+            .iter()
+            .position(|i| i.card.style == CardStyle::Episode)
+        else {
+            return;
+        };
+        self.current.focus = (first + index * size).min(self.current.items.len() - 1);
+    }
+    pub fn set_dialog(&mut self, body: String) {
+        self.set_dialog_with_image(body, None);
+    }
+    pub fn set_dialog_with_image(&mut self, body: String, image: Option<DecodedPoster>) {
+        self.current.kind = SceneKind::Dialog {
+            body: body.chars().take(8192).collect(),
+            image,
+        };
+    }
+    pub fn description(&mut self, title: &str, body: String) {
+        self.open(
+            Page::Description,
+            title,
+            vec![item("关闭", CardStyle::GlassButton, Action::Back)],
+        );
+        self.current.kind = SceneKind::Dialog { body, image: None };
+    }
+    pub fn show_address_history(&mut self, generation: u64, config: AddressHistoryConfig) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        let Some(mut history) = AddressHistoryState::new(config) else {
+            return self.error(generation, "地址历史无效");
+        };
+        self.busy = false;
+        if let Some(previous) = &self.current.address_history {
+            if previous.config.kind != history.config.kind {
+                return false;
+            }
+            history.focus_row = previous.focus_row.min(history.config.values.len() - 1);
+            self.current.message = "历史地址已删除".into();
+        } else {
+            self.current.message.clear();
+            self.end_form_input();
+            // Loading history temporarily disabled the form. Restore its
+            // controls before retaining it as the modal's back view.
+            if self.current.form.is_some() {
+                self.rebuild_form();
+            }
+            self.open(
+                Page::Description,
+                crate::ui_address_history::title(history.config.kind),
+                Vec::new(),
+            );
+            self.current.columns = 1;
+        }
+        self.current.kind = SceneKind::AddressHistory(history.scene());
+        self.current.address_history = Some(history);
+        self.rebuild_address_history();
+        true
+    }
+    fn rebuild_address_history(&mut self) {
+        self.clear_press();
+        let Some(history) = &mut self.current.address_history else {
+            return;
+        };
+        if let Some(Item {
+            action: Action::SelectAddressHistory(row) | Action::DeleteAddressHistory(row),
+            ..
+        }) = self.current.items.get(self.current.focus)
+        {
+            history.focus_row = (*row).min(history.config.values.len() - 1);
+        }
+        let scene = history.scene();
+        let mut entries = Vec::with_capacity(history.config.values.len() * 2 + 1);
+        for (index, value) in scene.values.iter().enumerate() {
+            let selected = index == scene.selected;
+            let mut entry = item(
+                if selected {
+                    format!("√ {value}")
+                } else {
+                    value.clone()
+                },
+                CardStyle::AddressHistoryValue,
+                Action::SelectAddressHistory(index),
+            );
+            entry.card.badge = selected.then(|| "当前地址".into());
+            entry.card.enabled = !self.busy;
+            entries.push(entry);
+            let mut delete = item(
+                "删除",
+                CardStyle::AddressHistoryDelete,
+                Action::DeleteAddressHistory(index),
+            );
+            delete.card.enabled = !selected && !self.busy;
+            entries.push(delete);
+        }
+        entries.push(item("关闭", CardStyle::AddressHistoryClose, Action::Back));
+        self.current.items = entries.into();
+        self.current.focus = if self.busy {
+            self.current.items.len() - 1
+        } else {
+            history.focus_row.min(history.config.values.len() - 1) * 2
+        };
+    }
+    pub fn select_address_history(&mut self, index: usize) -> Option<Action> {
+        if self.busy {
+            return None;
+        }
+        let history = self.current.address_history.as_ref()?;
+        let value = history.value(index)?.to_owned();
+        if index == history.config.selected {
+            self.back();
+            return None;
+        }
+        if history.config.kind == InputKind::LiveUrl {
+            Some(Action::ApplyLiveHistory(value))
+        } else {
+            self.back();
+            Some(Action::Configure {
+                subscription_url: Some(value),
+                live_url: None,
+            })
+        }
+    }
+    pub fn delete_address_history(&self, index: usize) -> Option<Action> {
+        if self.busy {
+            return None;
+        }
+        let history = self.current.address_history.as_ref()?;
+        if index == history.config.selected {
+            return None;
+        }
+        Some(Action::RemoveAddressHistory {
+            kind: history.config.kind,
+            value: history.value(index)?.to_owned(),
+            protected: history.value(history.config.selected)?.to_owned(),
+        })
+    }
+    pub fn live_history_applied(&mut self, generation: u64, value: String) -> bool {
+        if generation != self.generation
+            || !self.busy
+            || !self
+                .current
+                .address_history
+                .as_ref()
+                .is_some_and(|history| history.config.kind == InputKind::LiveUrl)
+        {
+            return false;
+        }
+        let Some(history) = self.current.address_history.as_ref() else {
+            return false;
+        };
+        if !history.config.values.contains(&value) {
+            return false;
+        }
+        if !self.back() {
+            return false;
+        }
+        if self.current.form.is_some() {
+            self.fill_input(InputKind::LiveUrl, value);
+        }
+        self.error(self.generation, "直播地址已选择")
+    }
+    pub fn show_form(&mut self, generation: u64, config: FormConfig) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        if !config.validate() {
+            return self.error(generation, "表单内容无效");
+        }
+        self.busy = false;
+        self.current.message.clear();
+        if config.kind == FormKind::WebDav {
+            if let Some(state) = &mut self.current.webdav {
+                state.reject();
+                state.reload_after_settings = true;
+                self.rebuild_webdav();
+            }
+        }
+        self.open_form(config)
+    }
+    pub fn webdav_saved(&mut self, generation: u64) -> bool {
+        if generation != self.generation
+            || !self.busy
+            || !self
+                .current
+                .form
+                .as_ref()
+                .is_some_and(|form| form.kind == FormKind::WebDav)
+        {
+            return false;
+        }
+        self.close_form();
+        self.error(self.generation, "WebDAV 设置已保存")
+    }
+    pub fn open_form(&mut self, config: FormConfig) -> bool {
+        let Some(form) = FormState::new(config) else {
+            return false;
+        };
+        self.open(Page::Settings, form.kind.title(), Vec::new());
+        self.current.form = Some(form);
+        self.current.kind = SceneKind::Form(self.current.form.as_ref().unwrap().scene());
+        self.current.columns = 6;
+        self.rebuild_form();
+        true
+    }
+    fn rebuild_form(&mut self) {
+        self.clear_press();
+        let Some(form) = &self.current.form else {
+            return;
+        };
+        let mut entries = form
+            .kind
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| {
+                item(
+                    match kind {
+                        InputKind::Subscription => "点播地址",
+                        InputKind::LiveUrl => "直播地址",
+                        InputKind::WebDavBase => "WebDAV 地址",
+                        InputKind::WebDavUser => "WebDAV 用户名",
+                        InputKind::WebDavPassword => "WebDAV 密码",
+                        _ => unreachable!(),
+                    },
+                    CardStyle::FormField,
+                    Action::EditFormField(index),
+                )
+            })
+            .collect::<Vec<_>>();
+        if form.kind == FormKind::Subscription {
+            entries.push(item(
+                "确定",
+                CardStyle::FormConfirm,
+                Action::ConfirmFormField(0),
+            ));
+            entries.push(item(
+                "确定",
+                CardStyle::FormConfirm,
+                Action::ConfirmFormField(1),
+            ));
+        } else {
+            entries.push(item("保存", CardStyle::FormConfirm, Action::CommitForm));
+        }
+        entries.push(item("取消", CardStyle::FormToolbar, Action::Back));
+        if form.kind == FormKind::Subscription {
+            entries.push(item(
+                "历史直播",
+                CardStyle::FormHistory,
+                Action::AddressHistory(InputKind::LiveUrl),
+            ));
+        }
+        if form.editing {
+            entries.push(item("输入完成", CardStyle::KeyCap, Action::EndFormInput));
+            entries.push(item("删除", CardStyle::KeyCap, Action::Erase));
+            entries.push(item("清空", CardStyle::KeyCap, Action::Clear));
+            entries.extend(
+                "abcdefghijklmnopqrstuvwxyz0123456789:/.-_?&=%#@ABCDEFGHIJKLMNOPQRSTUVWXYZ "
+                    .chars()
+                    .map(|character| {
+                        item(
+                            if character == ' ' {
+                                "空格".into()
+                            } else {
+                                character.to_string()
+                            },
+                            CardStyle::KeyCap,
+                            Action::Type(character),
+                        )
+                    }),
+            );
+        }
+        if self.busy {
+            for entry in &mut entries {
+                entry.card.enabled = matches!(entry.action, Action::Back);
+            }
+        }
+        self.current.items = entries.into();
+        self.current.focus = if self.busy {
+            self.current
+                .items
+                .iter()
+                .position(|item| item.card.enabled)
+                .unwrap_or(0)
+        } else {
+            self.current.form.as_ref().unwrap().active
+        };
+    }
+    pub fn edit_form_field(&mut self, index: usize) -> bool {
+        if self.busy {
+            return false;
+        }
+        let Some(form) = &mut self.current.form else {
+            return false;
+        };
+        if index >= form.fields.len() {
+            return false;
+        }
+        form.active = index;
+        form.editing = true;
+        self.rebuild_form();
+        self.current.focus = self.current.form.as_ref().unwrap().fields.len()
+            + if self.current.form.as_ref().unwrap().kind == FormKind::Subscription {
+                4
+            } else {
+                2
+            };
+        true
+    }
+    pub fn end_form_input(&mut self) -> bool {
+        let Some(form) = &mut self.current.form else {
+            return false;
+        };
+        if !form.editing {
+            return false;
+        }
+        form.editing = false;
+        self.rebuild_form();
+        true
+    }
+    pub fn confirm_form_field(&mut self, index: usize) -> Option<Action> {
+        if self.busy {
+            return None;
+        }
+        let form = self.current.form.as_ref()?;
+        if form.kind != FormKind::Subscription || index > 1 {
+            return None;
+        }
+        let value = form.value(index)?.trim().to_owned();
+        if index == 1 && value.is_empty() {
+            self.error(self.generation, "直播源地址不能为空");
+            return None;
+        }
+        let action = Action::Configure {
+            subscription_url: (index == 0).then(|| value.clone()),
+            live_url: (index == 1).then_some(value),
+        };
+        self.close_form();
+        Some(action)
+    }
+    pub fn commit_form(&mut self) -> Option<Action> {
+        if self.busy {
+            return None;
+        }
+        let form = self.current.form.as_ref()?;
+        if form.kind != FormKind::WebDav {
+            return None;
+        }
+        let action = Action::WebDavConfigure {
+            base: form.value(0)?.to_owned(),
+            username: form.value(1)?.to_owned(),
+            password: form.value(2)?.to_owned(),
+        };
+        // Finish keyboard editing without submitting; then freeze the form
+        // while the worker owns this exact explicit save action.
+        self.end_form_input();
+        // Do not close until the worker confirms that all fields were saved.
+        Some(action)
+    }
+    pub fn close_form(&mut self) {
+        if self.current.form.is_none() {
+            return;
+        }
+        if let Some(form) = &mut self.current.form {
+            form.editing = false;
+        }
+        self.back();
+    }
+    pub fn remote_input_kinds(&self) -> &[InputKind] {
+        if self.busy {
+            return &[];
+        }
+        if let Some(form) = &self.current.form {
+            return form.kind.fields();
+        }
+        self.editor
+            .as_ref()
+            .filter(|editor| FormKind::for_input(editor.kind).is_some())
+            .map_or(&[], |editor| std::slice::from_ref(&editor.kind))
+    }
+    pub fn begin_search(&mut self, keyword: &str) {
+        if self.current.page != Page::Search {
+            self.open(Page::Search, "搜索", search_items());
+        }
+        self.editor = Some(Editor::new(InputKind::Search, keyword.to_owned()));
+        self.sync_editor_label();
+    }
     pub fn begin_input(&mut self, kind: InputKind) {
+        self.begin_input_with_text(kind, String::new());
+    }
+    pub fn begin_input_with_text(&mut self, kind: InputKind, text: String) {
+        if matches!(kind, InputKind::Search) {
+            self.begin_search(&text);
+            return;
+        }
         let title = match kind {
             InputKind::SubtitleUrl => "字幕 URL",
             InputKind::Subscription => "订阅 URL",
-            InputKind::Search => "搜索关键词",
+            InputKind::LiveUrl => "直播 URL",
             InputKind::WebDavBase => "WebDAV URL",
             InputKind::WebDavUser => "WebDAV 用户名",
             InputKind::WebDavPassword => "WebDAV 密码",
+            InputKind::Search => "搜索",
         };
-        let mut items = Vec::new();
-        items.push(Item {
-            card: UiCard {
-                title: "确认提交".into(),
-                subtitle: String::new(),
-                badge: None,
-                enabled: true,
-            },
-            action: Action::Commit,
-        });
-        items.push(Item {
-            card: UiCard {
-                title: "删除字符".into(),
-                subtitle: String::new(),
-                badge: None,
-                enabled: true,
-            },
-            action: Action::Erase,
-        });
-        for character in
+        let mut entries = vec![
+            item("确认提交", CardStyle::KeyCap, Action::Commit),
+            item("删除字符", CardStyle::KeyCap, Action::Erase),
+        ];
+        for c in
             "abcdefghijklmnopqrstuvwxyz0123456789:/.-_?&=%#@ABCDEFGHIJKLMNOPQRSTUVWXYZ ".chars()
         {
-            items.push(Item {
-                card: UiCard {
-                    title: if character == ' ' {
-                        "空格".into()
-                    } else {
-                        character.to_string()
-                    },
-                    subtitle: String::new(),
-                    badge: None,
-                    enabled: true,
+            entries.push(item(
+                if c == ' ' {
+                    "空格".into()
+                } else {
+                    c.to_string()
                 },
-                action: Action::Type(character),
-            });
+                CardStyle::KeyCap,
+                Action::Type(c),
+            ));
         }
-        self.open(Page::Settings, title, items);
-        self.editor = Some(Editor {
-            kind,
-            text: String::new(),
-        });
+        self.open(Page::Settings, title, entries);
+        self.current.kind = SceneKind::Grid;
+        self.current.columns = 8;
+        self.editor = Some(Editor::new(kind, text));
+        self.sync_editor_label();
     }
-    pub fn editing(&self) -> bool {
-        self.editor.is_some()
+    pub fn input_kind(&self) -> Option<InputKind> {
+        if let Some(form) = &self.current.form {
+            return form.editing.then(|| form.fields[form.active].kind);
+        }
+        self.editor.as_ref().map(|editor| editor.kind)
     }
-    pub fn type_text(&mut self, character: char) {
-        if let Some(editor) = &mut self.editor {
-            let max = match editor.kind {
-                InputKind::SubtitleUrl | InputKind::Subscription | InputKind::WebDavBase => 8192,
-                _ => 512,
-            };
-            if editor.text.len() + character.len_utf8() <= max {
-                editor.text.push(character);
+    pub fn fill_input(&mut self, kind: InputKind, text: String) -> bool {
+        if self.busy && self.current.form.is_some() {
+            return false;
+        }
+        if let Some(form) = &mut self.current.form {
+            return form.fill(kind, text);
+        }
+        let Some(editor) = &mut self.editor else {
+            return false;
+        };
+        if editor.kind != kind || !editor.fill(text) {
+            return false;
+        }
+        self.sync_editor_label();
+        true
+    }
+    fn sync_editor_label(&mut self) {
+        let Some(editor) = &self.editor else {
+            return;
+        };
+        if let SceneKind::Search { keyword, .. } = &mut self.current.kind {
+            *keyword = editor.text.clone();
+            return;
+        }
+        self.current.message = if matches!(editor.kind, InputKind::WebDavPassword) {
+            "•".repeat(editor.text.chars().take(160).count())
+        } else {
+            editor
+                .text
+                .chars()
+                .rev()
+                .take(160)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect()
+        };
+    }
+    pub fn type_text(&mut self, c: char) {
+        if self.busy && self.current.form.is_some() {
+            return;
+        }
+        if let Some(form) = &mut self.current.form {
+            if let Some(editor) = form.active_editor() {
+                editor.type_text(c);
             }
-            self.current.message = if matches!(editor.kind, InputKind::WebDavPassword) {
-                "•".repeat(editor.text.chars().count())
-            } else {
-                editor
-                    .text
-                    .chars()
-                    .rev()
-                    .take(160)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect()
-            };
+            return;
         }
+        if let Some(editor) = &mut self.editor {
+            editor.type_text(c);
+        }
+        self.sync_editor_label();
     }
     pub fn erase_text(&mut self) {
-        if let Some(editor) = &mut self.editor {
-            editor.text.pop();
-            self.current.message = if matches!(editor.kind, InputKind::WebDavPassword) {
-                "•".repeat(editor.text.chars().count())
-            } else {
-                editor.text.chars().take(160).collect()
-            };
+        if self.busy && self.current.form.is_some() {
+            return;
         }
+        if let Some(form) = &mut self.current.form {
+            if let Some(editor) = form.active_editor() {
+                editor.erase();
+            }
+            return;
+        }
+        if let Some(editor) = &mut self.editor {
+            editor.erase();
+        }
+        self.sync_editor_label();
+    }
+    pub fn clear_text(&mut self) {
+        if self.busy && self.current.form.is_some() {
+            return;
+        }
+        if let Some(form) = &mut self.current.form {
+            if let Some(editor) = form.active_editor() {
+                editor.clear();
+            }
+            return;
+        }
+        if let Some(editor) = &mut self.editor {
+            editor.clear();
+        }
+        self.sync_editor_label();
     }
     pub fn commit_text(&mut self) -> Option<Action> {
+        if self.current.form.is_some() {
+            self.end_form_input();
+            return None;
+        }
+        let editor = self.editor.as_ref()?;
+        if matches!(editor.kind, InputKind::Search) {
+            return Some(Action::Search(editor.text.clone()));
+        }
         let editor = self.editor.take()?;
         let action = match editor.kind {
             InputKind::SubtitleUrl => Action::SubtitleUrl(editor.text),
             InputKind::Subscription => Action::Subscription(editor.text),
+            InputKind::LiveUrl => Action::LiveUrl(editor.text),
             InputKind::Search => Action::Search(editor.text),
             kind => Action::WebDavSetting {
                 field: match kind {
@@ -336,158 +1495,988 @@ impl UiController {
         self.back();
         Some(action)
     }
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-    pub fn page(&self) -> &Page {
-        &self.current.page
-    }
-    pub fn open(&mut self, page: Page, title: impl Into<String>, items: Vec<Item>) -> u64 {
-        if self.back.len() == 16
-            || self
-                .back
-                .iter()
-                .map(|view| {
-                    view.items
-                        .iter()
-                        .map(Item::retained_bytes)
-                        .fold(0usize, usize::saturating_add)
-                })
-                .fold(0usize, usize::saturating_add)
-                > 8 * 1024 * 1024
-        {
-            self.back.remove(0);
+    fn show_live(&mut self, generation: u64, entries: Vec<Item>, message: String) -> bool {
+        let mut groups = Vec::new();
+        for entry in &entries {
+            if let Action::LiveChannel { channel, .. } = &entry.action {
+                if !groups.contains(&channel.group) {
+                    groups.push(channel.group.clone());
+                }
+            }
         }
-        self.editor = None;
-        self.back.push(self.current.clone());
-        self.current = View::new(page, title, items);
-        self.advance();
-        self.generation
+        self.current = View::new(Page::Live, "直播", Vec::new());
+        self.current.kind = SceneKind::Live {
+            groups,
+            active_group: 0,
+            channel_number_osd: String::new(),
+            current_channel: String::new(),
+            drawer_visible: true,
+        };
+        self.current.live = Some(entries.into());
+        self.rebuild_live();
+        self.error(generation, message)
     }
-    fn advance(&mut self) {
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .expect("UI generation exhausted");
-        self.busy = false;
+    fn rebuild_live(&mut self) {
+        self.clear_press();
+        let Some(all) = &self.current.live else {
+            return;
+        };
+        let SceneKind::Live {
+            groups,
+            active_group,
+            ..
+        } = &self.current.kind
+        else {
+            return;
+        };
+        let mut entries: Vec<_> = groups
+            .iter()
+            .enumerate()
+            .map(|(n, g)| {
+                let mut entry = item(display(g), CardStyle::LiveGroup, Action::LiveGroup(n));
+                if n == *active_group {
+                    entry.card.badge = Some("当前分组".into());
+                }
+                entry
+            })
+            .collect();
+        entries.extend(all.iter().filter(|i| matches!(&i.action, Action::LiveChannel { channel, .. } if groups.get(*active_group) == Some(&channel.group))).cloned());
+        self.current.items = entries.into();
+        self.current.columns = 1;
+        self.current.focus = groups.len().min(self.current.items.len().saturating_sub(1));
     }
-    pub fn pending(&mut self, message: impl Into<String>) -> u64 {
-        self.advance();
-        self.busy = true;
-        self.current.message = message.into();
-        self.generation
+    pub fn live_group(&mut self, index: usize) {
+        let SceneKind::Live {
+            groups,
+            active_group,
+            ..
+        } = &mut self.current.kind
+        else {
+            return;
+        };
+        if index >= groups.len() {
+            return;
+        }
+        *active_group = index;
+        self.rebuild_live();
     }
-    /// A stale source/search/seek completion cannot replace a newer page.
-    pub fn replace(
-        &mut self,
-        generation: u64,
-        items: Vec<Item>,
-        message: impl Into<String>,
-    ) -> bool {
-        if generation != self.generation {
+    pub fn select_live_channel(&mut self, channel: &crate::live::Channel, number: usize) {
+        let SceneKind::Live {
+            groups,
+            active_group,
+            channel_number_osd,
+            current_channel,
+            drawer_visible,
+        } = &mut self.current.kind
+        else {
+            return;
+        };
+        *current_channel = channel.name.clone();
+        *channel_number_osd = number.to_string();
+        *drawer_visible = false;
+        if let Some(index) = groups.iter().position(|g| g == &channel.group) {
+            *active_group = index;
+        }
+        self.current.live_index = number.saturating_sub(1);
+        self.current.live_line = 0;
+    }
+    fn next_live(&self, delta: isize) -> Option<Action> {
+        let all = self.current.live.as_ref()?;
+        if all.is_empty() {
+            return None;
+        }
+        let index =
+            (self.current.live_index as isize + delta).rem_euclid(all.len() as isize) as usize;
+        Some(all[index].action.clone())
+    }
+    fn next_live_line(&mut self, delta: isize) -> Option<Action> {
+        let all = self.current.live.as_ref()?;
+        let Action::LiveChannel { channel, .. } = &all.get(self.current.live_index)?.action else {
+            return None;
+        };
+        if channel.urls.is_empty() {
+            return None;
+        }
+        self.current.live_line = (self.current.live_line as isize + delta)
+            .rem_euclid(channel.urls.len() as isize) as usize;
+        Some(Action::Play {
+            source: "__live".into(),
+            flag: "live".into(),
+            id: channel.urls[self.current.live_line].clone(),
+            video_id: channel.name.clone(),
+            title: Arc::from(channel.name.as_str()),
+        })
+    }
+    pub fn player_status(&mut self, message: String) {
+        if self.current.page == Page::Player {
+            self.current.message = bounded_message(message);
+        }
+    }
+    pub fn player_snapshot(&mut self, position_ms: u64, paused: bool) -> bool {
+        let SceneKind::Player(hud) = &mut self.current.kind else {
+            return false;
+        };
+        if hud.position_ms == position_ms && hud.paused == paused {
             return false;
         }
-        self.current.items = items.into();
-        self.current.focus = 0;
-        self.current.first = 0;
-        self.current.message = message.into();
-        self.busy = false;
+        hud.position_ms = position_ms;
+        hud.paused = paused;
         true
     }
-    pub fn error(&mut self, generation: u64, message: impl Into<String>) -> bool {
-        if generation != self.generation {
-            return false;
+    pub fn player_prepared(&mut self, duration_ms: u64, resolution: String) {
+        if let SceneKind::Player(hud) = &mut self.current.kind {
+            hud.duration_ms = duration_ms;
+            hud.resolution_badge = resolution;
         }
-        self.current.message = message.into();
-        self.busy = false;
-        true
+    }
+    pub fn player_hdr(&mut self, hdr: String) {
+        if let SceneKind::Player(hud) = &mut self.current.kind {
+            hud.hdr_badge = hdr;
+        }
+    }
+    pub fn player_hud(&mut self, hud: PlayerHud) {
+        if self.current.page == Page::Player {
+            self.current.kind = SceneKind::Player(Box::new(hud));
+        }
+    }
+    pub fn clear_press(&mut self) -> bool {
+        self.pressed.take().is_some()
+    }
+    /// A visual press never moves focus, dispatches an action or modifies data.
+    /// The native pointer owner still pins and checks its original down-target.
+    pub fn press_pointer(&mut self, x: f32, y: f32, viewport: UiViewport) -> bool {
+        let next = self
+            .pointer_hit(x, y, viewport)
+            .filter(|index| self.current.items[*index].card.enabled)
+            .map(|index| (self.generation, index));
+        let changed = self.pressed != next;
+        self.pressed = next;
+        changed
+    }
+    pub fn press_focused(&mut self) -> bool {
+        let next = self
+            .current
+            .items
+            .get(self.current.focus)
+            .filter(|item| item.card.enabled)
+            .map(|_| (self.generation, self.current.focus));
+        let changed = self.pressed != next;
+        self.pressed = next;
+        changed
     }
     pub fn back(&mut self) -> bool {
+        self.clear_press();
+        if self.end_form_input() {
+            return true;
+        }
+        if let SceneKind::Live {
+            drawer_visible,
+            current_channel,
+            ..
+        } = &mut self.current.kind
+        {
+            if *drawer_visible && !current_channel.is_empty() {
+                *drawer_visible = false;
+                return true;
+            }
+        }
         if let Some(view) = self.back.pop() {
-            self.editor = None;
             self.current = view;
+            self.editor = match &self.current.kind {
+                SceneKind::Search { keyword, .. } => {
+                    Some(Editor::new(InputKind::Search, keyword.clone()))
+                }
+                _ => None,
+            };
             self.advance();
             true
         } else {
             false
         }
     }
+    pub fn focus_next(&mut self, reverse: bool) -> bool {
+        self.sync_webdav_focus();
+        let press_changed = self.clear_press();
+        let count = self.current.items.len();
+        if count == 0 {
+            return press_changed;
+        }
+        let previous = self.current.focus;
+        for step in 1..=count {
+            let index = if reverse {
+                (previous + count - step % count) % count
+            } else {
+                (previous + step) % count
+            };
+            if self.current.items[index].card.enabled {
+                self.current.focus = index;
+                break;
+            }
+        }
+        self.current.focus != previous || press_changed
+    }
     pub fn key(&mut self, code: i32) -> Option<Action> {
+        self.sync_webdav_focus();
+        self.clear_press();
         if code == 4 {
             self.back();
             return None;
         }
-        let count = self.current.items.len();
-        if count == 0 {
+        if code == 67 && self.editing() {
+            self.erase_text();
             return None;
         }
-        match code {
-            19 => self.current.focus = self.current.focus.saturating_sub(self.current.columns),
-            20 => self.current.focus = (self.current.focus + self.current.columns).min(count - 1),
-            21 => self.current.focus = self.current.focus.saturating_sub(1),
-            22 => self.current.focus = (self.current.focus + 1).min(count - 1),
-            23 | 66 => {
-                let item = &self.current.items[self.current.focus];
-                if item.card.enabled {
-                    return Some(item.action.clone());
-                }
+        if self.current.page == Page::Player {
+            match code {
+                85 | 62 => return Some(Action::Media(MediaAction::Toggle)),
+                126 => return Some(Action::Media(MediaAction::Resume)),
+                127 => return Some(Action::Media(MediaAction::Pause)),
+                86 => return Some(Action::Media(MediaAction::Stop)),
+                89 => return Some(Action::Media(MediaAction::SeekBy(-30_000_000))),
+                90 => return Some(Action::Media(MediaAction::SeekBy(30_000_000))),
+                _ => {}
             }
-            _ => {}
         }
-        let visible = 12;
-        if self.current.focus < self.current.first {
-            self.current.first = (self.current.focus / self.current.columns) * self.current.columns;
+        if code == 61 {
+            self.focus_next(false);
+            return None;
         }
-        if self.current.focus >= self.current.first + visible {
-            self.current.first = ((self.current.focus - visible + self.current.columns)
-                / self.current.columns)
-                * self.current.columns;
+        if let SceneKind::Live {
+            drawer_visible: false,
+            ..
+        } = self.current.kind
+        {
+            return match code {
+                19 => self.next_live(-1),
+                20 => self.next_live(1),
+                21 => self.next_live_line(-1),
+                22 => self.next_live_line(1),
+                23 | 66 => {
+                    if let SceneKind::Live { drawer_visible, .. } = &mut self.current.kind {
+                        *drawer_visible = true;
+                    }
+                    self.rebuild_live();
+                    None
+                }
+                _ => None,
+            };
         }
-        None
-    }
-    pub fn scene(&self) -> Arc<UiScene> {
-        let first = self.current.first.min(self.current.items.len());
-        let cards: Vec<_> = self
+        if code == 66 && self.current.form.as_ref().is_some_and(|form| form.editing) {
+            self.end_form_input();
+            return None;
+        }
+        if self.current.items.is_empty() {
+            return None;
+        }
+        if matches!(code, 23 | 66) {
+            let selected = &self.current.items[self.current.focus];
+            return selected.card.enabled.then(|| selected.action.clone());
+        }
+        if self.busy
+            && (self.current.form.is_some()
+                || self.current.address_history.is_some()
+                || self.current.webdav.is_some())
+        {
+            return None;
+        }
+        let style = self.current.items[self.current.focus].card.style;
+        let peers: Vec<_> = self
             .current
             .items
             .iter()
-            .skip(first)
-            .take(12.min(MAX_SCENE_ITEMS))
-            .map(|item| item.card.clone())
+            .enumerate()
+            .filter_map(|(n, i)| (i.card.style == style).then_some(n))
             .collect();
-        Arc::new(UiScene {
+        let rank = peers
+            .iter()
+            .position(|n| *n == self.current.focus)
+            .unwrap_or(0);
+        let columns = self.current.columns;
+        let mut next = None;
+        if style == CardStyle::HomeAction && matches!(code, 21 | 22) {
+            next = peers
+                .get(
+                    (rank as isize + if code == 21 { -1 } else { 1 })
+                        .rem_euclid(peers.len() as isize) as usize,
+                )
+                .copied();
+        } else if self.current.address_history.is_some() {
+            if matches!(
+                style,
+                CardStyle::AddressHistoryValue | CardStyle::AddressHistoryDelete
+            ) {
+                let row = self.current.focus / 2;
+                let offset = usize::from(style == CardStyle::AddressHistoryDelete);
+                next = match code {
+                    19 if row > 0 => Some((row - 1) * 2 + offset),
+                    20 if row + 1
+                        < self
+                            .current
+                            .address_history
+                            .as_ref()
+                            .unwrap()
+                            .config
+                            .values
+                            .len() =>
+                    {
+                        Some((row + 1) * 2 + offset)
+                    }
+                    21 if offset == 1 => Some(row * 2),
+                    22 if offset == 0 => Some(row * 2 + 1),
+                    _ => None,
+                }
+                .filter(|index| self.current.items[*index].card.enabled);
+            }
+        } else if style == CardStyle::DavEntry {
+            next = match code {
+                19 if rank > 0 => peers.get(rank - 1).copied(),
+                20 => peers.get(rank + 1).copied(),
+                _ => None,
+            };
+        } else if style == CardStyle::KeyCap && self.current.form.is_some() && rank >= 3 {
+            let character = rank - 3;
+            next = match code {
+                19 if character >= 6 => peers.get(rank - 6).copied(),
+                20 => peers.get(rank + 6).copied(),
+                21 if character > 0 => peers.get(rank - 1).copied(),
+                22 => peers.get(rank + 1).copied(),
+                _ => None,
+            };
+        } else if matches!(
+            style,
+            CardStyle::Poster | CardStyle::Episode | CardStyle::LiveChannel
+        ) || matches!(self.current.kind, SceneKind::Grid)
+        {
+            next = match code {
+                19 if rank >= columns => peers.get(rank - columns).copied(),
+                20 if rank + columns < peers.len() => peers.get(rank + columns).copied(),
+                21 if rank % columns > 0 => peers.get(rank - 1).copied(),
+                22 if rank % columns + 1 < columns => peers.get(rank + 1).copied(),
+                _ => None,
+            };
+        } else if matches!(
+            style,
+            CardStyle::Tab | CardStyle::EpisodeGroup | CardStyle::LiveGroup
+        ) {
+            next = match code {
+                21 if rank > 0 => peers.get(rank - 1).copied(),
+                22 => peers.get(rank + 1).copied(),
+                _ => None,
+            };
+            if style == CardStyle::LiveGroup {
+                next = match code {
+                    19 if rank > 0 => peers.get(rank - 1).copied(),
+                    20 => peers.get(rank + 1).copied(),
+                    _ => None,
+                };
+            }
+        }
+        if next.is_none() {
+            let indices = self.visible_indices();
+            let scene = self.scene_for(&indices);
+            let local = indices
+                .iter()
+                .position(|n| *n == self.current.focus)
+                .unwrap_or(0);
+            next = UiLayout::new(1280, 720, &scene)
+                .directional(local, code)
+                .and_then(|n| indices.get(n).copied());
+        }
+        if let Some(next) = next.filter(|index| self.current.items[*index].card.enabled) {
+            self.current.focus = next;
+        }
+        if next.is_some() && self.current.items[self.current.focus].card.style == CardStyle::Tab {
+            match self.current.items[self.current.focus].action {
+                Action::HomeTab(index) => return Some(Action::HomeTab(index)),
+                Action::SelectFlag(index) => return Some(Action::SelectFlag(index)),
+                _ => {}
+            }
+        }
+        None
+    }
+    /// Motion coordinates are framework window/layout pixels, not video-buffer
+    /// pixels. Use the exact integer-rounded UI raster mapping used by painting.
+    pub fn tap(&mut self, x: f32, y: f32, width: u32, height: u32) -> Option<Action> {
+        self.tap_in_viewport(x, y, UiViewport::new(width, height))
+    }
+    pub fn tap_in_viewport(&mut self, x: f32, y: f32, viewport: UiViewport) -> Option<Action> {
+        self.sync_webdav_focus();
+        self.clear_press();
+        let (width, height) = crate::gpu_ui::raster_size(viewport.width, viewport.height).ok()?;
+        let (x, y) = viewport.point_to(width, height, x, y)?;
+        if let SceneKind::Live {
+            drawer_visible: false,
+            ..
+        } = self.current.kind
+        {
+            if let SceneKind::Live { drawer_visible, .. } = &mut self.current.kind {
+                *drawer_visible = true;
+            }
+            self.rebuild_live();
+            return None;
+        }
+        let indices = self.visible_indices();
+        let scene = self.scene_for(&indices);
+        let local =
+            UiLayout::for_viewport(viewport.mapped_to(width, height), &scene).hit_test(x, y)?;
+        let absolute = *indices.get(local)?;
+        let selected = &self.current.items[absolute];
+        if !selected.card.enabled {
+            return None;
+        }
+        self.current.focus = absolute;
+        Some(selected.action.clone())
+    }
+    pub fn pointer_hit(&self, x: f32, y: f32, viewport: UiViewport) -> Option<usize> {
+        let (width, height) = crate::gpu_ui::raster_size(viewport.width, viewport.height).ok()?;
+        let (x, y) = viewport.point_to(width, height, x, y)?;
+        let indices = self.visible_indices();
+        let scene = self.scene_for(&indices);
+        let local =
+            UiLayout::for_viewport(viewport.mapped_to(width, height), &scene).hit_test(x, y)?;
+        indices.get(local).copied()
+    }
+    /// Hover changes only focus. It never performs a source request or plays an
+    /// episode; activation is shared with touch and the remote's confirm key.
+    pub fn hover(&mut self, x: f32, y: f32, viewport: UiViewport) -> bool {
+        let Some(index) = self.pointer_hit(x, y, viewport) else {
+            return false;
+        };
+        if self.current.focus == index || !self.current.items[index].card.enabled {
+            return false;
+        }
+        self.sync_webdav_focus();
+        self.clear_press();
+        self.current.focus = index;
+        true
+    }
+    pub fn pointer_click(
+        &mut self,
+        start: (f32, f32),
+        end: (f32, f32),
+        viewport: UiViewport,
+    ) -> Option<Action> {
+        let initial = self.pointer_hit(start.0, start.1, viewport);
+        let final_item = self.pointer_hit(end.0, end.1, viewport);
+        // Mouse hover can rewindow a long rail between down/up. If the same
+        // physical target now maps to a different index, the caller must cancel;
+        // the activity separately pins the down-target for this gesture.
+        if initial != final_item
+            || (initial.is_none()
+                && !matches!(
+                    self.current.kind,
+                    SceneKind::Live {
+                        drawer_visible: false,
+                        ..
+                    }
+                ))
+        {
+            return None;
+        }
+        self.tap_in_viewport(end.0, end.1, viewport)
+    }
+    /// A wheel/drag moves through the existing rail/list, never activates cards.
+    /// Keep the touched rail as the scrolling owner and preserve page windows.
+    pub fn scroll_pointer(
+        &mut self,
+        start: (f32, f32),
+        horizontal: i32,
+        vertical: i32,
+        viewport: UiViewport,
+    ) -> bool {
+        let press_changed = self.clear_press();
+        if self.busy && self.current.webdav.is_some() {
+            return press_changed;
+        }
+        if matches!(
+            self.current.kind,
+            SceneKind::Player(_)
+                | SceneKind::Live {
+                    drawer_visible: false,
+                    ..
+                }
+        ) {
+            return press_changed;
+        }
+        let hit = self.pointer_hit(start.0, start.1, viewport);
+        let target = hit.or_else(|| {
+            self.current
+                .items
+                .iter()
+                .position(|item| match self.current.kind {
+                    SceneKind::Home { .. } | SceneKind::Search { .. } | SceneKind::Grid => {
+                        matches!(item.card.style, CardStyle::Poster | CardStyle::GlassButton)
+                    }
+                    SceneKind::Detail(_) => item.card.style == CardStyle::Episode,
+                    SceneKind::Live { .. } => item.card.style == CardStyle::LiveChannel,
+                    SceneKind::AddressHistory(_) => {
+                        item.card.style == CardStyle::AddressHistoryValue
+                    }
+                    SceneKind::Form(_) => item.card.style == CardStyle::KeyCap,
+                    SceneKind::WebDav(_) => item.card.style == CardStyle::DavEntry,
+                    SceneKind::Settings { .. } => item.card.style == CardStyle::SettingTile,
+                    _ => false,
+                })
+        });
+        let Some(target) = target else {
+            return press_changed;
+        };
+        let style = self.current.items[target].card.style;
+        let (steps, stride) = match style {
+            CardStyle::Tab | CardStyle::EpisodeGroup => (
+                if horizontal != 0 {
+                    horizontal
+                } else {
+                    vertical
+                },
+                1,
+            ),
+            CardStyle::HomeAction => (horizontal, 1),
+            CardStyle::Poster | CardStyle::Episode => (
+                if vertical != 0 { vertical } else { horizontal },
+                if vertical != 0 {
+                    self.current.columns
+                } else {
+                    1
+                },
+            ),
+            CardStyle::LiveGroup
+            | CardStyle::LiveChannel
+            | CardStyle::SettingCategory
+            | CardStyle::SearchWord => (vertical, 1),
+            CardStyle::AddressHistoryValue
+            | CardStyle::AddressHistoryDelete
+            | CardStyle::DavEntry => (vertical, 1),
+            CardStyle::KeyCap if self.current.form.is_some() => (
+                if vertical != 0 { vertical } else { horizontal },
+                if vertical != 0 { 6 } else { 1 },
+            ),
+            CardStyle::GlassButton | CardStyle::SettingTile => (
+                if vertical != 0 { vertical } else { horizontal },
+                if vertical != 0 {
+                    self.current.columns
+                } else {
+                    1
+                },
+            ),
+            _ => return press_changed,
+        };
+        if steps == 0 {
+            return press_changed;
+        }
+        let peers = self
+            .current
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| (item.card.style == style).then_some(index))
+            .collect::<Vec<_>>();
+        let current = if self
+            .current
+            .items
+            .get(self.current.focus)
+            .is_some_and(|item| item.card.style == style)
+        {
+            self.current.focus
+        } else {
+            target
+        };
+        let rank = peers
+            .iter()
+            .position(|index| *index == current)
+            .unwrap_or(0);
+        let new_rank = (rank as i64 + i64::from(steps.clamp(-8, 8)) * stride as i64)
+            .clamp(0, peers.len().saturating_sub(1) as i64) as usize;
+        let focus = peers[new_rank];
+        if !self.current.items[focus].card.enabled {
+            return press_changed;
+        }
+        let changed = self.current.focus != focus;
+        self.current.focus = focus;
+        changed || press_changed
+    }
+    pub fn pointer_on_seekbar(&self, point: (f32, f32), viewport: UiViewport) -> bool {
+        if !matches!(self.current.kind, SceneKind::Player(_)) {
+            return false;
+        }
+        let Ok(raster) = crate::gpu_ui::raster_size(viewport.width, viewport.height) else {
+            return false;
+        };
+        let Some(point) = viewport.point_to(raster.0, raster.1, point.0, point.1) else {
+            return false;
+        };
+        viewport
+            .mapped_to(raster.0, raster.1)
+            .design_rect(150.0, 580.0, 980.0, 46.0)
+            .contains(point.0, point.1)
+    }
+    /// Original fullscreen progress gestures use 120 seconds across the width;
+    /// a press beginning on the transport seekbar instead maps to its duration.
+    pub fn pointer_seek(
+        &self,
+        start: (f32, f32),
+        end: (f32, f32),
+        viewport: UiViewport,
+        origin_ms: u64,
+    ) -> Option<u64> {
+        let SceneKind::Player(hud) = &self.current.kind else {
+            return None;
+        };
+        if hud.duration_ms == 0 {
+            return None;
+        }
+        let raster = crate::gpu_ui::raster_size(viewport.width, viewport.height).ok()?;
+        let start = viewport.point_to(raster.0, raster.1, start.0, start.1)?;
+        if !end.0.is_finite() || !end.1.is_finite() {
+            return None;
+        }
+        let end = (
+            end.0 * raster.0 as f32 / viewport.width as f32,
+            end.1 * raster.1 as f32 / viewport.height as f32,
+        );
+        let viewport = viewport.mapped_to(raster.0, raster.1);
+        let seekbar = viewport.design_rect(150.0, 580.0, 980.0, 46.0);
+        let target = if seekbar.contains(start.0, start.1) {
+            ((end.0 - seekbar.x) / seekbar.w).clamp(0.0, 1.0) as f64 * hud.duration_ms as f64
+        } else {
+            let stage = viewport.design_rect(0.0, 0.0, 1280.0, 720.0);
+            if stage.w <= 0.0 {
+                return None;
+            }
+            origin_ms as f64 + ((end.0 - start.0) / stage.w) as f64 * 120_000.0
+        };
+        Some(target.clamp(0.0, hud.duration_ms as f64) as u64)
+    }
+    pub fn player_position_ms(&self) -> Option<u64> {
+        if let SceneKind::Player(hud) = &self.current.kind {
+            Some(hud.position_ms)
+        } else {
+            None
+        }
+    }
+    pub fn live_pointer_fling(&mut self, delta_x: f32) -> Option<Action> {
+        if !matches!(
+            self.current.kind,
+            SceneKind::Live {
+                drawer_visible: false,
+                ..
+            }
+        ) || !delta_x.is_finite()
+        {
+            return None;
+        }
+        self.next_live_line(if delta_x < 0.0 { -1 } else { 1 })
+    }
+    fn visible_indices(&self) -> Vec<usize> {
+        if let Some(indices) = self.webdav_visible_indices() {
+            return indices;
+        }
+        if let Some(history) = &self.current.address_history {
+            let row = match self
+                .current
+                .items
+                .get(self.current.focus)
+                .map(|item| &item.action)
+            {
+                Some(Action::SelectAddressHistory(index) | Action::DeleteAddressHistory(index)) => {
+                    *index
+                }
+                _ => history.focus_row,
+            };
+            let first = (row / VISIBLE_ADDRESS_HISTORY) * VISIBLE_ADDRESS_HISTORY;
+            let mut indices = (first * 2
+                ..((first + VISIBLE_ADDRESS_HISTORY).min(history.config.values.len()) * 2))
+                .collect::<Vec<_>>();
+            indices.push(self.current.items.len() - 1);
+            return indices;
+        }
+        let mut result = Vec::new();
+        let mut styles = Vec::new();
+        for entry in self.current.items.iter() {
+            if !styles.contains(&entry.card.style) {
+                styles.push(entry.card.style);
+            }
+        }
+        if matches!(self.current.kind, SceneKind::Grid) {
+            let count = self.current.items.len();
+            let first = (self.current.focus / self.current.columns).saturating_sub(1)
+                * self.current.columns;
+            let visible = if self
+                .current
+                .items
+                .iter()
+                .any(|i| i.card.style == CardStyle::Poster)
+            {
+                self.current.columns
+            } else {
+                self.current.columns * 3
+            };
+            let first = if visible == self.current.columns {
+                (self.current.focus / self.current.columns) * self.current.columns
+            } else {
+                first
+            };
+            return (first..(first + visible).min(count)).collect();
+        }
+        for style in styles {
+            let peers: Vec<_> = self
+                .current
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(n, i)| (i.card.style == style).then_some(n))
+                .collect();
+            let rank = peers
+                .iter()
+                .position(|n| *n == self.current.focus)
+                .unwrap_or_else(|| match (&self.current.kind, style) {
+                    (SceneKind::Home { active_tab, .. }, CardStyle::Tab) => *active_tab,
+                    (SceneKind::Detail(h), CardStyle::Tab) => h.active_flag,
+                    (SceneKind::Detail(h), CardStyle::EpisodeGroup) => h.active_group + 1,
+                    (SceneKind::Live { active_group, .. }, CardStyle::LiveGroup) => *active_group,
+                    _ => 0,
+                })
+                .min(peers.len().saturating_sub(1));
+            if style == CardStyle::KeyCap && self.current.form.is_some() {
+                // Keep the three wide controls fixed; page only character keys.
+                // Local layout roles therefore never turn a character into a
+                // wide control and every focused character stays on-screen.
+                let first = (rank.saturating_sub(3) / 30) * 30;
+                result.extend(peers.iter().take(3).copied());
+                result.extend(peers.iter().skip(3 + first).take(30).copied());
+                continue;
+            }
+            let limit = match style {
+                CardStyle::HeaderAction => 1,
+                CardStyle::HomeAction => 7,
+                CardStyle::Tab => 3,
+                CardStyle::DetailAction => 4,
+                CardStyle::EpisodeGroup => 6,
+                CardStyle::Episode => self.current.columns * 3,
+                CardStyle::Poster => {
+                    if self.current.page == Page::Search {
+                        6
+                    } else {
+                        5
+                    }
+                }
+                CardStyle::KeyCap => 38,
+                CardStyle::SearchWord => 5,
+                CardStyle::LiveGroup => 8,
+                CardStyle::LiveChannel => 10,
+                CardStyle::PlayerControl => 10,
+                _ => 12,
+            };
+            let first = if peers.len() <= limit {
+                0
+            } else if matches!(style, CardStyle::Tab | CardStyle::EpisodeGroup) {
+                rank.saturating_sub(1)
+                    .min(peers.len().saturating_sub(limit))
+            } else if matches!(style, CardStyle::Poster | CardStyle::Episode) {
+                (rank / self.current.columns) * self.current.columns
+            } else {
+                rank.saturating_sub(limit / 2)
+                    .min(peers.len().saturating_sub(limit))
+            };
+            result.extend(peers.into_iter().skip(first).take(limit));
+        }
+        result.sort_unstable();
+        result.truncate(MAX_SCENE_ITEMS);
+        result
+    }
+    fn scene_for(&self, indices: &[usize]) -> UiScene {
+        UiScene {
             generation: self.generation,
             title: self.current.title.clone(),
             message: self.current.message.clone(),
             footer: if self.busy {
-                "正在处理… 返回键可取消当前页面".into()
+                "正在加载…".into()
             } else {
-                "方向键选择 · 确认打开 · 返回上一级".into()
+                String::new()
             },
-            items: cards.into(),
-            focus_index: self.current.focus.saturating_sub(first),
+            items: indices
+                .iter()
+                .map(|n| self.current.items[*n].card.clone())
+                .collect::<Vec<_>>()
+                .into(),
+            focus_index: indices
+                .iter()
+                .position(|n| *n == self.current.focus)
+                .unwrap_or(0),
+            pressed_index: self
+                .pressed
+                .filter(|(generation, _)| *generation == self.generation)
+                .and_then(|(_, index)| indices.iter().position(|n| *n == index))
+                .filter(|local| self.current.items[indices[*local]].card.enabled),
             columns: self.current.columns,
             overlay: self.current.page == Page::Player,
             controls_visible: true,
-        })
+            kind: if let Some(state) = &self.current.webdav {
+                let first = indices
+                    .iter()
+                    .find_map(|index| match self.current.items[*index].action {
+                        Action::SelectDavEntry(row) => Some(row),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                SceneKind::WebDav(state.scene(first))
+            } else if let Some(history) = &self.current.address_history {
+                SceneKind::AddressHistory(history.scene())
+            } else {
+                self.current.form.as_ref().map_or_else(
+                    || self.current.kind.clone(),
+                    |form| SceneKind::Form(form.scene()),
+                )
+            },
+        }
     }
+    pub fn scene(&self) -> Arc<UiScene> {
+        Arc::new(self.scene_for(&self.visible_indices()))
+    }
+}
+/// US Android physical-key fallback, shared by local/remote input. Android IME
+/// composition is separate; never pretend this maps an arbitrary keyboard layout.
+pub fn keyboard_character(code: i32, meta: i32) -> Option<char> {
+    if meta & (0x1000 | 0x02) != 0 {
+        return None;
+    } // control/alt shortcuts are not text
+    let shift = meta & (0x01 | 0x40 | 0x80) != 0;
+    let upper = shift ^ (meta & 0x100000 != 0);
+    match code {
+        29..=54 => Some((if upper { b'A' } else { b'a' } + (code - 29) as u8) as char),
+        7..=16 if shift => Some(b")!@#$%^&*("[(code - 7) as usize] as char),
+        7..=16 => Some((b'0' + (code - 7) as u8) as char),
+        62 => Some(' '),
+        55 => Some(if shift { '<' } else { ',' }),
+        56 => Some(if shift { '>' } else { '.' }),
+        68 => Some(if shift { '~' } else { '`' }),
+        69 => Some(if shift { '_' } else { '-' }),
+        70 => Some(if shift { '+' } else { '=' }),
+        71 => Some(if shift { '{' } else { '[' }),
+        72 => Some(if shift { '}' } else { ']' }),
+        73 => Some(if shift { '|' } else { '\\' }),
+        74 => Some(if shift { ':' } else { ';' }),
+        75 => Some(if shift { '"' } else { '\'' }),
+        76 => Some(if shift { '?' } else { '/' }),
+        77 => Some('@'),
+        81 => Some('+'),
+        144..=153 => Some((b'0' + (code - 144) as u8) as char),
+        154 => Some('/'),
+        155 => Some('*'),
+        156 => Some('-'),
+        157 => Some('+'),
+        158 => Some('.'),
+        161 => Some('='),
+        _ => None,
+    }
+}
+fn home_items(data: Option<&HomeData>, active: usize, body: &[Item]) -> Vec<Item> {
+    let mut entries = vec![
+        item(
+            data.map_or("影视仓", |h| h.name.as_str()),
+            CardStyle::HeaderAction,
+            Action::Open(Page::Sources),
+        ),
+        item("我的", CardStyle::Tab, Action::HomeTab(0)),
+    ];
+    if let Some(data) = data {
+        entries.extend(data.categories.iter().enumerate().map(|(n, category)| {
+            item(
+                category.card.title.clone(),
+                CardStyle::Tab,
+                Action::HomeTab(n + 1),
+            )
+        }));
+    }
+    if let Some(tab) = entries.get_mut(active + 1) {
+        tab.card.badge = Some("当前分类".into());
+    }
+    if active == 0 {
+        entries.extend(
+            [
+                ("历史", Page::History),
+                ("直播", Page::Live),
+                ("搜索", Page::Search),
+                ("推送", Page::Push),
+                ("收藏", Page::Favorites),
+                ("本地", Page::WebDav),
+                ("设置", Page::Settings),
+            ]
+            .into_iter()
+            .map(|(title, page)| item(title, CardStyle::HomeAction, Action::Open(page))),
+        );
+    }
+    entries.extend(body.iter().cloned());
+    entries
+}
+fn search_items() -> Vec<Item> {
+    let mut entries = vec![
+        item("指定搜索源", CardStyle::SearchSource, Action::SearchSources),
+        item(
+            "请输入要搜索的内容",
+            CardStyle::SearchInput,
+            Action::Edit(InputKind::Search),
+        ),
+        item("搜索", CardStyle::SearchAction, Action::Commit),
+        item("清空", CardStyle::SearchAction, Action::Clear),
+        item("远程搜索", CardStyle::KeyCap, Action::RemoteSearch),
+        item("删除", CardStyle::KeyCap, Action::Erase),
+    ];
+    entries.extend(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+            .chars()
+            .map(|c| item(c.to_string(), CardStyle::KeyCap, Action::Type(c))),
+    );
+    entries
 }
 fn text(value: &Value, key: &str) -> String {
     match value.get(key) {
-        Some(Value::String(value)) => value.clone(),
-        Some(Value::Number(value)) => value.to_string(),
-        Some(Value::Bool(value)) => value.to_string(),
+        Some(Value::String(v)) => v.clone(),
+        Some(Value::Number(v)) => v.to_string(),
+        Some(Value::Bool(v)) => v.to_string(),
         _ => String::new(),
     }
 }
 fn label(value: &Value, key: &str) -> String {
-    text(value, key).chars().take(256).collect()
+    display(&text(value, key))
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 8192
 }
 fn display(value: &str) -> String {
     value.chars().take(256).collect()
+}
+fn bounded_message(message: String) -> String {
+    message.chars().take(2048).collect()
+}
+fn poster_url(value: &Value) -> Option<String> {
+    let url = text(value, "vod_pic");
+    (!url.is_empty() && url.len() <= 8192).then_some(url)
+}
+fn episode_columns(episodes: &[Item]) -> usize {
+    let longest = episodes
+        .iter()
+        .map(|i| {
+            i.card
+                .title
+                .chars()
+                .map(|c| if c.is_ascii() { 6usize } else { 12 })
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(1);
+    (1280 / 3 / (longest + 32)).clamp(2, 6)
+}
+fn episode_group_size(count: usize, columns: usize) -> usize {
+    if count > 400 {
+        120
+    } else if count > 100 {
+        60
+    } else if matches!(columns, 3 | 6) {
+        30
+    } else {
+        20
+    }
 }
 pub fn catalog_items(source: &str, document: &Value) -> Vec<Item> {
     document
@@ -497,17 +2486,23 @@ pub fn catalog_items(source: &str, document: &Value) -> Vec<Item> {
             items
                 .iter()
                 .take(4096)
-                .map(|item| Item {
-                    card: UiCard {
-                        title: label(item, "vod_name"),
-                        subtitle: label(item, "vod_remarks"),
-                        badge: None,
-                        enabled: valid_id(&text(item, "vod_id")),
-                    },
-                    action: Action::Detail {
-                        source: source.into(),
-                        id: text(item, "vod_id"),
-                    },
+                .map(|video| {
+                    let mut entry = item(
+                        label(video, "vod_name"),
+                        CardStyle::Poster,
+                        Action::Detail {
+                            source: source.into(),
+                            id: text(video, "vod_id"),
+                        },
+                    );
+                    entry.card.subtitle = label(video, "vod_remarks");
+                    entry.card.poster_url = poster_url(video);
+                    let year = label(video, "vod_year");
+                    if !year.is_empty() && year != "0" {
+                        entry.card.badge = Some(year);
+                    }
+                    entry.card.enabled = valid_id(&text(video, "vod_id"));
+                    entry
                 })
                 .collect()
         })
@@ -520,75 +2515,729 @@ pub fn category_items(source: &str, document: &Value) -> Vec<Item> {
         .map(|items| {
             items
                 .iter()
-                .take(1024)
-                .map(|item| Item {
-                    card: UiCard {
-                        title: label(item, "type_name"),
-                        subtitle: String::new(),
-                        badge: None,
-                        enabled: valid_id(&text(item, "type_id")),
-                    },
-                    action: Action::Category {
-                        source: source.into(),
-                        id: text(item, "type_id"),
-                        page: 1,
-                    },
+                .take(127)
+                .map(|category| {
+                    let mut entry = item(
+                        label(category, "type_name"),
+                        CardStyle::Tab,
+                        Action::Category {
+                            source: source.into(),
+                            id: text(category, "type_id"),
+                            page: 1,
+                        },
+                    );
+                    entry.card.enabled = valid_id(&text(category, "type_id"));
+                    entry
                 })
                 .collect()
         })
         .unwrap_or_default()
 }
+/// Kept for callers that need a flattened action list; the real detail screen
+/// uses DetailModel so line selection does not mix all episodes together.
 pub fn episode_items(source: &str, document: &Value) -> Vec<Item> {
-    let Some(video) = document
-        .get("list")
-        .and_then(Value::as_array)
-        .and_then(|list| list.first())
-    else {
-        return Vec::new();
-    };
-    let title: Arc<str> = Arc::from(text(video, "vod_name"));
-    let from = text(video, "vod_play_from");
-    let urls = text(video, "vod_play_url");
-    let flags: Vec<_> = from.split("$$$").collect();
-    let mut items = vec![Item {
-        card: UiCard {
-            title: "加入收藏".into(),
-            subtitle: display(&title),
-            badge: None,
-            enabled: valid_id(&text(video, "vod_id")),
-        },
-        action: Action::Favorite {
-            source: source.into(),
-            id: text(video, "vod_id"),
-            title: title.to_string(),
-        },
-    }];
-    for (index, group) in urls.split("$$$").enumerate() {
-        let flag = flags.get(index).copied().unwrap_or("");
-        for (episode, line) in group.split('#').filter(|line| !line.is_empty()).enumerate() {
-            if items.len() == 4096 {
-                return items;
-            }
-            let (name, url) = line
-                .split_once('$')
-                .map(|(name, url)| (name.to_string(), url))
-                .unwrap_or_else(|| (format!("第 {} 集", episode + 1), line));
-            items.push(Item {
-                card: UiCard {
-                    title: display(&name),
-                    subtitle: display(flag),
-                    badge: None,
-                    enabled: valid_id(url),
+    DetailModel::from_document(source, source, document)
+        .map(|model| {
+            model
+                .groups
+                .into_iter()
+                .flat_map(|g| g.episodes.iter().cloned().collect::<Vec<_>>())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+pub fn live_items(channels: Vec<crate::live::Channel>) -> Vec<Item> {
+    channels
+        .into_iter()
+        .enumerate()
+        .map(|(n, channel)| {
+            let title = display(&channel.name);
+            let group = display(&channel.group);
+            let mut entry = item(
+                title,
+                CardStyle::LiveChannel,
+                Action::LiveChannel {
+                    channel: Arc::new(channel),
+                    number: n + 1,
                 },
-                action: Action::Play {
-                    source: source.into(),
-                    flag: flag.into(),
-                    id: url.into(),
-                    video_id: text(video, "vod_id"),
-                    title: title.clone(),
-                },
-            });
+            );
+            entry.card.subtitle = group;
+            entry.card.badge = Some((n + 1).to_string());
+            entry
+        })
+        .collect()
+}
+#[cfg(test)]
+#[path = "ui_webdav_tests.rs"]
+mod webdav_tests;
+
+#[cfg(test)]
+#[path = "ui_address_history_tests.rs"]
+mod address_history_tests;
+
+#[cfg(test)]
+#[path = "ui_form_tests.rs"]
+mod form_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn remote_fields_only_fill_the_matching_editor_and_require_commit() {
+        for kind in [
+            InputKind::Subscription,
+            InputKind::LiveUrl,
+            InputKind::WebDavBase,
+            InputKind::WebDavUser,
+            InputKind::WebDavPassword,
+        ] {
+            let mut ui = UiController::new();
+            assert!(!ui.fill_input(kind, "not visible".into()));
+            ui.begin_input_with_text(kind, "prefill".into());
+            let generation = ui.generation();
+            assert!(!ui.fill_input(InputKind::Search, "wrong target".into()));
+            assert_eq!(ui.editor.as_ref().unwrap().text, "prefill");
+            assert!(ui.fill_input(kind, "  remotely filled  ".into()));
+            assert_eq!(ui.generation(), generation);
+            assert_eq!(ui.input_kind(), Some(kind));
+            assert_eq!(ui.editor.as_ref().unwrap().text, "  remotely filled  ");
+            let action = ui.commit_text().unwrap();
+            let value = match action {
+                Action::Subscription(value) | Action::LiveUrl(value) => value,
+                Action::WebDavSetting { value, .. } => value,
+                _ => panic!("wrong field action"),
+            };
+            assert_eq!(value, "  remotely filled  ");
+            assert!(!ui.editing());
         }
     }
-    items
+
+    #[test]
+    fn press_rendering_keeps_shared_hit_geometry_at_all_ui_resolutions() {
+        let mut ui = UiController::new();
+        ui.open(
+            Page::Catalog,
+            "按压几何",
+            vec![Item {
+                card: UiCard::glass("确认", ""),
+                action: Action::Back,
+            }],
+        );
+        for (width, height) in [(400, 900), (1280, 720), (1920, 1080), (3840, 2160)] {
+            let viewport = UiViewport::new(width, height);
+            let scene = ui.scene();
+            let before = UiLayout::for_viewport(viewport, &scene).rect(0).unwrap();
+            assert!(ui.press_pointer(
+                before.x + before.w * 0.5,
+                before.y + before.h * 0.5,
+                viewport
+            ));
+            let scene = ui.scene();
+            assert!(scene.validate());
+            assert_eq!(scene.pressed_index, Some(0));
+            assert_eq!(
+                UiLayout::for_viewport(viewport, &scene).rect(0),
+                Some(before)
+            );
+            ui.clear_press();
+        }
+    }
+    #[test]
+    fn pointer_press_is_visual_only_and_clears_on_cancel_focus_and_navigation() {
+        let mut ui = UiController::new();
+        ui.open(
+            Page::Catalog,
+            "原版按钮",
+            (0..3)
+                .map(|n| Item {
+                    card: UiCard::glass(format!("按钮{n}"), ""),
+                    action: Action::Back,
+                })
+                .collect(),
+        );
+        let viewport = UiViewport::new(1280, 720);
+        let scene = ui.scene();
+        let rect = UiLayout::for_viewport(viewport, &scene).rect(1).unwrap();
+        let point = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+        let generation = ui.generation();
+        assert!(ui.press_pointer(point.0, point.1, viewport));
+        assert_eq!(ui.scene().focus_index, 0);
+        assert_eq!(ui.scene().pressed_index, Some(1));
+        assert_eq!(ui.generation(), generation);
+        assert!(ui.scene().validate());
+        assert!(ui.clear_press());
+        assert!(!ui.clear_press());
+        assert!(ui.press_focused());
+        assert!(ui.focus_next(false));
+        assert_eq!(ui.scene().pressed_index, None);
+        assert!(ui.press_focused());
+        assert!(matches!(ui.key(66), Some(Action::Back)));
+        assert_eq!(ui.scene().pressed_index, None);
+        ui.press_focused();
+        ui.key(22);
+        assert_eq!(ui.scene().pressed_index, None);
+        ui.press_focused();
+        ui.pending("加载中");
+        assert_eq!(ui.scene().pressed_index, None);
+        ui.press_focused();
+        ui.open(Page::Settings, "设置", Vec::new());
+        assert_eq!(ui.scene().pressed_index, None);
+    }
+    #[test]
+    fn press_cannot_target_disabled_cards_and_data_replacement_discards_it() {
+        let mut ui = UiController::new();
+        let mut disabled = UiCard::glass("不可用", "");
+        disabled.enabled = false;
+        let generation = ui.open(
+            Page::Catalog,
+            "禁用状态",
+            vec![Item {
+                card: disabled,
+                action: Action::Back,
+            }],
+        );
+        assert!(!ui.press_focused());
+        let viewport = UiViewport::new(1280, 720);
+        let scene = ui.scene();
+        let rect = UiLayout::for_viewport(viewport, &scene).rect(0).unwrap();
+        assert!(!ui.press_pointer(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5, viewport));
+        assert_eq!(ui.scene().pressed_index, None);
+        assert!(ui.replace(
+            generation,
+            vec![Item {
+                card: UiCard::glass("可用", ""),
+                action: Action::Back,
+            }],
+            ""
+        ));
+        assert!(ui.press_focused());
+        ui.error(generation, "状态刷新");
+        assert_eq!(ui.scene().pressed_index, Some(0));
+        assert!(ui.replace(
+            generation,
+            vec![Item {
+                card: UiCard::glass("新内容", ""),
+                action: Action::Back,
+            }],
+            ""
+        ));
+        assert_eq!(ui.scene().pressed_index, None);
+    }
+    #[test]
+    fn empty_remote_values_remain_valid_and_are_not_automatically_submitted() {
+        let mut ui = UiController::new();
+        ui.begin_input_with_text(InputKind::LiveUrl, "https://example.test/old.m3u".into());
+        assert!(ui.fill_input(InputKind::LiveUrl, String::new()));
+        assert!(ui.editing());
+        assert!(matches!(ui.commit_text(), Some(Action::LiveUrl(value)) if value.is_empty()));
+    }
+
+    #[test]
+    fn complete_remote_value_budget_is_preserved_with_bounded_password_rendering() {
+        for kind in [InputKind::Subscription, InputKind::WebDavPassword] {
+            let mut ui = UiController::new();
+            ui.begin_input(kind);
+            let text = "a".repeat(crate::management::REMOTE_INPUT_MAX_UNITS);
+            assert!(ui.fill_input(kind, text.clone()));
+            assert_eq!(ui.editor.as_ref().unwrap().text, text);
+            assert!(ui.scene().validate());
+            assert!(ui.scene().message.chars().count() <= 160);
+            assert!(!ui.fill_input(kind, format!("{text}x")));
+            assert_eq!(ui.editor.as_ref().unwrap().text, text);
+            ui.type_text('中');
+            assert_eq!(ui.editor.as_ref().unwrap().text, text);
+            let action = ui.commit_text().unwrap();
+            assert!(
+                matches!(action, Action::Subscription(value) | Action::WebDavSetting { value, .. } if value == text)
+            );
+        }
+    }
+
+    #[test]
+    fn remote_unicode_limits_match_java_utf16_units_and_editing_stays_bounded() {
+        for (character, count) in [
+            ('中', crate::management::REMOTE_INPUT_MAX_UNITS),
+            ('🎬', crate::management::REMOTE_INPUT_MAX_UNITS / 2),
+        ] {
+            let mut ui = UiController::new();
+            ui.begin_input(InputKind::WebDavPassword);
+            let text = character.to_string().repeat(count);
+            assert!(ui.fill_input(InputKind::WebDavPassword, text.clone()));
+            assert_eq!(ui.editor.as_ref().unwrap().text, text);
+            assert_eq!(
+                ui.editor.as_ref().unwrap().length,
+                crate::management::REMOTE_INPUT_MAX_UNITS
+            );
+            assert!(ui.scene().validate());
+            assert!(!ui.fill_input(InputKind::WebDavPassword, format!("{text}x")));
+            ui.erase_text();
+            ui.type_text(character);
+            assert_eq!(ui.editor.as_ref().unwrap().text, text);
+            ui.type_text('x');
+            assert_eq!(ui.editor.as_ref().unwrap().text, text);
+            ui.clear_text();
+            ui.type_text(character);
+            assert_eq!(ui.editor.as_ref().unwrap().length, character.len_utf16());
+        }
+    }
+
+    #[test]
+    fn password_scene_is_masked_and_navigation_invalidates_the_old_editor() {
+        let mut ui = UiController::new();
+        ui.begin_input_with_text(
+            InputKind::WebDavPassword,
+            "  fixture private value  ".into(),
+        );
+        assert!(!ui.scene().message.contains("fixture"));
+        assert!(ui.scene().message.chars().all(|character| character == '•'));
+        let generation = ui.generation();
+        ui.open(Page::Home, "Home", vec![]);
+        assert_ne!(ui.generation(), generation);
+        assert!(!ui.fill_input(InputKind::WebDavPassword, "stale".into()));
+        assert!(ui.commit_text().is_none());
+    }
+
+    #[test]
+    fn home_preserves_all_seven_original_actions_and_wraps_focus() {
+        let mut ui = UiController::new();
+        let scene = ui.scene();
+        assert!(scene.validate());
+        let quick: Vec<_> = scene
+            .items
+            .iter()
+            .filter(|c| c.style == CardStyle::HomeAction)
+            .map(|c| c.title.as_str())
+            .collect();
+        assert_eq!(
+            quick,
+            ["历史", "直播", "搜索", "推送", "收藏", "本地", "设置"]
+        );
+        ui.key(21);
+        assert!(matches!(ui.key(23), Some(Action::Open(Page::Settings))));
+        ui.key(22);
+        assert!(matches!(ui.key(23), Some(Action::Open(Page::History))));
+    }
+    #[test]
+    fn detail_keeps_metadata_lines_and_reverse_actions_separate() {
+        let mut ui = UiController::new();
+        let generation = ui.open(Page::Detail, "", vec![]);
+        let model = DetailModel::from_document("s", "站点", &json!({"list":[{"vod_id":"v","vod_name":"影片",
+            "vod_pic":"https://example.com/p.jpg","vod_year":2026,"vod_actor":"演员","vod_content":"<p>简介</p>",
+            "vod_play_from":"线路一$$$线路二","vod_play_url":"第一集$https://a/1#第二集$https://a/2$$$备用$https://b/1"}]})).unwrap();
+        assert!(ui.show_detail(generation, model));
+        let scene = ui.scene();
+        assert!(scene.validate());
+        let SceneKind::Detail(header) = &scene.kind else {
+            panic!()
+        };
+        assert_eq!(header.year, "2026");
+        assert_eq!(header.actor, "演员");
+        assert_eq!(header.desc, "简介");
+        assert_eq!(
+            scene
+                .items
+                .iter()
+                .filter(|c| c.style == CardStyle::Episode)
+                .count(),
+            2
+        );
+        ui.reverse_episodes();
+        let scene = ui.scene();
+        assert_eq!(
+            scene
+                .items
+                .iter()
+                .find(|c| c.style == CardStyle::Episode)
+                .unwrap()
+                .title,
+            "第二集"
+        );
+        ui.select_flag(1);
+        let scene = ui.scene();
+        assert_eq!(
+            scene
+                .items
+                .iter()
+                .filter(|c| c.style == CardStyle::Episode)
+                .count(),
+            1
+        );
+        assert_eq!(
+            scene
+                .items
+                .iter()
+                .find(|c| c.style == CardStyle::Episode)
+                .unwrap()
+                .title,
+            "备用"
+        );
+    }
+    #[test]
+    fn favorite_confirmation_updates_detail_without_losing_selection() {
+        let mut ui = UiController::new();
+        let generation = ui.open(Page::Detail, "", vec![]);
+        let model = DetailModel::from_document("s", "来源", &json!({"list":[{"vod_id":"v","vod_name":"影片", "vod_pic":"https://a/p.jpg", "vod_play_from":"线路", "vod_play_url":"第一集$https://a/1"}]})).unwrap();
+        ui.show_detail(generation, model);
+        ui.current.focus = 3;
+        assert!(
+            matches!(ui.key(23), Some(Action::Favorite { poster, .. }) if poster == "https://a/p.jpg")
+        );
+        assert!(!ui.favorite_changed(generation - 1, "s", "v", true));
+        assert!(ui.favorite_changed(generation, "s", "v", true));
+        assert_eq!(ui.scene().items[3].title, "取消收藏");
+        assert_eq!(ui.scene().focus_index, 3);
+        assert!(ui.favorite_changed(generation, "s", "v", false));
+        assert_eq!(ui.scene().items[3].title, "加入收藏");
+    }
+    #[test]
+    fn real_player_state_updates_preserve_control_labels() {
+        let mut ui = UiController::new();
+        ui.open(Page::Player, "", vec![]);
+        ui.player_hud(PlayerHud {
+            episode_title: "第一集".into(),
+            speed_label: "x1".into(),
+            ..Default::default()
+        });
+        ui.player_prepared(90_000, "1920 × 1080".into());
+        ui.player_hdr("HDR10".into());
+        assert!(ui.player_snapshot(12_500, true));
+        assert!(!ui.player_snapshot(12_500, true));
+        let scene = ui.scene();
+        let SceneKind::Player(hud) = &scene.kind else {
+            panic!();
+        };
+        assert_eq!(hud.position_ms, 12_500);
+        assert_eq!(hud.duration_ms, 90_000);
+        assert_eq!(hud.resolution_badge, "1920 × 1080");
+        assert_eq!(hud.hdr_badge, "HDR10");
+        assert_eq!(hud.episode_title, "第一集");
+        assert_eq!(hud.speed_label, "x1");
+        assert!(hud.paused);
+    }
+    #[test]
+    fn search_results_do_not_replace_keyboard_or_keyword() {
+        let mut ui = UiController::new();
+        ui.begin_search("原文");
+        ui.type_text('中');
+        assert!(matches!(ui.commit_text(), Some(Action::Search(s)) if s == "原文中"));
+        let generation = ui.pending("搜索中");
+        assert!(ui.show(
+            generation,
+            Page::Search,
+            "搜索".into(),
+            catalog_items(
+                "s",
+                &json!({"list":[{"vod_id":"1","vod_name":"结果","vod_pic":"https://a/p"}]})
+            ),
+            String::new()
+        ));
+        let scene = ui.scene();
+        assert!(scene.validate());
+        assert_eq!(
+            scene
+                .items
+                .iter()
+                .filter(|c| c.style == CardStyle::KeyCap)
+                .count(),
+            38
+        );
+        assert!(matches!(&scene.kind, SceneKind::Search { keyword, .. } if keyword == "原文中"));
+        ui.open(Page::Detail, "", vec![]);
+        ui.back();
+        ui.erase_text();
+        assert!(matches!(ui.commit_text(), Some(Action::Search(s)) if s == "原文"));
+    }
+    #[test]
+    fn remote_and_touch_select_the_same_physical_target_at_4k() {
+        let mut ui = UiController::new();
+        let scene = ui.scene();
+        let index = scene.items.iter().position(|c| c.title == "推送").unwrap();
+        let r = UiLayout::new(3840, 2160, &scene).rect(index).unwrap();
+        assert!(matches!(
+            ui.tap(r.x + r.w / 2.0, r.y + r.h / 2.0, 3840, 2160),
+            Some(Action::Open(Page::Push))
+        ));
+        assert!(matches!(ui.key(23), Some(Action::Open(Page::Push))));
+        assert!(ui.tap(f32::NAN, 0.0, 3840, 2160).is_none());
+    }
+    #[test]
+    fn touch_uses_the_same_rounded_ui_raster_and_content_bounds_as_painting() {
+        for (width, height) in [(4096, 2160), (3440, 1440), (1080, 1920), (2777, 1357)] {
+            let mut ui = UiController::new();
+            let scene = ui.scene();
+            let index = scene
+                .items
+                .iter()
+                .position(|card| card.title == "推送")
+                .unwrap();
+            let viewport =
+                UiViewport::new(width, height).with_content(Some(crate::ui_layout::UiRect {
+                    x: 30.0,
+                    y: 40.0,
+                    w: width as f32 - 60.0,
+                    h: height as f32 - 80.0,
+                }));
+            let raster = crate::gpu_ui::raster_size(width, height).unwrap();
+            let layout = UiLayout::for_viewport(viewport.mapped_to(raster.0, raster.1), &scene);
+            let rect = layout.rect(index).unwrap();
+            let to_window = |x: f32, y: f32| {
+                (
+                    x * width as f32 / raster.0 as f32,
+                    y * height as f32 / raster.1 as f32,
+                )
+            };
+            for (x, y) in [
+                (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5),
+                (rect.x + rect.w * 0.01, rect.y + rect.h * 0.01),
+                (rect.x + rect.w * 0.99, rect.y + rect.h * 0.99),
+            ] {
+                let (x, y) = to_window(x, y);
+                assert!(matches!(
+                    ui.tap_in_viewport(x, y, viewport),
+                    Some(Action::Open(Page::Push))
+                ));
+                assert!(matches!(ui.key(23), Some(Action::Open(Page::Push))));
+            }
+            assert!(ui.tap_in_viewport(0.0, 0.0, viewport).is_none());
+        }
+    }
+    #[test]
+    fn a_1080p_ui_does_not_rewrite_the_4k_player_source_badge() {
+        let mut ui = UiController::new();
+        ui.open(Page::Player, "", vec![]);
+        ui.player_hud(PlayerHud {
+            resolution_badge: "3840 × 2160".into(),
+            ..Default::default()
+        });
+        let scene = ui.scene();
+        let _layout = UiLayout::new(1920, 1080, &scene);
+        let SceneKind::Player(hud) = &scene.kind else {
+            panic!()
+        };
+        assert_eq!(hud.resolution_badge, "3840 × 2160");
+        // A UI geometry test, not a claim about decoded buffers or HDMI output.
+        assert_eq!(crate::gpu_ui::raster_size(3840, 2160), Ok((1920, 1080)));
+    }
+    #[test]
+    fn mouse_hover_and_click_share_remote_targets_without_hover_activation() {
+        let mut ui = UiController::new();
+        let scene = ui.scene();
+        let viewport = UiViewport::new(3440, 1440);
+        let index = scene
+            .items
+            .iter()
+            .position(|card| card.title == "推送")
+            .unwrap();
+        let raster = crate::gpu_ui::raster_size(viewport.width, viewport.height).unwrap();
+        let rect = UiLayout::for_viewport(viewport.mapped_to(raster.0, raster.1), &scene)
+            .rect(index)
+            .unwrap();
+        let point = (
+            (rect.x + rect.w * 0.5) * viewport.width as f32 / raster.0 as f32,
+            (rect.y + rect.h * 0.5) * viewport.height as f32 / raster.1 as f32,
+        );
+        let generation = ui.generation();
+        assert!(ui.hover(point.0, point.1, viewport));
+        assert_eq!(ui.page(), &Page::Home);
+        assert_eq!(ui.generation(), generation);
+        assert!(!ui.hover(point.0, point.1, viewport)); // idle hover needs no repaint
+        assert!(matches!(ui.key(23), Some(Action::Open(Page::Push))));
+        assert!(matches!(
+            ui.pointer_click(point, point, viewport),
+            Some(Action::Open(Page::Push))
+        ));
+        assert!(ui.pointer_click(point, (0.0, 0.0), viewport).is_none());
+        assert!(ui.pointer_click((0.0, 0.0), point, viewport).is_none());
+    }
+    #[test]
+    fn mouse_wheel_and_touch_drag_navigate_large_lists_without_activation() {
+        let mut ui = UiController::new();
+        ui.open(
+            Page::Catalog,
+            "目录",
+            (0..200)
+                .map(|index| Item {
+                    card: UiCard::glass(index.to_string(), "").styled(CardStyle::Poster),
+                    action: Action::Back,
+                })
+                .collect(),
+        );
+        let viewport = UiViewport::new(1920, 1080);
+        for _ in 0..45 {
+            let scene = ui.scene();
+            let rect = UiLayout::for_viewport(viewport, &scene)
+                .rect(scene.focus_index)
+                .unwrap();
+            ui.scroll_pointer(
+                (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5),
+                0,
+                1,
+                viewport,
+            );
+            assert_eq!(ui.page(), &Page::Catalog);
+            let scene = ui.scene();
+            assert!(UiLayout::for_viewport(viewport, &scene)
+                .rect(scene.focus_index)
+                .is_some());
+        }
+        assert!(ui.current.focus >= 195);
+        let current = ui.current.focus;
+        assert!(!ui.scroll_pointer((0.0, 0.0), 0, 0, viewport));
+        assert_eq!(ui.current.focus, current);
+        assert!(ui.scroll_pointer((0.0, 0.0), 0, -8, viewport));
+        assert!(ui.current.focus < current);
+    }
+    #[test]
+    fn keyboard_remote_confirm_delete_tab_and_media_keys_use_real_actions() {
+        let mut ui = UiController::new();
+        let focus = ui.current.focus;
+        assert!(ui.focus_next(false));
+        assert!(ui.focus_next(true));
+        assert_eq!(ui.current.focus, focus);
+        ui.begin_search("abc");
+        ui.key(67);
+        assert!(matches!(ui.commit_text(), Some(Action::Search(value)) if value == "ab"));
+        assert_eq!(keyboard_character(29, 0), Some('a'));
+        assert_eq!(keyboard_character(29, 1), Some('A'));
+        assert_eq!(keyboard_character(29, 0x100000), Some('A'));
+        assert_eq!(keyboard_character(29, 0x100001), Some('a'));
+        assert_eq!(keyboard_character(14, 1), Some('&'));
+        assert_eq!(keyboard_character(74, 1), Some(':'));
+        assert_eq!(keyboard_character(76, 1), Some('?'));
+        assert_eq!(keyboard_character(29, 0x1000), None);
+        assert_eq!(keyboard_character(145, 0), Some('1'));
+        ui.open(Page::Player, "", vec![]);
+        assert!(matches!(
+            ui.key(85),
+            Some(Action::Media(MediaAction::Toggle))
+        ));
+        assert!(matches!(
+            ui.key(126),
+            Some(Action::Media(MediaAction::Resume))
+        ));
+        assert!(matches!(
+            ui.key(127),
+            Some(Action::Media(MediaAction::Pause))
+        ));
+        assert!(matches!(
+            ui.key(89),
+            Some(Action::Media(MediaAction::SeekBy(-30_000_000)))
+        ));
+    }
+    #[test]
+    fn native_seek_gestures_preserve_duration_and_do_not_resize_video() {
+        let mut ui = UiController::new();
+        ui.open(Page::Player, "", vec![]);
+        ui.player_hud(PlayerHud {
+            duration_ms: 300_000,
+            resolution_badge: "3840 × 2160".into(),
+            ..Default::default()
+        });
+        let viewport = UiViewport::new(1920, 1080);
+        let point = |x, y| {
+            let rect = viewport.design_rect(x, y, 0.0, 0.0);
+            (rect.x, rect.y)
+        };
+        assert_eq!(
+            ui.pointer_seek(point(300.0, 603.0), point(640.0, 603.0), viewport, 0),
+            Some(150_000)
+        );
+        assert_eq!(
+            ui.pointer_seek(point(100.0, 300.0), point(740.0, 300.0), viewport, 30_000),
+            Some(90_000)
+        );
+        assert_eq!(
+            ui.pointer_seek(point(100.0, 300.0), point(-900.0, 300.0), viewport, 30_000),
+            Some(0)
+        );
+        assert!(ui
+            .pointer_seek(point(100.0, 300.0), (f32::NAN, 0.0), viewport, 30_000)
+            .is_none());
+        let scene = ui.scene();
+        let SceneKind::Player(hud) = &scene.kind else {
+            panic!()
+        };
+        assert_eq!(hud.resolution_badge, "3840 × 2160");
+    }
+    #[test]
+    fn stale_events_cannot_replace_a_newer_screen() {
+        let mut ui = UiController::new();
+        let old = ui.pending("旧任务");
+        ui.open(Page::Settings, "设置", vec![]);
+        assert!(!ui.show_home(
+            old,
+            HomeData {
+                source: "".into(),
+                name: "".into(),
+                categories: vec![],
+                recommendations: vec![]
+            },
+            "".into()
+        ));
+        assert_eq!(ui.page(), &Page::Settings);
+    }
+    #[test]
+    fn long_grids_keep_focus_visible_without_flattening_chrome() {
+        let mut ui = UiController::new();
+        let mut videos = Vec::new();
+        for n in 0..200 {
+            videos.push(json!({"vod_id":n,"vod_name":format!("影片{n}")}));
+        }
+        let generation = ui.generation();
+        ui.show_home(
+            generation,
+            HomeData {
+                source: "s".into(),
+                name: "站点".into(),
+                categories: vec![],
+                recommendations: catalog_items("s", &json!({"list":videos})),
+            },
+            String::new(),
+        );
+        ui.key(20);
+        for _ in 0..30 {
+            ui.key(20);
+            let scene = ui.scene();
+            assert!(scene.validate());
+            assert!(UiLayout::new(1280, 720, &scene)
+                .rect(scene.focus_index)
+                .is_some());
+        }
+    }
+    #[test]
+    fn live_keeps_groups_all_lines_and_channel_switching() {
+        let mut ui = UiController::new();
+        let generation = ui.open(Page::Live, "直播", vec![]);
+        let channels = vec![
+            crate::live::Channel {
+                name: "一台".into(),
+                group: "分组".into(),
+                urls: vec!["https://a/1".into(), "https://a/2".into()],
+                logo: None,
+                epg_id: None,
+            },
+            crate::live::Channel {
+                name: "二台".into(),
+                group: "分组".into(),
+                urls: vec!["https://b/1".into()],
+                logo: None,
+                epg_id: None,
+            },
+        ];
+        let entries = live_items(channels);
+        let Action::LiveChannel { channel, number } = entries[0].action.clone() else {
+            panic!()
+        };
+        ui.show(generation, Page::Live, "直播".into(), entries, "".into());
+        ui.select_live_channel(&channel, number);
+        assert!(matches!(ui.key(22), Some(Action::Play { id, .. }) if id == "https://a/2"));
+        assert!(matches!(
+            ui.key(20),
+            Some(Action::LiveChannel { number: 2, .. })
+        ));
+        ui.key(23);
+        assert!(ui.scene().validate());
+    }
 }

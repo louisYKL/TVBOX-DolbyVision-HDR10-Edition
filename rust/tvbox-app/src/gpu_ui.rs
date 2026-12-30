@@ -2,7 +2,8 @@
 //!
 //! Integration: construct, draw, reset and drop `UiRenderer` ONLY inside the
 //! render worker's associated owner context. It is deliberately !Send/!Sync.
-//! `new(window, physical_width, physical_height)` acquires the window reference;
+//! `new(window, window_width, window_height)` acquires the window reference;
+//! sizes are framework layout pixels, not the codec's native output-buffer size;
 //! the caller must supply a live referenced ANativeWindow for construction.
 //! Recreate after a window/size change. `draw` returning false means bounded
 //! nonblocking backpressure: retry the latest immutable scene, not every queued
@@ -51,6 +52,11 @@
 //! is_detached acknowledges processed callbacks without waiting. Live/retired
 //! owners coordinate EGL display lifetime; retiring one cannot terminate its
 //! replacement's EGL context. Unrelated EGL users must not terminate that display.
+//! The UI uses the original Apple TV sRGB tokens with a dark panel core beneath
+//! glass so bright native video cannot wash out idle labels. Focus and press
+//! feedback have finite lifetimes; held/settled controls request no idle frames.
+//! Rounded materials/shadows are analytic passes, not offscreen blur textures.
+//!
 //! Chinese/ASCII fonts are prewarmed in new; accepted faces stay pinned without
 //! duplicate TTC-file copies. Optional fallback faces exceeding four faces/32 MiB
 //! use visible replacement boxes rather than repeatedly allocating large fonts.
@@ -142,7 +148,9 @@ impl fmt::Display for UiError {
 }
 impl std::error::Error for UiError {}
 
-/// Preserve physical aspect ratio without allocating a physical-4K UI raster.
+/// Bound ONLY the SDR UI raster's memory while preserving window aspect ratio
+/// to integer-pixel precision. This is not a video resolution limit and must
+/// never supply MediaCodec format dimensions or resize the primary video window.
 pub fn raster_size(width: u32, height: u32) -> Result<(u32, u32), UiError> {
     if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
         return Err(UiError::InvalidSize);
@@ -180,63 +188,6 @@ impl Rect {
             y: self.y + n,
             w: (self.w - n * 2.0).max(0.0),
             h: (self.h - n * 2.0).max(0.0),
-        }
-    }
-}
-
-#[cfg(any(target_os = "android", test))]
-struct Layout {
-    scale: f32,
-    margin: f32,
-    gap: f32,
-    columns: usize,
-    start: usize,
-    end: usize,
-    grid: Rect,
-    card_w: f32,
-    card_h: f32,
-}
-#[cfg(any(target_os = "android", test))]
-impl Layout {
-    fn new(width: u32, height: u32, scene: &crate::ui_scene::UiScene) -> Self {
-        let w = width as f32;
-        let h = height as f32;
-        let scale = (w / 1920.0).min(h / 1080.0);
-        let margin = 56.0 * scale;
-        let gap = 22.0 * scale;
-        let total_rows = scene.items.len().div_ceil(scene.columns);
-        let rows = total_rows.min(3).max(1);
-        let focus_row = scene.focus_index / scene.columns;
-        let first_row = focus_row
-            .saturating_sub(rows / 2)
-            .min(total_rows.saturating_sub(rows));
-        let start = first_row * scene.columns;
-        let end = ((first_row + rows) * scene.columns).min(scene.items.len());
-        let grid = Rect {
-            x: margin,
-            y: 240.0 * scale,
-            w: w - margin * 2.0,
-            h: (h - 360.0 * scale).max(0.0),
-        };
-        Self {
-            scale,
-            margin,
-            gap,
-            columns: scene.columns,
-            start,
-            end,
-            grid,
-            card_w: (grid.w - gap * (scene.columns - 1) as f32) / scene.columns as f32,
-            card_h: (grid.h - gap * (rows - 1) as f32) / rows as f32,
-        }
-    }
-    fn card(&self, index: usize) -> Rect {
-        let local = index - self.start;
-        Rect {
-            x: self.grid.x + (local % self.columns) as f32 * (self.card_w + self.gap),
-            y: self.grid.y + (local / self.columns) as f32 * (self.card_h + self.gap),
-            w: self.card_w,
-            h: self.card_h,
         }
     }
 }
@@ -375,9 +326,10 @@ pub use android::{UiRenderer, UiRetirement};
 mod android {
     use super::{
         font::{FontCache, GlyphBitmap, GLYPH_SIDE},
-        raster_size, Layout, Rect, SubtitleContent, SubtitleOverlay, UiError,
+        raster_size, Rect, SubtitleContent, SubtitleOverlay, UiError,
     };
-    use crate::ui_scene::UiScene;
+    use crate::ui_layout::{UiLayout, UiRect, UiViewport};
+    use crate::ui_scene::{CardStyle, SceneKind, UiScene};
     use std::ffi::{c_char, c_void, CStr};
     use std::marker::PhantomData;
     use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
@@ -889,6 +841,9 @@ mod android {
         textured: i32,
         sampler: i32,
         slant: i32,
+        bottom: i32,
+        shape: i32,
+        appearance: i32,
     }
     const BITMAP_TILE: usize = 256;
     struct CaptionGlyph {
@@ -963,6 +918,12 @@ mod android {
     // Retired and replacement owners share EGL_DEFAULT_DISPLAY. Coordinate one
     // initialize/last terminate rather than terminating a replacement's context
     // when a retired renderer is finally dropped. No callback owns this guard.
+    const MAX_POSTER_TEXTURES: usize = 24; // < 8 MiB at the maximum decoded size
+    struct PosterTexture {
+        texture: u32,
+        poster: crate::poster::DecodedPoster,
+        used: u64,
+    }
     struct Gl {
         thread: ThreadId,
         display: Handle,
@@ -975,12 +936,18 @@ mod android {
         quad: u32,
         glyph_texture: u32,
         bitmap_texture: u32,
+        poster_textures: Vec<PosterTexture>,
+        poster_use: u64,
+        focus_motion: crate::motion::FocusMotion,
+        press_motion: crate::motion::PressMotion,
+        animating: bool,
         bitmap_scratch: Vec<u8>,
         caption_glyphs: Vec<CaptionGlyph>,
         caption_lines: Vec<CaptionLine>,
         uniforms: Uniforms,
         width: u32,
         height: u32,
+        viewport: UiViewport,
     }
     impl Gl {
         fn new(width: u32, height: u32) -> Result<Self, UiError> {
@@ -996,6 +963,11 @@ mod android {
                 quad: 0,
                 glyph_texture: 0,
                 bitmap_texture: 0,
+                poster_textures: Vec::with_capacity(MAX_POSTER_TEXTURES),
+                poster_use: 0,
+                focus_motion: crate::motion::FocusMotion::default(),
+                press_motion: crate::motion::PressMotion::default(),
+                animating: false,
                 bitmap_scratch: Vec::new(),
                 caption_glyphs: Vec::new(),
                 caption_lines: Vec::new(),
@@ -1007,9 +979,13 @@ mod android {
                     textured: -1,
                     sampler: -1,
                     slant: -1,
+                    bottom: -1,
+                    shape: -1,
+                    appearance: -1,
                 },
                 width,
                 height,
+                viewport: UiViewport::new(width, height),
             };
             gl.display = acquire_display()?;
             gl.initialized = true;
@@ -1080,6 +1056,9 @@ mod android {
                 textured: uniform!("textured"),
                 sampler: uniform!("glyph"),
                 slant: uniform!("slant"),
+                bottom: uniform!("bottom_color"),
+                shape: uniform!("shape"),
+                appearance: uniform!("appearance"),
             };
             let quad: [f32; 12] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
             unsafe {
@@ -1245,12 +1224,9 @@ mod android {
                 glViewport(0, 0, self.width as i32, self.height as i32);
                 glDisable(SCISSOR);
                 glDisable(0x0BD0); // dithering: deterministic RGBA8 UI
-                glClearColor(
-                    if scene.overlay { 0.0 } else { 0.047 },
-                    if scene.overlay { 0.0 } else { 0.063 },
-                    if scene.overlay { 0.0 } else { 0.102 },
-                    if scene.overlay { 0.0 } else { 1.0 },
-                );
+                                   // colors.xml: apple_tv_bg (#070B10). Background passes below
+                                   // reproduce the original shell gradient and top/bottom scrims.
+                glClearColor(0.0, 0.0, 0.0, if scene.overlay { 0.0 } else { 1.0 });
                 glClear(0x4000);
                 glEnable(0x0BE2);
                 glBlendFunc(1, 0x0303); // ONE, ONE_MINUS_SRC_ALPHA (premultiplied)
@@ -1263,148 +1239,1127 @@ mod android {
                 glEnableVertexAttribArray(0);
                 glVertexAttribPointer(0, 2, 0x1406, 0, 0, ptr::null());
             }
-            if !scene.overlay || scene.controls_visible {
-                let layout = Layout::new(self.width, self.height, scene);
-                let s = layout.scale;
-                let w = self.width as f32;
-                let h = self.height as f32;
-                let mut budget = 4096;
-                self.rectangle(
-                    Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        w,
-                        h: 214.0 * s,
-                    },
-                    [0.09, 0.13, 0.21, if scene.overlay { 0.82 } else { 1.0 }],
-                );
-                self.text(
-                    fonts,
-                    &scene.title,
-                    Rect {
-                        x: layout.margin,
-                        y: 36.0 * s,
-                        w: w - layout.margin * 2.0,
-                        h: 66.0 * s,
-                    },
-                    44.0 * s,
-                    [0.96, 0.98, 1.0, 1.0],
-                    &mut budget,
-                )?;
-                self.text(
-                    fonts,
-                    &scene.message,
-                    Rect {
-                        x: layout.margin,
-                        y: 116.0 * s,
-                        w: w - layout.margin * 2.0,
-                        h: 78.0 * s,
-                    },
-                    28.0 * s,
-                    [0.72, 0.80, 0.89, 1.0],
-                    &mut budget,
-                )?;
-                for index in layout.start..layout.end {
-                    let card = &scene.items[index];
-                    let rect = layout.card(index);
-                    let focused = index == scene.focus_index;
-                    let background = if focused {
-                        [0.20, 0.56, 0.96, 1.0]
-                    } else if card.enabled {
-                        [0.14, 0.19, 0.28, if scene.overlay { 0.87 } else { 1.0 }]
-                    } else {
-                        [0.10, 0.12, 0.16, if scene.overlay { 0.87 } else { 1.0 }]
-                    };
-                    self.rectangle(rect, background);
-                    if focused {
-                        let border = 3.0 * s;
-                        for edge in [
-                            Rect { h: border, ..rect },
-                            Rect {
-                                y: rect.y + rect.h - border,
-                                h: border,
-                                ..rect
-                            },
-                            Rect { w: border, ..rect },
-                            Rect {
-                                x: rect.x + rect.w - border,
-                                w: border,
-                                ..rect
-                            },
-                        ] {
-                            self.rectangle(edge, [0.74, 0.88, 1.0, 1.0]);
-                        }
-                    }
-                    let inset = rect.inset(20.0 * s);
-                    let alpha = if card.enabled { 1.0 } else { 0.52 };
-                    let title_h = (82.0 * s).min(inset.h * 0.45);
-                    self.text(
-                        fonts,
-                        &card.title,
-                        Rect {
-                            h: title_h,
-                            ..inset
-                        },
-                        30.0 * s,
-                        [1.0, 1.0, 1.0, alpha],
-                        &mut budget,
-                    )?;
-                    let badge_h = if card.badge.is_some() { 36.0 * s } else { 0.0 };
-                    self.text(
-                        fonts,
-                        &card.subtitle,
-                        Rect {
-                            y: inset.y + title_h + 8.0 * s,
-                            h: (inset.h - title_h - badge_h - 8.0 * s).max(0.0),
-                            ..inset
-                        },
-                        23.0 * s,
-                        [0.80, 0.88, 0.96, alpha],
-                        &mut budget,
-                    )?;
-                    if let Some(badge) = &card.badge {
-                        self.text(
-                            fonts,
-                            badge,
-                            Rect {
-                                y: inset.y + inset.h - badge_h,
-                                h: badge_h,
-                                ..inset
-                            },
-                            21.0 * s,
-                            [0.92, 0.84, 0.45, alpha],
-                            &mut budget,
-                        )?;
-                    }
-                }
-                self.rectangle(
-                    Rect {
-                        x: 0.0,
-                        y: h - 86.0 * s,
-                        w,
-                        h: 86.0 * s,
-                    },
-                    [0.07, 0.10, 0.16, if scene.overlay { 0.80 } else { 1.0 }],
-                );
-                self.text(
-                    fonts,
-                    &scene.footer,
-                    Rect {
-                        x: layout.margin,
-                        y: h - 62.0 * s,
-                        w: w - layout.margin * 2.0,
-                        h: 44.0 * s,
-                    },
-                    25.0 * s,
-                    [0.72, 0.80, 0.89, 1.0],
-                    &mut budget,
-                )?;
-            }
+            self.paint_screen(scene, fonts)?;
             if let Some((overlay, video)) = subtitles {
                 self.subtitles(fonts, overlay, video)?;
             }
             unsafe { glDisable(SCISSOR) };
             gl_check("paint UI scene")
+        }
+        fn design_rect(&self, x: f32, y: f32, w: f32, h: f32, _s: f32) -> Rect {
+            let rect = self.viewport.design_rect(x, y, w, h);
+            Rect {
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h,
+            }
+        }
+        fn gradient(&self, rect: Rect, top: [f32; 4], bottom: [f32; 4], radius: f32) {
+            unsafe {
+                glDisable(SCISSOR);
+                glUniform4f(
+                    self.uniforms.bottom,
+                    bottom[0],
+                    bottom[1],
+                    bottom[2],
+                    bottom[3],
+                );
+                glUniform4f(self.uniforms.shape, rect.w, rect.h, radius, 0.0);
+                glUniform4f(self.uniforms.appearance, 0.0, 1.0, 0.0, 0.0);
+            }
+            self.raw_quad(rect, top, 3, 1.0, 1.0, 0.0);
+        }
+        fn glass(&self, rect: Rect, focused: bool, progress: f32, radius: f32, s: f32) {
+            self.glass_material(rect, focused, true, progress, 0.0, radius, s);
+        }
+        fn glass_material(
+            &self,
+            rect: Rect,
+            active: bool,
+            enabled: bool,
+            progress: f32,
+            pressure: f32,
+            radius: f32,
+            s: f32,
+        ) {
+            // The original panel and glass tokens are composed on the CPU, then
+            // painted in one analytic pass. No blur texture or video sampling.
+            let material = crate::ui_theme::Material::new(active, enabled);
+            let (top, bottom) = (material.top, material.bottom);
+            unsafe {
+                glDisable(SCISSOR);
+                glUniform4f(
+                    self.uniforms.bottom,
+                    bottom[0],
+                    bottom[1],
+                    bottom[2],
+                    bottom[3],
+                );
+                glUniform4f(self.uniforms.shape, rect.w, rect.h, radius * s, 1.64 * s);
+                glUniform4f(
+                    self.uniforms.appearance,
+                    if active && enabled { 1.0 } else { 0.0 },
+                    progress,
+                    s,
+                    pressure,
+                );
+            }
+            self.raw_quad(rect, top, 4, 1.0, 1.0, 0.0);
+        }
+        fn card_shadow(&self, rect: Rect, radius: f32, depth: f32, s: f32) {
+            let lift = 1.0 + 3.0 * depth;
+            self.gradient(
+                Rect {
+                    y: rect.y + lift * s,
+                    ..rect
+                },
+                crate::ui_theme::alpha(crate::ui_theme::SHADOW, 0.14 + 0.08 * depth),
+                crate::ui_theme::alpha(crate::ui_theme::SHADOW, 0.34 + 0.18 * depth),
+                radius * s,
+            );
+        }
+        fn poster(&mut self, poster: &crate::poster::DecodedPoster, area: Rect, radius: f32) {
+            self.image(poster, area, radius, [1.0; 4], false);
+        }
+        fn image(
+            &mut self,
+            poster: &crate::poster::DecodedPoster,
+            area: Rect,
+            radius: f32,
+            color: [f32; 4],
+            mask: bool,
+        ) {
+            if !poster.validate() {
+                return;
+            }
+            self.poster_use = self.poster_use.wrapping_add(1);
+            let index = self.poster_textures.iter().position(|entry| {
+                entry.poster.width == poster.width
+                    && entry.poster.height == poster.height
+                    && Arc::ptr_eq(&entry.poster.rgba, &poster.rgba)
+            });
+            let texture = if let Some(index) = index {
+                self.poster_textures[index].used = self.poster_use;
+                self.poster_textures[index].texture
+            } else {
+                let texture = if self.poster_textures.len() == MAX_POSTER_TEXTURES {
+                    let least = self
+                        .poster_textures
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, entry)| entry.used)
+                        .map(|(i, _)| i)
+                        .unwrap();
+                    self.poster_textures.swap_remove(least).texture
+                } else {
+                    let mut texture = 0;
+                    unsafe {
+                        glGenTextures(1, &mut texture);
+                    }
+                    texture
+                };
+                unsafe {
+                    glBindTexture(TEXTURE, texture);
+                    texture_parameters();
+                    glTexParameteri(TEXTURE, 0x2801, 0x2601);
+                    glTexParameteri(TEXTURE, 0x2800, 0x2601);
+                    glTexImage2D(
+                        TEXTURE,
+                        0,
+                        0x1908,
+                        poster.width as i32,
+                        poster.height as i32,
+                        0,
+                        0x1908,
+                        BYTE,
+                        poster.rgba.as_ptr().cast(),
+                    );
+                }
+                self.poster_textures.push(PosterTexture {
+                    texture,
+                    poster: poster.clone(),
+                    used: self.poster_use,
+                });
+                texture
+            };
+            // Retain each allocation with its texture: pointer reuse cannot
+            // alias a new image, and settled/animation frames do not re-upload.
+            unsafe {
+                glDisable(SCISSOR);
+                glBindTexture(TEXTURE, texture);
+            }
+            let fit = (area.w / poster.width as f32).min(area.h / poster.height as f32);
+            let w = poster.width as f32 * fit;
+            let h = poster.height as f32 * fit;
+            let rect = Rect {
+                x: area.x + (area.w - w) * 0.5,
+                y: area.y + (area.h - h) * 0.5,
+                w,
+                h,
+            };
+            unsafe {
+                glUniform4f(self.uniforms.shape, rect.w, rect.h, radius, 0.0);
+            }
+            self.raw_quad(rect, color, if mask { 6 } else { 5 }, 1.0, 1.0, 0.0);
+            unsafe {
+                glBindTexture(TEXTURE, self.glyph_texture);
+            }
+        }
+        fn left_aligned_text(
+            &self,
+            fonts: &mut FontCache,
+            label: &str,
+            rect: Rect,
+            size: f32,
+            color: [f32; 4],
+            budget: &mut usize,
+        ) -> Result<(), UiError> {
+            self.single_line_text(fonts, label, rect, size, color, budget, 0.0)
+        }
+        fn centered_text(
+            &self,
+            fonts: &mut FontCache,
+            label: &str,
+            rect: Rect,
+            size: f32,
+            color: [f32; 4],
+            budget: &mut usize,
+        ) -> Result<(), UiError> {
+            self.single_line_text(fonts, label, rect, size, color, budget, 0.5)
+        }
+        fn single_line_text(
+            &self,
+            fonts: &mut FontCache,
+            label: &str,
+            rect: Rect,
+            size: f32,
+            color: [f32; 4],
+            budget: &mut usize,
+            alignment: f32,
+        ) -> Result<(), UiError> {
+            let pixels = size.round().clamp(8.0, 96.0) as u16;
+            let inset = (8.0 * self.viewport.scale()).min(rect.w * 0.25);
+            let available = (rect.w - inset * 2.0).max(0.0);
+            let line = crate::ui_text::single_line(label, available, *budget, |character| {
+                let glyph = fonts.glyph(if character == '\t' { ' ' } else { character }, pixels)?;
+                Ok::<_, UiError>(crate::ui_text::GlyphMetrics {
+                    advance: glyph.advance * if character == '\t' { 4.0 } else { 1.0 },
+                    ascent: glyph.ascent,
+                })
+            })?;
+            let rect = Rect {
+                x: rect.x + inset + (available - line.width).max(0.0) * alignment,
+                y: rect.y + (rect.h - (pixels as f32).max(line.ascent)).max(0.0) * 0.5,
+                w: (rect.w - inset).min(line.width + 1.0).max(0.0),
+                h: rect.h,
+            };
+            self.text(fonts, line.text, rect, pixels as f32, color, budget)?;
+            if line.ellipsis {
+                self.text(
+                    fonts,
+                    "…",
+                    Rect {
+                        x: rect.x + line.text_width,
+                        w: (rect.w - line.text_width).max(0.0),
+                        ..rect
+                    },
+                    pixels as f32,
+                    color,
+                    budget,
+                )?;
+            }
+            Ok(())
+        }
+        fn paint_screen(&mut self, scene: &UiScene, fonts: &mut FontCache) -> Result<(), UiError> {
+            let layout = UiLayout::for_viewport(self.viewport, scene);
+            let s = layout.scale;
+            let primary = crate::ui_theme::TEXT_PRIMARY;
+            let secondary = crate::ui_theme::TEXT_SECONDARY;
+            let screen = Rect {
+                x: 0.0,
+                y: 0.0,
+                w: self.width as f32,
+                h: self.height as f32,
+            };
+            if !scene.overlay || matches!(scene.kind, SceneKind::WebDav(_)) {
+                self.gradient(
+                    screen,
+                    crate::ui_theme::BACKGROUND,
+                    crate::ui_theme::BACKGROUND_SECONDARY,
+                    0.0,
+                );
+                self.gradient(
+                    self.design_rect(0.0, 0.0, 1280.0, 260.0, s),
+                    [8.0 / 255.0, 13.0 / 255.0, 18.0 / 255.0, 241.0 / 255.0],
+                    [0.0; 4],
+                    0.0,
+                );
+                self.gradient(
+                    self.design_rect(0.0, 580.0, 1280.0, 140.0, s),
+                    [0.0; 4],
+                    [9.0 / 255.0, 13.0 / 255.0, 20.0 / 255.0, 243.0 / 255.0],
+                    0.0,
+                );
+            }
+            let now = std::time::Instant::now();
+            let focus = self.focus_motion.sample(scene, now);
+            let press = self.press_motion.sample(scene, now);
+            self.animating = focus.needs_frame || press.needs_frame;
+            if scene.overlay && !scene.controls_visible {
+                return Ok(());
+            }
+            let mut budget = 4096;
+            let progress = focus.progress;
+            match &scene.kind {
+                SceneKind::Home { clock_text, .. } => {
+                    self.glass(
+                        self.design_rect(48.0, 20.0, 1184.0, 70.0, s),
+                        false,
+                        1.0,
+                        26.0,
+                        s,
+                    );
+                    self.text(
+                        fonts,
+                        clock_text,
+                        self.design_rect(916.0, 40.0, 288.0, 34.0, s),
+                        20.0 * s,
+                        secondary,
+                        &mut budget,
+                    )?;
+                }
+                SceneKind::Detail(header) => {
+                    self.glass(
+                        self.design_rect(40.0, 20.0, 1200.0, 360.0, s),
+                        false,
+                        1.0,
+                        26.0,
+                        s,
+                    );
+                    let area = self.design_rect(60.0, 40.0, 540.0, 320.0, s);
+                    self.gradient(
+                        area,
+                        [0.07, 0.10, 0.15, 1.0],
+                        [0.04, 0.06, 0.09, 1.0],
+                        16.0 * s,
+                    );
+                    if let Some(poster) = &header.poster {
+                        self.poster(poster, area.inset(2.0 * s), 16.0 * s);
+                    }
+                    self.text(
+                        fonts,
+                        &scene.title,
+                        self.design_rect(624.0, 40.0, 576.0, 48.0, s),
+                        32.0 * s,
+                        primary,
+                        &mut budget,
+                    )?;
+                    let mut x = 624.0;
+                    for label in [
+                        &header.site,
+                        &header.year,
+                        &header.area,
+                        &header.language,
+                        &header.genre,
+                    ]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    {
+                        let width = label
+                            .chars()
+                            .map(|c| if c.is_ascii() { 10.0 } else { 18.0 })
+                            .sum::<f32>()
+                            + 20.0;
+                        if x + width > 1200.0 {
+                            break;
+                        }
+                        let rect = self.design_rect(x, 96.0, width, 34.0, s);
+                        self.glass(rect, false, 1.0, 8.0, s);
+                        self.centered_text(fonts, label, rect, 18.0 * s, primary, &mut budget)?;
+                        x += width + 8.0;
+                    }
+                    self.text(
+                        fonts,
+                        &format!("演员：{}", header.actor),
+                        self.design_rect(624.0, 144.0, 576.0, 28.0, s),
+                        20.0 * s,
+                        secondary,
+                        &mut budget,
+                    )?;
+                    self.text(
+                        fonts,
+                        &format!("导演：{}", header.director),
+                        self.design_rect(624.0, 176.0, 576.0, 28.0, s),
+                        20.0 * s,
+                        secondary,
+                        &mut budget,
+                    )?;
+                    self.text(
+                        fonts,
+                        &format!("内容简介：{}", header.desc),
+                        self.design_rect(624.0, 212.0, 576.0, 68.0, s),
+                        20.0 * s,
+                        secondary,
+                        &mut budget,
+                    )?;
+                    self.glass(
+                        self.design_rect(40.0, 398.0, 1200.0, 302.0, s),
+                        false,
+                        1.0,
+                        26.0,
+                        s,
+                    );
+                }
+                SceneKind::Search { .. } => {
+                    for (x, w) in [(36.0, 420.0), (476.0, 200.0), (696.0, 548.0)] {
+                        self.glass(self.design_rect(x, 24.0, w, 672.0, s), false, 1.0, 26.0, s);
+                    }
+                    self.centered_text(
+                        fonts,
+                        "热词 | 历史",
+                        self.design_rect(484.0, 44.0, 184.0, 38.0, s),
+                        20.0 * s,
+                        secondary,
+                        &mut budget,
+                    )?;
+                    self.text(
+                        fonts,
+                        &scene.message,
+                        self.design_rect(716.0, 32.0, 500.0, 40.0, s),
+                        18.0 * s,
+                        secondary,
+                        &mut budget,
+                    )?;
+                }
+                SceneKind::Settings { server_url, .. } => {
+                    self.glass(
+                        self.design_rect(36.0, 24.0, 270.0, 672.0, s),
+                        false,
+                        1.0,
+                        26.0,
+                        s,
+                    );
+                    self.glass(
+                        self.design_rect(326.0, 24.0, 918.0, 116.0, s),
+                        false,
+                        1.0,
+                        26.0,
+                        s,
+                    );
+                    self.text(
+                        fonts,
+                        "设置",
+                        self.design_rect(60.0, 58.0, 220.0, 48.0, s),
+                        32.0 * s,
+                        primary,
+                        &mut budget,
+                    )?;
+                    self.text(
+                        fonts,
+                        "Source, playback and appearance",
+                        self.design_rect(60.0, 116.0, 220.0, 60.0, s),
+                        18.0 * s,
+                        secondary,
+                        &mut budget,
+                    )?;
+                    self.text(
+                        fonts,
+                        "播放与体验",
+                        self.design_rect(350.0, 48.0, 860.0, 42.0, s),
+                        28.0 * s,
+                        primary,
+                        &mut budget,
+                    )?;
+                    self.text(
+                        fonts,
+                        server_url,
+                        self.design_rect(350.0, 94.0, 860.0, 32.0, s),
+                        18.0 * s,
+                        secondary,
+                        &mut budget,
+                    )?;
+                }
+                SceneKind::Live {
+                    channel_number_osd,
+                    current_channel,
+                    drawer_visible,
+                    ..
+                } => {
+                    if *drawer_visible {
+                        self.glass(
+                            self.design_rect(30.0, 112.0, 522.0, 584.0, s),
+                            false,
+                            1.0,
+                            26.0,
+                            s,
+                        );
+                        self.text(
+                            fonts,
+                            "直播频道",
+                            self.design_rect(48.0, 130.0, 470.0, 34.0, s),
+                            24.0 * s,
+                            primary,
+                            &mut budget,
+                        )?;
+                    }
+                    self.text(
+                        fonts,
+                        channel_number_osd,
+                        self.design_rect(1080.0, 32.0, 150.0, 100.0, s),
+                        60.0 * s,
+                        primary,
+                        &mut budget,
+                    )?;
+                    self.text(
+                        fonts,
+                        current_channel,
+                        self.design_rect(48.0, 34.0, 720.0, 46.0, s),
+                        28.0 * s,
+                        primary,
+                        &mut budget,
+                    )?;
+                }
+                SceneKind::Player(hud) => {
+                    self.gradient(
+                        self.design_rect(0.0, 0.0, 1280.0, 108.0, s),
+                        [0.0, 0.0, 0.0, 0.78],
+                        [0.0; 4],
+                        0.0,
+                    );
+                    self.text(
+                        fonts,
+                        &hud.episode_title,
+                        self.design_rect(20.0, 16.0, 880.0, 48.0, s),
+                        24.0 * s,
+                        primary,
+                        &mut budget,
+                    )?;
+                    self.text(
+                        fonts,
+                        &format!("{} {}", hud.hdr_badge, hud.resolution_badge),
+                        self.design_rect(910.0, 16.0, 350.0, 44.0, s),
+                        20.0 * s,
+                        primary,
+                        &mut budget,
+                    )?;
+                    self.gradient(
+                        self.design_rect(0.0, 552.0, 1280.0, 168.0, s),
+                        [0.0; 4],
+                        [0.0, 0.0, 0.0, 0.9],
+                        0.0,
+                    );
+                    let track = self.design_rect(150.0, 603.0, 980.0, 3.0, s);
+                    self.rectangle(track, [0.7, 0.75, 0.8, 0.46]);
+                    let fraction = if hud.duration_ms == 0 {
+                        0.0
+                    } else {
+                        (hud.position_ms as f64 / hud.duration_ms as f64).clamp(0.0, 1.0) as f32
+                    };
+                    self.rectangle(
+                        Rect {
+                            w: track.w * fraction,
+                            ..track
+                        },
+                        primary,
+                    );
+                    self.text(
+                        fonts,
+                        &format_time(hud.position_ms),
+                        self.design_rect(40.0, 586.0, 100.0, 32.0, s),
+                        20.0 * s,
+                        primary,
+                        &mut budget,
+                    )?;
+                    self.text(
+                        fonts,
+                        &format_time(hud.duration_ms),
+                        self.design_rect(1140.0, 586.0, 100.0, 32.0, s),
+                        20.0 * s,
+                        primary,
+                        &mut budget,
+                    )?;
+                    if hud.paused {
+                        self.glass(
+                            self.design_rect(480.0, 240.0, 320.0, 240.0, s),
+                            false,
+                            1.0,
+                            26.0,
+                            s,
+                        );
+                        self.centered_text(
+                            fonts,
+                            "暂停",
+                            self.design_rect(500.0, 320.0, 280.0, 80.0, s),
+                            30.0 * s,
+                            primary,
+                            &mut budget,
+                        )?;
+                    }
+                }
+                SceneKind::Dialog { body, image } => {
+                    self.rectangle(screen, [0.0, 0.0, 0.0, 0.56]);
+                    self.glass(
+                        self.design_rect(280.0, 140.0, 720.0, 460.0, s),
+                        false,
+                        1.0,
+                        26.0,
+                        s,
+                    );
+                    self.text(
+                        fonts,
+                        &scene.title,
+                        self.design_rect(312.0, 166.0, 656.0, 48.0, s),
+                        30.0 * s,
+                        primary,
+                        &mut budget,
+                    )?;
+                    if let Some(image) = image {
+                        self.image(
+                            image,
+                            self.design_rect(312.0, 228.0, 300.0, 300.0, s),
+                            8.0 * s,
+                            [1.0; 4],
+                            false,
+                        );
+                        self.text(
+                            fonts,
+                            body,
+                            self.design_rect(580.0, 228.0, 376.0, 270.0, s),
+                            22.0 * s,
+                            secondary,
+                            &mut budget,
+                        )?;
+                    } else {
+                        self.text(
+                            fonts,
+                            body,
+                            self.design_rect(312.0, 228.0, 656.0, 286.0, s),
+                            22.0 * s,
+                            secondary,
+                            &mut budget,
+                        )?;
+                    }
+                }
+                SceneKind::AddressHistory(_) => {
+                    self.rectangle(screen, [0.0, 0.0, 0.0, 0.56]);
+                    self.glass(
+                        self.design_rect(280.0, 88.0, 720.0, 544.0, s),
+                        false,
+                        1.0,
+                        26.0,
+                        s,
+                    );
+                    self.centered_text(
+                        fonts,
+                        &scene.title,
+                        self.design_rect(310.0, 110.0, 660.0, 48.0, s),
+                        26.0 * s,
+                        primary,
+                        &mut budget,
+                    )?;
+                    self.text(
+                        fonts,
+                        &scene.message,
+                        self.design_rect(310.0, 520.0, 660.0, 30.0, s),
+                        16.0 * s,
+                        secondary,
+                        &mut budget,
+                    )?;
+                }
+                SceneKind::WebDav(browser) => {
+                    self.text(
+                        fonts,
+                        &scene.title,
+                        self.design_rect(160.0, 35.0, 800.0, 48.0, s),
+                        30.0 * s,
+                        primary,
+                        &mut budget,
+                    )?;
+                    self.left_aligned_text(
+                        fonts,
+                        &browser.path,
+                        self.design_rect(40.0, 106.0, 1200.0, 28.0, s),
+                        16.0 * s,
+                        secondary,
+                        &mut budget,
+                    )?;
+                    self.centered_text(
+                        fonts,
+                        &scene.message,
+                        self.design_rect(40.0, 145.0, 1200.0, 30.0, s),
+                        20.0 * s,
+                        secondary,
+                        &mut budget,
+                    )?;
+                    if !scene.footer.is_empty() {
+                        // Loading is event-driven; no perpetual shimmer/idle frame loop.
+                        self.gradient(
+                            self.design_rect(40.0, 138.0, 1200.0, 3.0, s),
+                            crate::ui_theme::TEXT_MUTED,
+                            secondary,
+                            1.0 * s,
+                        );
+                    }
+                }
+                SceneKind::Form(form) => {
+                    self.rectangle(screen, [0.0, 0.0, 0.0, 0.56]);
+                    self.glass(
+                        self.design_rect(
+                            130.0,
+                            94.0,
+                            1020.0,
+                            if form.editing { 596.0 } else { 496.0 },
+                            s,
+                        ),
+                        false,
+                        1.0,
+                        26.0,
+                        s,
+                    );
+                    self.text(
+                        fonts,
+                        &scene.title,
+                        self.design_rect(166.0, 110.0, 860.0, 38.0, s),
+                        28.0 * s,
+                        primary,
+                        &mut budget,
+                    )?;
+                    if !form.editing {
+                        if form.kind == crate::ui_form::FormKind::Subscription {
+                            self.text(
+                                fonts,
+                                &form.remote_address,
+                                self.design_rect(170.0, 194.0, 300.0, 264.0, s),
+                                20.0 * s,
+                                secondary,
+                                &mut budget,
+                            )?;
+                            self.text(
+                                fonts,
+                                "点播与直播独立确认；远程填写不会自动保存",
+                                self.design_rect(500.0, 180.0, 590.0, 96.0, s),
+                                20.0 * s,
+                                secondary,
+                                &mut budget,
+                            )?;
+                        } else {
+                            self.text(
+                                fonts,
+                                &form.remote_address,
+                                self.design_rect(166.0, 158.0, 920.0, 118.0, s),
+                                18.0 * s,
+                                secondary,
+                                &mut budget,
+                            )?;
+                        }
+                    }
+                    for (index, field) in form.fields.iter().enumerate() {
+                        self.text(
+                            fonts,
+                            &field.label,
+                            self.design_rect(
+                                if form.kind == crate::ui_form::FormKind::Subscription {
+                                    524.0
+                                } else {
+                                    304.0
+                                },
+                                if form.editing {
+                                    152.0 + index as f32 * 56.0
+                                } else {
+                                    302.0 + index as f32 * 68.0
+                                },
+                                92.0,
+                                36.0,
+                                s,
+                            ),
+                            20.0 * s,
+                            primary,
+                            &mut budget,
+                        )?;
+                    }
+                    let message = if scene.message.is_empty()
+                        && form.kind == crate::ui_form::FormKind::WebDav
+                    {
+                        "HTTP 默认 5244，HTTPS 默认 443，自动补齐 /dav/；填写后手动保存"
+                    } else {
+                        &scene.message
+                    };
+                    self.text(
+                        fonts,
+                        message,
+                        self.design_rect(
+                            170.0,
+                            if form.editing { 326.0 } else { 478.0 },
+                            if form.editing { 560.0 } else { 920.0 },
+                            40.0,
+                            s,
+                        ),
+                        18.0 * s,
+                        secondary,
+                        &mut budget,
+                    )?;
+                }
+                SceneKind::Grid => {
+                    self.text(
+                        fonts,
+                        &scene.title,
+                        self.design_rect(40.0, 28.0, 1200.0, 48.0, s),
+                        32.0 * s,
+                        primary,
+                        &mut budget,
+                    )?;
+                    self.text(
+                        fonts,
+                        &scene.message,
+                        self.design_rect(40.0, 80.0, 1200.0, 36.0, s),
+                        20.0 * s,
+                        secondary,
+                        &mut budget,
+                    )?;
+                }
+            }
+            for index in 0..scene.items.len() {
+                let Some(area) = layout.rect(index) else {
+                    continue;
+                };
+                let card = &scene.items[index];
+                let mut rect = Rect {
+                    x: area.x,
+                    y: area.y,
+                    w: area.w,
+                    h: area.h,
+                };
+                let focused = index == scene.focus_index && card.enabled;
+                let pressure = if press.index == Some(index) {
+                    press.amount
+                } else {
+                    0.0
+                };
+                // Visual transforms do not change shared focus/hit rectangles.
+                // Home cards keep the original gentle lift; press compresses
+                // inward and therefore cannot make neighboring targets overlap.
+                let grow = if focused && card.style == CardStyle::HomeAction {
+                    0.025 * progress
+                } else {
+                    0.0
+                } - 0.025 * pressure;
+                if grow != 0.0 {
+                    rect.x -= rect.w * grow * 0.5;
+                    rect.y -= rect.h * grow * 0.5;
+                    rect.w *= 1.0 + grow;
+                    rect.h *= 1.0 + grow;
+                }
+                let selected_tab = card.enabled
+                    && matches!(
+                        card.style,
+                        CardStyle::Tab
+                            | CardStyle::EpisodeGroup
+                            | CardStyle::LiveGroup
+                            | CardStyle::AddressHistoryValue
+                    )
+                    && card.badge.is_some();
+                let editing_field = card.enabled
+                    && card.style == CardStyle::FormField
+                    && matches!(&scene.kind, SceneKind::Form(form) if form.editing
+                        && scene.items[..index].iter().filter(|card| card.style == CardStyle::FormField).count() == form.active_field);
+                let active = focused || selected_tab || editing_field;
+                let material = crate::ui_theme::Material::new(active, card.enabled);
+                let radius = if card.style == CardStyle::Poster {
+                    16.0
+                } else {
+                    26.0
+                };
+                let depth = (if focused { progress } else { 0.0 }) * (1.0 - pressure * 0.8);
+                if card.style != CardStyle::HeaderAction || active || pressure > 0.0 {
+                    self.card_shadow(rect, radius, depth, s);
+                    self.glass_material(
+                        rect,
+                        active,
+                        card.enabled,
+                        if focused { progress } else { 1.0 },
+                        pressure,
+                        radius,
+                        s,
+                    );
+                }
+                let color = material.primary;
+                if card.style == CardStyle::Poster {
+                    if let Some(poster) = &card.poster {
+                        self.poster(poster, rect.inset(4.0 * s), 12.0 * s);
+                    }
+                    self.gradient(
+                        Rect {
+                            y: rect.y + rect.h - 94.0 * s,
+                            h: 94.0 * s,
+                            ..rect
+                        },
+                        crate::ui_theme::alpha(crate::ui_theme::SHADOW, 0.82),
+                        crate::ui_theme::alpha(crate::ui_theme::SHADOW, 0.94),
+                        12.0 * s,
+                    );
+                    self.text(
+                        fonts,
+                        &card.title,
+                        Rect {
+                            x: rect.x + 10.0 * s,
+                            y: rect.y + rect.h - 40.0 * s,
+                            w: rect.w - 20.0 * s,
+                            h: 32.0 * s,
+                        },
+                        22.0 * s,
+                        if card.enabled {
+                            primary
+                        } else {
+                            crate::ui_theme::TEXT_MUTED
+                        },
+                        &mut budget,
+                    )?;
+                    self.text(
+                        fonts,
+                        &card.subtitle,
+                        Rect {
+                            x: rect.x + 10.0 * s,
+                            y: rect.y + rect.h - 72.0 * s,
+                            w: rect.w - 20.0 * s,
+                            h: 28.0 * s,
+                        },
+                        16.0 * s,
+                        if card.enabled {
+                            secondary
+                        } else {
+                            crate::ui_theme::TEXT_MUTED
+                        },
+                        &mut budget,
+                    )?;
+                    if let Some(badge) = &card.badge {
+                        self.gradient(
+                            Rect {
+                                x: rect.x + 6.0 * s,
+                                y: rect.y + 6.0 * s,
+                                w: (rect.w - 12.0 * s).max(0.0),
+                                h: 36.0 * s,
+                            },
+                            crate::ui_theme::alpha(crate::ui_theme::SHADOW, 0.82),
+                            crate::ui_theme::alpha(crate::ui_theme::SHADOW, 0.82),
+                            8.0 * s,
+                        );
+                        self.text(
+                            fonts,
+                            badge,
+                            Rect {
+                                x: rect.x + 10.0 * s,
+                                y: rect.y + 10.0 * s,
+                                w: rect.w - 20.0 * s,
+                                h: 28.0 * s,
+                            },
+                            16.0 * s,
+                            primary,
+                            &mut budget,
+                        )?;
+                    }
+                } else if card.style == CardStyle::DavEntry {
+                    if card.badge.as_deref() == Some("目录") {
+                        if let Some(icon) = crate::icons::home_icon("本地") {
+                            self.image(
+                                icon,
+                                Rect {
+                                    x: rect.x + 18.0 * s,
+                                    y: rect.y + 20.0 * s,
+                                    w: 36.0 * s,
+                                    h: 36.0 * s,
+                                },
+                                0.0,
+                                color,
+                                true,
+                            );
+                        }
+                    } else {
+                        self.image(
+                            crate::icons::video_icon(),
+                            Rect {
+                                x: rect.x + 18.0 * s,
+                                y: rect.y + 20.0 * s,
+                                w: 36.0 * s,
+                                h: 36.0 * s,
+                            },
+                            0.0,
+                            color,
+                            true,
+                        );
+                    }
+                    self.left_aligned_text(
+                        fonts,
+                        &card.title,
+                        Rect {
+                            x: rect.x + 68.0 * s,
+                            y: rect.y,
+                            w: (rect.w - 260.0 * s).max(0.0),
+                            h: rect.h,
+                        },
+                        22.0 * s,
+                        color,
+                        &mut budget,
+                    )?;
+                    self.centered_text(
+                        fonts,
+                        &card.subtitle,
+                        Rect {
+                            x: rect.x + rect.w - 186.0 * s,
+                            y: rect.y,
+                            w: 164.0 * s,
+                            h: rect.h,
+                        },
+                        16.0 * s,
+                        material.secondary,
+                        &mut budget,
+                    )?;
+                } else if card.style == CardStyle::FormField {
+                    if let SceneKind::Form(form) = &scene.kind {
+                        let field = scene.items[..index]
+                            .iter()
+                            .filter(|card| card.style == CardStyle::FormField)
+                            .count();
+                        if let Some(field) = form.fields.get(field) {
+                            self.centered_text(
+                                fonts,
+                                if field.value.is_empty() {
+                                    &field.hint
+                                } else {
+                                    &field.value
+                                },
+                                rect,
+                                20.0 * s,
+                                if field.value.is_empty() && !active {
+                                    crate::ui_theme::TEXT_MUTED
+                                } else {
+                                    color
+                                },
+                                &mut budget,
+                            )?;
+                        }
+                    }
+                } else if card.style == CardStyle::SearchInput {
+                    let label = match &scene.kind {
+                        SceneKind::Search { keyword, .. } if !keyword.is_empty() => {
+                            keyword.as_str()
+                        }
+                        _ => card.title.as_str(),
+                    };
+                    self.text(
+                        fonts,
+                        label,
+                        rect.inset(10.0 * s),
+                        20.0 * s,
+                        color,
+                        &mut budget,
+                    )?;
+                } else if card.style == CardStyle::HeaderAction {
+                    self.text(
+                        fonts,
+                        &card.title,
+                        Rect {
+                            x: rect.x,
+                            y: rect.y + 18.0 * s,
+                            w: rect.w,
+                            h: 44.0 * s,
+                        },
+                        30.0 * s,
+                        color,
+                        &mut budget,
+                    )?;
+                } else if card.style == CardStyle::HomeAction {
+                    if let Some(icon) = crate::icons::home_icon(&card.title) {
+                        let tint = material.primary;
+                        self.image(
+                            icon,
+                            Rect {
+                                x: rect.x + 14.0 * s,
+                                y: rect.y + (rect.h - 40.0 * s) * 0.5,
+                                w: 40.0 * s,
+                                h: 40.0 * s,
+                            },
+                            0.0,
+                            tint,
+                            active || !card.enabled,
+                        );
+                    }
+                    self.text(
+                        fonts,
+                        &card.title,
+                        Rect {
+                            x: rect.x + 62.0 * s,
+                            y: rect.y + (rect.h - 36.0 * s) * 0.5,
+                            w: (rect.w - 78.0 * s).max(0.0),
+                            h: 36.0 * s,
+                        },
+                        24.0 * s,
+                        color,
+                        &mut budget,
+                    )?;
+                } else if !card.subtitle.is_empty()
+                    && matches!(card.style, CardStyle::SettingTile | CardStyle::GlassButton)
+                {
+                    self.text(
+                        fonts,
+                        &card.title,
+                        Rect {
+                            h: 40.0 * s,
+                            ..rect.inset(14.0 * s)
+                        },
+                        22.0 * s,
+                        color,
+                        &mut budget,
+                    )?;
+                    self.text(
+                        fonts,
+                        &card.subtitle,
+                        Rect {
+                            x: rect.x + 14.0 * s,
+                            y: rect.y + 48.0 * s,
+                            w: rect.w - 28.0 * s,
+                            h: 32.0 * s,
+                        },
+                        18.0 * s,
+                        material.secondary,
+                        &mut budget,
+                    )?;
+                } else {
+                    self.centered_text(
+                        fonts,
+                        &card.title,
+                        rect,
+                        if card.style == CardStyle::Tab {
+                            22.0
+                        } else {
+                            20.0
+                        } * s,
+                        color,
+                        &mut budget,
+                    )?;
+                }
+            }
+            if matches!(scene.kind, SceneKind::Home { .. }) && !scene.message.is_empty() {
+                self.text(
+                    fonts,
+                    &scene.message,
+                    self.design_rect(52.0, 634.0, 1176.0, 62.0, s),
+                    20.0 * s,
+                    secondary,
+                    &mut budget,
+                )?;
+            }
+            if !scene.footer.is_empty() {
+                self.text(
+                    fonts,
+                    &scene.footer,
+                    self.design_rect(40.0, 688.0, 1200.0, 28.0, s),
+                    16.0 * s,
+                    secondary,
+                    &mut budget,
+                )?;
+            }
+            Ok(())
         }
         fn subtitles(
             &mut self,
@@ -2114,6 +3069,9 @@ mod android {
                     unsafe {
                         glDeleteTextures(1, &self.glyph_texture);
                         glDeleteTextures(1, &self.bitmap_texture);
+                        for entry in &self.poster_textures {
+                            glDeleteTextures(1, &entry.texture);
+                        }
                         glDeleteBuffers(1, &self.quad);
                         glDeleteProgram(self.program);
                         eglMakeCurrent(
@@ -2139,6 +3097,19 @@ mod android {
         }
     }
 
+    fn format_time(ms: u64) -> String {
+        let seconds = ms / 1000;
+        if seconds >= 3600 {
+            format!(
+                "{:02}:{:02}:{:02}",
+                seconds / 3600,
+                seconds / 60 % 60,
+                seconds % 60
+            )
+        } else {
+            format!("{:02}:{:02}", seconds / 60, seconds % 60)
+        }
+    }
     struct Shader(u32);
     impl Drop for Shader {
         fn drop(&mut self) {
@@ -2178,7 +3149,48 @@ mod android {
         // y-down coordinates to GL's bottom row rather than flipping the child
         // SurfaceControl (which would also flip the source crop).
         let vertex = shader(0x8B31, b"attribute vec2 position; uniform vec2 screen; uniform vec4 rect; uniform vec2 uv_size; uniform float slant; varying mediump vec2 uv; void main(){vec2 p=rect.xy+position*rect.zw; p.x+=(1.0-position.y)*slant; gl_Position=vec4(p/screen*2.0-1.0,0.0,1.0); uv=position*uv_size;}")?;
-        let fragment = shader(0x8B30, b"precision mediump float; uniform vec4 color; uniform sampler2D glyph; uniform int textured; varying mediump vec2 uv; void main(){if(textured==2){vec4 s=texture2D(glyph,uv); gl_FragColor=vec4(s.rgb*color.rgb*color.a,s.a*color.a);return;} float a=color.a; if(textured==1){a*=texture2D(glyph,uv).a;} gl_FragColor=vec4(color.rgb*a,a);}")?;
+        let fragment = shader(0x8B30, br#"
+precision mediump float;
+uniform vec4 color;
+uniform vec4 bottom_color;
+uniform vec4 shape;
+uniform vec4 appearance;
+uniform sampler2D glyph;
+uniform int textured;
+varying mediump vec2 uv;
+float rounded(vec2 p,vec2 size,float r){vec2 q=abs(p-size*0.5)-(size*0.5-vec2(r));return length(max(q,0.0))+min(max(q.x,q.y),0.0)-r;}
+vec4 over(vec4 base,vec3 rgb,float alpha){return vec4(rgb*alpha+base.rgb*(1.0-alpha),alpha+base.a*(1.0-alpha));}
+void main(){
+ if(textured==6){float a=texture2D(glyph,uv).a*color.a;gl_FragColor=vec4(color.rgb*a,a);return;}
+ if(textured==2||textured==5){vec4 s=texture2D(glyph,uv);float coverage=1.0;
+  if(textured==5){coverage=1.0-smoothstep(-0.6,0.6,rounded(uv*shape.xy,shape.xy,shape.z));}
+  gl_FragColor=vec4(s.rgb*color.rgb*color.a,s.a*color.a)*coverage;return;}
+ if(textured==3||textured==4){
+  vec4 c=mix(color,bottom_color,clamp(uv.y,0.0,1.0));vec4 outc=vec4(c.rgb*c.a,c.a);
+  float d=rounded(uv*shape.xy,shape.xy,shape.z);float coverage=1.0-smoothstep(-0.6,0.6,d);
+  if(textured==4){
+   float f=appearance.x;float p=appearance.y;float unit=appearance.z;float pressure=appearance.w;float boost=f*58.0*p;
+   float optics=mix(0.20,1.0,f)*(1.0-pressure*0.16);
+   float phase=mix(0.26,0.16+p*0.64,f);
+   float highlight=1.0-clamp((uv.x*shape.x+uv.y*shape.y)/(shape.x*0.94+min(shape.y*0.58,74.8*unit)),0.0,1.0);
+   outc=over(outc,vec3(1.0),highlight*(36.0+f*8.0+boost*0.5)*optics/255.0);
+   vec2 center=vec2(0.08+phase*0.92,mix(0.2,0.24+p*0.1,f));
+   float radial=length((uv-center)*(shape.xy/max(shape.x,shape.y)))/mix(0.5,0.44+p*0.22,f);
+   float radialAlpha=mix(40.0+f*14.0+boost,16.0+f*8.0+boost*0.5,clamp(radial/0.38,0.0,1.0));
+   radialAlpha*=1.0-smoothstep(0.38,1.0,radial);outc=over(outc,mix(vec3(1.0),vec3(214.0,236.0,255.0)/255.0,clamp(radial/0.38,0.0,1.0)),radialAlpha*optics/255.0);
+   vec2 ellipse=(uv-vec2(0.5,0.46))/vec2(0.46,0.28);float caustic=1.0-smoothstep(0.9,1.0,length(ellipse));
+   outc=over(outc,vec3(214.0,237.0,255.0)/255.0,caustic*(12.0+f*6.0+boost/3.0)*(1.0-uv.x*0.6)*optics/255.0);
+   float ripple=1.0-smoothstep(0.92,1.0,length((uv-vec2(0.47+f*p*0.06,0.69))/vec2(0.39,0.22)));
+   outc=over(outc,vec3(166.0,210.0,255.0)/255.0,ripple*(18.0+f*10.0+boost*0.5)*(1.0-uv.x)*optics/255.0);
+   outc=over(outc,vec3(220.0,235.0,255.0)/255.0,f*(22.0+boost*0.5)/255.0);
+   float edge=1.0-smoothstep(shape.w,shape.w+0.6,abs(d+shape.w*0.5));
+   outc=over(outc,vec3(242.0,247.0,255.0)/255.0,edge*(54.0+f*(30.0+p*42.0)+pressure*16.0)/255.0);
+   float inner=1.0-smoothstep(0.7*unit,1.2*unit,abs(d+2.0*unit));outc=over(outc,vec3(1.0),inner*mix(16.0,34.0,f)/255.0);
+  }
+  gl_FragColor=outc*coverage;return;
+ }
+ float a=color.a;if(textured==1){a*=texture2D(glyph,uv).a;}gl_FragColor=vec4(color.rgb*a,a);
+}"#)?;
         let program = unsafe { glCreateProgram() };
         unsafe {
             glAttachShader(program, vertex.0);
@@ -2232,6 +3244,7 @@ mod android {
         teardown: Option<Transaction>,
         physical_width: u32,
         physical_height: u32,
+        viewport: UiViewport,
         _render_thread_only: PhantomData<Rc<()>>,
     }
     impl UiRenderer {
@@ -2245,9 +3258,6 @@ mod android {
             physical_height: u32,
         ) -> Result<Self, UiError> {
             let (width, height) = raster_size(physical_width, physical_height)?;
-            if width < 320 || height < 180 {
-                return Err(UiError::InvalidSize);
-            }
             let refs = unsafe { NativeRefs::new(window) }?;
             // Reserve detach transaction up front, so shutdown does not depend
             // on another native transaction allocation succeeding under load.
@@ -2263,11 +3273,25 @@ mod android {
                 teardown: Some(teardown),
                 physical_width,
                 physical_height,
+                viewport: UiViewport::new(physical_width, physical_height),
                 _render_thread_only: PhantomData,
             })
         }
+        /// Update only the UI layout's available rectangle. No native video
+        /// geometry, codec format, dataspace or display mode is changed.
+        pub fn set_content_rect(&mut self, content: Option<UiRect>) -> Result<(), UiError> {
+            if thread::current().id() != self.thread {
+                return Err(UiError::WrongThread);
+            }
+            self.viewport =
+                UiViewport::new(self.physical_width, self.physical_height).with_content(content);
+            Ok(())
+        }
         pub fn raster_dimensions(&self) -> (u32, u32) {
             (self.gl.width, self.gl.height)
+        }
+        pub fn needs_animation_frame(&self) -> bool {
+            self.gl.animating
         }
         /// True = submitted. False = all buffers or bounded callback slots busy;
         /// no UI pixels or primary-window producer state are changed in that case.
@@ -2322,6 +3346,7 @@ mod android {
                     .map(|video| (overlay, video))
                 })
                 .transpose()?;
+            self.gl.viewport = self.viewport.mapped_to(self.gl.width, self.gl.height);
             self.gl.paint(index, scene, &mut self.fonts, overlay)?;
             let fence = self.gl.acquire_fence()?;
             let transaction = Transaction::new()?;
@@ -2435,9 +3460,8 @@ mod android {
 mod tests {
     use super::*;
     use crate::ui_scene::{UiCard, UiScene};
-    use std::sync::Arc;
     #[test]
-    fn caps_4k_without_changing_aspect_ratio() {
+    fn caps_only_the_ui_raster_not_the_native_video_output() {
         assert_eq!(raster_size(3840, 2160), Ok((1920, 1080)));
         assert_eq!(raster_size(4096, 2160), Ok((1920, 1012)));
         assert_eq!(raster_size(1080, 1920), Ok((607, 1080)));
@@ -2446,39 +3470,51 @@ mod tests {
         assert_eq!(raster_size(u32::MAX, 1080), Err(UiError::InvalidSize));
     }
     #[test]
-    fn focused_card_is_visible_and_cards_fit() {
-        for columns in 1..=4 {
-            for count in 1..=64 {
-                for focus in 0..count {
-                    let scene = UiScene {
-                        generation: 0,
-                        title: "标题 Title".into(),
-                        message: String::new(),
-                        footer: String::new(),
-                        items: Arc::from(
-                            (0..count)
-                                .map(|_| UiCard {
-                                    title: String::new(),
-                                    subtitle: String::new(),
-                                    badge: None,
-                                    enabled: true,
-                                })
-                                .collect::<Vec<_>>(),
-                        ),
-                        focus_index: focus,
-                        columns,
-                        overlay: false,
-                        controls_visible: true,
-                    };
-                    let layout = Layout::new(1920, 1080, &scene);
-                    assert!(layout.start <= focus && focus < layout.end);
-                    assert!(layout.end - layout.start <= columns * 3);
-                    for index in layout.start..layout.end {
-                        let rect = layout.card(index);
-                        assert!(rect.w > 0.0 && rect.h > 0.0);
-                        assert!(rect.x >= 0.0 && rect.y >= layout.grid.y);
-                        assert!(rect.x + rect.w <= 1920.1 && rect.y + rect.h <= 960.1);
+    fn controller_windows_use_the_actual_render_and_touch_geometry() {
+        use crate::{
+            ui::{Action, Item, Page, UiController},
+            ui_layout::UiLayout,
+            ui_scene::CardStyle,
+        };
+        for style in [CardStyle::Poster, CardStyle::GlassButton] {
+            for count in [1, 4, 5, 17, 64, 128] {
+                let mut controller = UiController::new();
+                controller.open(
+                    Page::Catalog,
+                    "标题 Title",
+                    (0..count)
+                        .map(|n| Item {
+                            card: UiCard::glass(n.to_string(), "").styled(style),
+                            action: Action::Back,
+                        })
+                        .collect(),
+                );
+                for _ in 0..count * 2 {
+                    let scene = controller.scene();
+                    for (w, h) in [(400, 225), (1280, 720), (1920, 1080), (3840, 2160)] {
+                        let layout = UiLayout::new(w, h, &scene);
+                        let focused = layout
+                            .rect(scene.focus_index)
+                            .expect("focused card must be painted");
+                        assert_eq!(
+                            layout
+                                .hit_test(focused.x + focused.w / 2.0, focused.y + focused.h / 2.0),
+                            Some(scene.focus_index)
+                        );
+                        for index in 0..scene.items.len() {
+                            let rect = layout.rect(index).unwrap();
+                            assert!(rect.w > 0.0 && rect.h > 0.0);
+                            assert!(rect.x >= 0.0 && rect.y >= 0.0);
+                            assert!(
+                                rect.x + rect.w <= w as f32 + 0.1
+                                    && rect.y + rect.h <= h as f32 + 0.1
+                            );
+                            if style == CardStyle::Poster {
+                                assert!((rect.h / layout.scale - 300.0).abs() < 0.01);
+                            }
+                        }
                     }
+                    controller.key(22);
                 }
             }
         }
@@ -2684,12 +3720,10 @@ mod tests {
     #[test]
     fn empty_scene_and_small_geometry_are_bounded() {
         let scene = UiScene::notice(0, "TVBox", "正在启动");
-        let layout = Layout::new(320, 180, &scene);
-        assert_eq!(layout.start, 0);
-        assert_eq!(layout.end, 0);
-        assert!((layout.scale - 1.0 / 6.0).abs() < 0.0001);
-        assert!(layout.margin >= 9.0 && layout.margin < 10.0);
-        assert!(layout.grid.w > 0.0 && layout.grid.h > 0.0);
+        let layout = crate::ui_layout::UiLayout::new(320, 180, &scene);
+        assert!(layout.rect(0).is_none());
+        assert_eq!(layout.hit_test(160.0, 90.0), None);
+        assert!((layout.scale - 0.25).abs() < 0.0001);
         assert_eq!(
             Rect {
                 x: 0.0,

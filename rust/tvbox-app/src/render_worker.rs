@@ -11,6 +11,9 @@ use std::thread::{self, JoinHandle};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DrawResult {
     Complete,
+    /// Submitted frame with an active finite focus/press transition. Retain only
+    /// the latest target and pace the next frame without a settled/idle timer.
+    Animate,
     Retry,
     Failed,
 }
@@ -177,9 +180,13 @@ fn render_loop<T: FrameTarget>(shared: Arc<Shared<T>>) {
             job.target.render(&job.snapshot, &mut owner)
         }))
         .unwrap_or(DrawResult::Failed);
-        if result == DrawResult::Retry {
+        if result == DrawResult::Retry || result == DrawResult::Animate {
+            let animate = result == DrawResult::Animate;
             let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
             state.active = false;
+            if animate {
+                state.completed = state.completed.max(sequence);
+            }
             if !state.stopping && !state.reset && state.pending.is_none() {
                 state.pending = Some(job);
             } else {
@@ -189,7 +196,10 @@ fn render_loop<T: FrameTarget>(shared: Arc<Shared<T>>) {
             if !state.stopping && !state.reset {
                 let _ = shared
                     .changed
-                    .wait_timeout(state, std::time::Duration::from_millis(5))
+                    .wait_timeout(
+                        state,
+                        std::time::Duration::from_millis(if animate { 16 } else { 5 }),
+                    )
                     .unwrap_or_else(|p| p.into_inner());
             }
             continue;
@@ -292,6 +302,74 @@ mod tests {
         join.join().unwrap();
     }
 
+    struct AnimatedTarget {
+        frames: Sender<u32>,
+        dropped: Sender<()>,
+        count: u32,
+        limit: u32,
+    }
+    impl FrameTarget for AnimatedTarget {
+        type Owner = ();
+        fn reset(_: &mut Self::Owner) {}
+        fn render(&mut self, _: &TvboxShellSnapshot, _: &mut Self::Owner) -> DrawResult {
+            self.count += 1;
+            self.frames.send(self.count).unwrap();
+            if self.count < self.limit {
+                DrawResult::Animate
+            } else {
+                DrawResult::Complete
+            }
+        }
+    }
+    impl Drop for AnimatedTarget {
+        fn drop(&mut self) {
+            let _ = self.dropped.send(());
+        }
+    }
+    #[test]
+    fn bounded_animation_settles_without_an_idle_render_backlog() {
+        let worker = RenderWorker::new().unwrap();
+        let (frames_tx, frames) = channel();
+        let (dropped_tx, dropped) = channel();
+        worker.submit(
+            AnimatedTarget {
+                frames: frames_tx,
+                dropped: dropped_tx,
+                count: 0,
+                limit: 3,
+            },
+            TvboxShellSnapshot::default(),
+            true,
+        );
+        for expected in 1..=3 {
+            assert_eq!(
+                frames.recv_timeout(Duration::from_secs(2)).unwrap(),
+                expected
+            );
+        }
+        dropped.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(frames.recv_timeout(Duration::from_millis(50)).is_err());
+        worker.flush();
+    }
+    #[test]
+    fn flush_cancels_an_active_animation_and_releases_its_target() {
+        let worker = RenderWorker::new().unwrap();
+        let (frames_tx, frames) = channel();
+        let (dropped_tx, dropped) = channel();
+        worker.submit(
+            AnimatedTarget {
+                frames: frames_tx,
+                dropped: dropped_tx,
+                count: 0,
+                limit: u32::MAX,
+            },
+            TvboxShellSnapshot::default(),
+            true,
+        );
+        frames.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.flush();
+        dropped.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
     #[test]
     fn host_render_panic_does_not_strand_flush() {
         let worker = RenderWorker::new().unwrap();

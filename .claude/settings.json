@@ -1,0 +1,13 @@
+{
+  "env": {
+    "CLAUDE_CODE_TMPDIR": "E:\\tools\\toolscache\\claude\\tmp",
+    "TEMP": "E:\\tools\\toolscache\\claude\\tmp",
+    "TMP": "E:\\tools\\toolscache\\claude\\tmp",
+    "TMPDIR": "E:\\tools\\toolscache\\claude\\tmp",
+    "CARGO_HOME": "E:\\tools\\cargo",
+    "RUSTUP_HOME": "E:\\tools\\rustup",
+    "GRADLE_USER_HOME": "E:\\tools\\toolscache\\tvbox\\gradle-home",
+    "ANDROID_USER_HOME": "E:\\tools\\toolscache\\tvbox\\android-user-home"
+  },
+  "plansDirectory": "E:\\tools\\toolscache\\claude\\plans"
+}

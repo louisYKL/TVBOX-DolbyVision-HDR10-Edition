@@ -170,6 +170,8 @@ pub struct TrackInfo {
     pub kind: TrackKind,
     pub mime: String,
     pub duration_us: Option<i64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
 }
 #[derive(Clone, Debug)]
 pub enum SessionEvent {
@@ -1372,6 +1374,8 @@ pub mod android {
                 kind,
                 mime: mime.into(),
                 duration_us: None,
+                width: u32::try_from(track.width).ok().filter(|w| *w > 0),
+                height: u32::try_from(track.height).ok().filter(|h| *h > 0),
             },
             format,
             base_format,
@@ -1413,7 +1417,9 @@ pub mod android {
                     }
                     continue;
                 }
-                return ffmpeg_format(track).map(Some);
+                let mut selected = ffmpeg_format(track)?;
+                selected.info.duration_us = demux.duration_us();
+                return Ok(Some(selected));
             }
             return if let TrackSelection::Index(index) = choice {
                 Err(SessionError::InvalidTrack { kind, index })
@@ -1459,6 +1465,16 @@ pub mod android {
                     kind,
                     mime,
                     duration_us,
+                    width: format
+                        .get_i32("width")
+                        .map_err(|e| codec_error(kind, e))?
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|v| *v > 0),
+                    height: format
+                        .get_i32("height")
+                        .map_err(|e| codec_error(kind, e))?
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|v| *v > 0),
                 },
                 format,
                 base_format: None,

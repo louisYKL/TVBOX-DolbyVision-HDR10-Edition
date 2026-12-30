@@ -1081,6 +1081,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
 name = "quick-xml"
 version = "0.37.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1845,11 +1851,13 @@ name = "tvbox-app"
 version = "0.3.16"
 dependencies = [
  "ab_glyph",
+ "base64 0.21.7",
  "cssparser",
  "encoding_rs",
  "getrandom",
  "html5ever",
  "jni",
+ "qrcodegen",
  "quick-xml",
  "scraper",
  "serde_json",
@@ -1913,6 +1921,9 @@ dependencies = [
 [[package]]
 name = "tvbox-subtitle"
 version = "0.3.16"
+dependencies = [
+ "quick-xml",
+]
 
 [[package]]
 name = "typenum"

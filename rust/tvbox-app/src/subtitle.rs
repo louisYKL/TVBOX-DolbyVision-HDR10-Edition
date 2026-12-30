@@ -3,7 +3,13 @@
 //! not cloned strings/bitmaps, and only one render borrower can mutate it at once.
 
 use std::sync::{Arc, Mutex};
-use tvbox_subtitle::{AssTrack, SubtitleFormat, TextTrack, Timeline};
+use tvbox_subtitle::{
+    ass::{
+        styled::{parse_scc_track, parse_stl_track, parse_ttml_track},
+        AssTrack,
+    },
+    SubtitleFormat, TextTrack, Timeline,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -11,6 +17,9 @@ pub enum Format {
     Vtt,
     Ass,
     Pgs,
+    Ttml,
+    Scc,
+    Stl,
 }
 impl Format {
     pub fn infer(uri: &str) -> Option<Self> {
@@ -23,6 +32,12 @@ impl Format {
             Some(Self::Ass)
         } else if path.ends_with(".sup") {
             Some(Self::Pgs)
+        } else if path.ends_with(".ttml") {
+            Some(Self::Ttml)
+        } else if path.ends_with(".scc") {
+            Some(Self::Scc)
+        } else if path.ends_with(".stl") {
+            Some(Self::Stl)
         } else {
             None
         }
@@ -48,6 +63,15 @@ impl Track {
                 .map_err(|error| error.to_string()),
             Format::Pgs => tvbox_subtitle::pgs::Track::load(bytes, timeline)
                 .map(Self::Pgs)
+                .map_err(|error| error.to_string()),
+            Format::Ttml => parse_ttml_track(bytes, timeline)
+                .map(Self::Ass)
+                .map_err(|error| error.to_string()),
+            Format::Scc => parse_scc_track(bytes, timeline)
+                .map(Self::Ass)
+                .map_err(|error| error.to_string()),
+            Format::Stl => parse_stl_track(bytes, timeline)
+                .map(Self::Ass)
                 .map_err(|error| error.to_string()),
         }
     }

@@ -84,15 +84,21 @@ extern "C" {
     pub(crate) fn AInputQueue_preDispatchEvent(queue: *mut c_void, event: *mut c_void) -> i32;
     pub(crate) fn AInputQueue_finishEvent(queue: *mut c_void, event: *mut c_void, handled: i32);
     pub(crate) fn AInputEvent_getType(event: *const c_void) -> i32;
+    pub(crate) fn AInputEvent_getSource(event: *const c_void) -> i32;
     pub(crate) fn AKeyEvent_getAction(event: *const c_void) -> i32;
     pub(crate) fn AKeyEvent_getKeyCode(event: *const c_void) -> i32;
     pub(crate) fn AKeyEvent_getMetaState(event: *const c_void) -> i32;
+    pub(crate) fn AKeyEvent_getRepeatCount(event: *const c_void) -> i32;
     pub(crate) fn AMotionEvent_getAction(event: *const c_void) -> i32;
     pub(crate) fn AMotionEvent_getMetaState(event: *const c_void) -> i32;
     pub(crate) fn AMotionEvent_getPointerCount(event: *const c_void) -> usize;
     pub(crate) fn AMotionEvent_getPointerId(event: *const c_void, index: usize) -> i32;
     pub(crate) fn AMotionEvent_getX(event: *const c_void, index: usize) -> f32;
     pub(crate) fn AMotionEvent_getY(event: *const c_void, index: usize) -> f32;
+    pub(crate) fn AMotionEvent_getEventTime(event: *const c_void) -> i64;
+    pub(crate) fn AMotionEvent_getToolType(event: *const c_void, index: usize) -> i32;
+    pub(crate) fn AMotionEvent_getButtonState(event: *const c_void) -> i32;
+    pub(crate) fn AMotionEvent_getAxisValue(event: *const c_void, axis: i32, index: usize) -> f32;
     pub(crate) fn ANativeActivity_finish(activity: *mut NativeActivity);
     pub(crate) fn AAssetManager_open(
         mgr: *mut c_void,

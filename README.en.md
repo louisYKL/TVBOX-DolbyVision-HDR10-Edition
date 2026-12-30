@@ -1,106 +1,72 @@
-<div align="center">
-
 # TV BOX Dolby Vision / HDR10 Support Edition
 
-> A TVBox branch for Android TV, phones, and tablets, focused on hardware decoding, HDR, subtitles, and bounded streaming caches.
+A TVBox branch for Android TV, phones, and tablets.
 
-<p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.16"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.16-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
-  <img alt="Platform" src="https://img.shields.io/badge/platform-Android%20TV%20%2F%20Android-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
-  <img alt="HDR" src="https://img.shields.io/badge/HDR-HDR10%20%7C%20HDR10%2B%20%7C%20Dolby%20Vision-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
-</p>
+[简体中文](README.md) · [Migration status](rust/MIGRATION.md) · [Legacy parity checklist](PARITY.md) · [Changelog](CHANGELOG.md)
 
-<p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.16">Download 0.3.16</a> ·
-  <a href="README.md">简体中文</a> ·
-  <a href="CHANGELOG.md">Changelog</a>
-</p>
+## Status: full-feature Rust restoration in progress
 
-</div>
+**The goal is to reproduce the original application's UI, design, interactions, and all features in Rust, not to ship a simplified replacement. That goal has not been completed.**
 
-## Downloads
+Previous statements that 0.3.16 completed a “100% Rust rewrite” and all performance optimization were unsupported. Zero DEX files, host tests, cross-compilation, and signing checks do not establish UI/functional equivalence, legacy-data migration, or device performance.
 
-The 32-bit and 64-bit variants share playback code and buffering policy. Published packages retain the existing signing certificate; updating the same variant preserves settings and playback history.
+- Reference baseline: the original source and resources in Git commit `c78a174`.
+- Current restoration includes the seven original Home actions and category rail, detail metadata and separate playback lines/episodes/reversal, a search screen that retains its keyboard, live groups and multiple URLs, shared drawing/touch geometry, and basic Liquid Glass painting.
+- Poster loading uses bounded Rust HTTP/cache code and Android framework `BitmapFactory` JPEG/PNG/WebP decoding, including API 29 support. The shipped FFmpeg SDK does not supply these image decoders.
+- Exact visual matching, the complete settings/dialog inventory, full live/player behavior, subscription history/legacy formats, SQLite/Hawk migration, backup/restore, local file management, and full subtitle presentation remain incomplete.
 
-| Package | ABI | Devices |
-| --- | --- | --- |
-| [TVBox_v0.3.16_arm32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.16/TVBox_v0.3.16_arm32.apk) | `armeabi-v7a` | 32-bit Android TVs, smart screens, and boxes |
-| [TVBox_v0.3.16_arm64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.16/TVBox_v0.3.16_arm64.apk) | `arm64-v8a` | 64-bit phones, tablets, and boxes |
+See [PARITY.md](PARITY.md). No new build is considered a functionally equivalent release until the checklist and device acceptance are complete.
 
-The version is `0.3.16` with `versionCode 30016`. `SHA256SUMS.txt` accompanies the release. Previous changes remain in the [changelog](CHANGELOG.md).
+## Existing release
 
-## 0.3.16 100% Pure-Rust Architecture
+The ARM32/ARM64 APKs on the [0.3.16 release page](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.16) are from the earlier Rust migration. **They are not APKs of this restoration work and have not passed legacy parity acceptance.** Their UI and features differ from the original.
 
-- **Pure-Rust Native Android App**: Removed all legacy Java application code, ExoPlayer, Doikki, QuickJS-Java, Chaquopy/Pyramid-Java, C++ JNI bridges, and Gradle build scripts. Both release APKs ship with `android:hasCode="false"` (**0 DEX files**), launching directly into Rust via `android.app.NativeActivity` (`ANativeActivity_onCreate`) with an OpenGL ES 3 UI and `AFontMatcher` + `ab_glyph` system font rendering.
-- **Native Playback & Subtitles**: Statically linked FFmpeg 8 demuxing (`--wrap=avio_find_protocol_name`) integrated with `reqwest`/`rustls` HTTP/HTTPS and bounded 24 MiB Range caching, Android NDK `AMediaCodec`, `AAudio`, HEVC RPU/EL filtering, PCM downmix, strict HDR/DV/HLG/HDR10+ evidence matrix, `ASurfaceControl` output control, and native SRT/VTT/ASS/PGS subtitle engines.
-- **Crawlers & Compatibility**: Embedded `rquickjs` QuickJS worker pool (up to 3 bounded 16 MiB runtimes with native crypto/DOM hosts), isolated Python 3.11 UDS subprocess pool with pure-Rust runner (`libtvbox_python_worker.so`, automatic `python311.zip` extraction from APK assets), JAR compatibility scheduler, WebDAV browser, and local management HTTP server.
+A matching package name and signing certificate do not migrate old SQLite/Hawk settings, favorites, or history. Preserve old application data and backups before upgrading. The current Rust JSON store is not equivalent to the original storage.
 
-See the [release notes](release-notes-v0.3.16.md), [migration status](rust/MIGRATION.md), and [CHANGELOG](CHANGELOG.md) for verification details.
+## Architecture and dependency boundary
 
-## Preview
+Rust implements application entry, screen/input state, services, and native rendering control. This does **not** mean Android, FFmpeg, QuickJS, CPython, or the JAR compatibility runtime has been reimplemented in Rust.
 
-<p align="center">
-  <img src="1.jpg" alt="TVBOX preview 1" width="48%">
-  <img src="2.webp" alt="TVBOX preview 2" width="48%">
-</p>
+| Crate | Responsibility |
+| --- | --- |
+| `tvbox-app` | NativeActivity, screens/input, EGL/GLES, fonts, subscription runtime, WebDAV, management |
+| `tvbox-player` | FFmpeg demux, AMediaCodec, AAudio, media clock, Range sources, HEVC/PCM paths |
+| `tvbox-media` | HDR/Dolby Vision/HLG/HDR10+ classification and video output metadata |
+| `tvbox-network` | Shared reqwest/rustls pool, bounded HTTP/Range, local HTTP server |
+| `tvbox-compat` | QuickJS, Python UDS, JAR, crypto/DOM hosts, resource budgets |
+| `tvbox-config` | Subscription model and atomic JSON settings/history/favorites |
+| `tvbox-subtitle` | SRT/WebVTT/ASS/PGS parsing and timelines; full presentation is incomplete |
 
-## Playback, HDR, and audio
+The APK uses `android.app.NativeActivity` and `android:hasCode="false"`. The renderer requests an **OpenGL ES 2** context; linking a GLES library does not verify ES 3 rendering.
 
-- Video uses hardware Android `MediaCodec` decoders exposed by the device. An app setting cannot add unsupported decoding capabilities.
-- HDR classification combines video-track information, PQ/HLG, HDR metadata, and Dolby Vision/HDR10+ markers rather than relying on a filename, bit depth, or wide gamut alone. With playback controls visible, the badge shows the identified video resolution and HDR/SDR state.
-- Devices with the necessary decoding and display capabilities retain native Dolby Vision. Other devices use HDR10/HLG/SDR fallback only when the source supplies that compatible base layer. The app requests the appropriate output mode; actual output also depends on firmware, codec, display, and the format profile.
-- HDR display brightness remains device-controlled. Unstyled HDR text uses light-gray glyphs and a black outline; ASS/SSA, styled text, and PGS/VobSub bitmap subtitles retain their source presentation. SDR keeps the original subtitle style.
-- Audio is demuxed via statically linked FFmpeg 8 and decoded with Android `AMediaCodec`; PCM downmixing runs natively in Rust (with ARMv7/ARM64 NEON auto-vectorization) and outputs through `AAudio`.
-- On touch devices, a single tap shows or hides the controls, and a double tap toggles playback. Transport buttons and TV remotes also control playback.
+## Playback, HDR, and performance
 
-## WebDAV and external subtitles
+- Hardware decoding, AAudio, HDR evidence classification, and video producer color-space control exist. Correct physical HDR/DV output still needs device/content/display-chain validation.
+- Full transport controls, passthrough, external player compatibility, and subtitle effects have not all been ported. A menu entry or parser is not evidence of a completed feature.
+- Rendering, services, demux, and decode use separate owners with bounded queues/caches and topology-aware thread budgets.
+- Parallel source search uses an atomic task index, not a full work-stealing queue. NEON build flags do not prove every hot path is vectorized or optimal.
+- No completed device frame-time, PSS/peak-memory, startup-time, multicore-scaling, or HDR acceptance report exists. “Fully optimized” is not a supported claim.
 
-Save a WebDAV URL, username, and password in Settings, then browse and play remote files from the Home screen's Local entry. An AList HTTP URL can use `http://device-address:5244/dav/`; an HTTPS hostname or IP can use `https://server-address/dav/` (default port `443` when omitted).
+## Offline Windows builds
 
-Same-name sibling subtitles can load automatically. The native Rust subtitle engine supports SRT, WebVTT, ASS/SSA, and PGS bitmap subtitles with strictly bounded memory arenas and caches.
+Source edits stay in this repository; tools, dependencies, caches, and artifacts stay under `E:\tools`.
 
-Local browsing is limited to directories Android permits the app to read and never bypasses system permissions.
-
-## Port 9978 input page
-
-The native Rust management HTTP server starts with the application. Open `http://device-IP:9978/api` from a browser on the same network. If the port is occupied, use the actual address shown in the app.
-
-1. Enter one subscription URL, live URL, WebDAV URL, username, or password in the web page.
-2. Confirm that individual field. Its open application input updates immediately; otherwise the value waits in memory until the matching settings dialog opens.
-3. Confirm inside the application's settings dialog to save and apply the change. Browser confirmation and Enter do not confirm the app dialog, restart the app, or start playback.
-
-The five fields do not overwrite each other. Empty values can clear a field. Unsaved browser inputs do not survive an application restart.
-
-## Multicore scheduling and memory boundaries
-
-- **Topology-aware multicore utilization (`DeviceTopology`)**: Automatically scales across `1..=128` logical threads with compact worker stacks (`256 KiB` on 32-bit, `512 KiB` on 64-bit). Multi-source search uses a lock-free atomic work-stealing queue to eliminate slow-source tail latency; demux, video decode, audio decode, GPU render, and native service threads run concurrently with generation-fenced cancellation.
-- **Bounded memory pools**: Range streaming windows (24 MiB slab pool), subtitle arenas, PGS frame cache, script pools (up to 3 × 16 MiB QuickJS runtimes and up to 2 isolated Python UDS workers), and command/event queues all enforce explicit byte budgets.
-
-## Local build
-
-Offline Windows builds use tools and caches strictly under `E:\tools` and `E:\tools\toolscache\tvbox`, with the historical keystore at `E:\tools\tvbox\signing\debug.keystore`. Run from the repository root:
+From the repository root in PowerShell 7:
 
 ```powershell
+.\scripts\check-rust.ps1 -Tests -Format
 .\build-local.ps1
 .\scripts\verify-local.ps1 -RunId '<build-run-id>'
 ```
 
-The script runs `cargo fmt --all -- --check` and `cargo test --offline --locked --workspace` (238 tests), cross-compiles `armeabi-v7a` (with `+neon`) and `arm64-v8a` pure-Rust `libtvbox_app.so`, packages and signs both 0-DEX APKs (`16 KiB` LOAD alignment), saves APKs, SHA-256 checksums, and reports under `E:\tools\tvbox\artifacts\<build-run>`, and removes per-run intermediates on exit. See [the build environment guide](BUILD_ENV.md) for details.
+`check-rust.ps1` runs offline workspace tests and ARM32/ARM64 checks with separate E-drive logs. `build-local.ps1` saves APKs/checksums/logs under `E:\tools\tvbox\artifacts\<run>`. The verifier checks packaging, ELF, and signing, not application launch, shaders, UI equivalence, or playback.
 
-```text
-rust/
-├── tvbox-app/       Android NativeActivity entry, OpenGL ES 3 UI, fonts, WebDAV, management server & runtime
-├── tvbox-player/    Static FFmpeg 8 demuxer, AMediaCodec, AAudio, Range cache & HEVC/PCM hot paths
-├── tvbox-media/     Strict HDR / Dolby Vision / HLG / HDR10+ evidence matrix & ASurfaceControl output
-├── tvbox-network/   Shared reqwest + rustls pool, bounded Range pool & local HTTP server
-├── tvbox-compat/    rquickjs pool, isolated Python UDS pool (libtvbox_python_worker.so), JAR & crypto hosts
-├── tvbox-config/    Single-document subscription parser, structured ext & atomic JSON user store
-└── tvbox-subtitle/  Native SRT / WebVTT / ASS / PGS bitmap subtitle parser & timeline index
-scripts/             Offline E:\tools build environment isolation and pure-Rust APK/ELF/signature verifier
-```
+See [BUILD_ENV.md](BUILD_ENV.md). The active Claude session's own C-drive runtime/cache is a separate unresolved environment issue; subprocess redirection alone does not establish complete C-drive cleanup.
 
-## Community and notes
+## Design references and community
 
-- [Contributing](CONTRIBUTING.md) · [Support](SUPPORT.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
-- This project bundles no media catalog, live playlist, or subscription source. Use content you are authorized to access.
-- `tvOS`, `iOS`, `Apple TV`, `Dolby Vision`, `HDR10`, and `HDR10+` belong to their respective owners.
+`1.jpg` and `2.webp` are design references, not current Rust application screenshots or legacy-parity evidence.
+
+[Contributing](CONTRIBUTING.md) · [Support](SUPPORT.md) · [Security](SECURITY.md)
+
+No media catalog, live playlist, or subscription is bundled. Use content you are authorized to access. `tvOS`, `iOS`, `Apple TV`, `Dolby Vision`, `HDR10`, and `HDR10+` belong to their respective owners.

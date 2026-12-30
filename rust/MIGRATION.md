@@ -1,22 +1,55 @@
-# TVBox 0.3.16 纯 Rust 架构迁移状态
+# Rust 迁移与验收状态
 
-本项目已完成 **100% Rust 重构**，移除了全部旧 Java 应用代码、ExoPlayer、Doikki、QuickJS-Java、Chaquopy/Pyramid-Java、C++ JNI 桥接与 Gradle 构建体系。
+更新时间：2026-12-30。
 
-## 架构总览（7 个 Rust Workspace Crates）
+## 结论
 
-- **`tvbox-app`**：Android `NativeActivity` 入口（`ANativeActivity_onCreate`）、独立渲染线程与 OpenGL ES 3 GPU UI、系统字体光栅化（`AFontMatcher` + `ab_glyph`）、业务逻辑运行时（订阅/点播/直播/搜索/历史/收藏/设置/WebDAV/本地管理服务/代理桥/DOM 解析宿主）与内置 Python SDK 自动释放。
-- **`tvbox-player`**：原生播放管线（单所有权 FFmpeg 8 静态解复用 + `--wrap=avio_find_protocol_name`、NDK `AMediaCodec` 编解码、AAudio 音频输出、Range 分片缓存与 HTTP 数据源、HEVC RPU/EL 过滤、PCM 下混、字节标记扫描、播放时钟与代际栅栏）。
-- **`tvbox-media`**：严格 HDR / Dolby Vision / HLG / HDR10+ 证据矩阵判定与 `ASurfaceControl` 色彩空间 / 静态元数据输出控制。
-- **`tvbox-network`**：`reqwest` + `rustls` 共享连接池、有界请求/响应体与 24 MiB Range 池、本地管理 HTTP 服务、严格重定向与取消策略。
-- **`tvbox-compat`**：`rquickjs` 原生 QuickJS 引擎池（最多 3 个 16 MiB Runtime + 单核前台模式）、隔离 Python UDS 子进程池与独立 Rust 引导器（`libtvbox_python_worker.so`，最多 2 worker）、JAR 兼容调度与缓存、AES/RSA/Hash/Base64 原生加解密宿主、跨池 CPU/内存有界治理与 1..128 核拓扑适配。
-- **`tvbox-config`**：单文档订阅解析、结构化 `ext` 与坏源诊断、原子 JSON 持久化与用户状态（历史/收藏/设置）。
-- **`tvbox-subtitle`**：原生 SRT / VTT / ASS（样式与覆盖标签）/ PGS（完整段流与 RLE 位图解码）字幕解析与时间线索引。
+**未完成旧版全功能/视觉等价迁移，不具备以“完整复现”名义发布的条件。** 旧版对照来自 Git `c78a174`，不以先前简化 Rust APK 为设计基线。详细清单见 [PARITY.md](../PARITY.md)。
 
-## 打包与本地验收记录
+此前“完成 100% Rust 重构”和“所有性能优化完成”的声明已在本地文档中撤回。删除旧应用代码不是移植功能；`hasCode=false`、0 DEX、编译和签名通过不是功能验收。
 
-- **APK 形态**：`android:hasCode="false"`，启动入口为 `android.app.NativeActivity`（`android.app.lib_name = tvbox_app`），包内 **0 个 `classes*.dex` 文件**。
-- **双 ABI 输出**：
-  - `TVBox_v0.3.16_arm32.apk`（`armeabi-v7a`，`ELF32 ARM`，4 个 `0x4000` 16 KiB 对齐 LOAD 段）
-  - `TVBox_v0.3.16_arm64.apk`（`arm64-v8a`，`ELF64 AArch64`，4 个 `0x4000` 16 KiB 对齐 LOAD 段）
-- **测试覆盖**：`cargo fmt --all -- --check` 通过；`cargo test --offline --locked --workspace` 全部 238 项单元测试与集成测试 0 警告、0 失败通过；`verify-local.ps1` 校验包名、版本 30016/0.3.16、minSdk 29、资源表、历史签名证书、0 DEX、ELF 架构/16 KiB 对齐与导出符号全部通过。
-- **说明**：上述验证为主机回归测试、双 ABI 交叉编译与 APK/ELF/签名校验结果，不包含真机 HDMI HDR/DV 硬件输出实测。
+## 当前架构
+
+七个 Rust workspace crates：`tvbox-app`、`tvbox-player`、`tvbox-media`、`tvbox-network`、`tvbox-compat`、`tvbox-config`、`tvbox-subtitle`。
+
+- 应用入口、状态、输入、服务调度、原生渲染控制由 Rust 实现。
+- EGL pbuffer/AHardwareBuffer/SurfaceControl 是独立 UI 子层，不占用 MediaCodec 视频生产者；当前请求 ES 2 上下文。
+- FFmpeg、QuickJS、CPython、Android 框架/JVM 等仍是非 Rust 的系统或第三方依赖。
+- 新海报解码调用系统 BitmapFactory，先读尺寸并限制源像素，再采样/缩小/转换为预乘 RGBA；支持 API 29。当前 FFmpeg SDK 未包含所需图片解码器。
+- JSON 设置/历史/收藏不是旧 SQLite/Hawk 存储的兼容替代；旧数据导入和备份恢复尚未完成。
+
+## 本轮已实现但尚未全部设备验收
+
+- 旧版首页七个入口、顶部来源/分类栏，默认来源恢复。
+- 详情元数据、分线路选集、正倒序/集数分组、收藏真正切换。
+- 搜索保留键盘和输入，指定搜索源；直播分组与所有播放 URL。
+- 按页面角色绘制，而非一套通用菜单；共享触摸/遥控器几何。
+- 原 Apple TV 调色板统一；深色材质底层/阴影与克制高光提升文字对比，亮色焦点使用深色字，海报标签有独立深色遮罩。420ms 焦点、80ms 按压/180ms 松开均有限时，按住/静置不申请动画帧；精确壁纸/字体/截图对照未完成。
+- 按钮使用真实缓存字形宽度、有界单行居中与 Unicode 省略号；共享命中区域不随视觉缩放变动。遥控器、触摸、鼠标按压与生命周期/导航/拖动取消接入原生输入。
+- 有界海报 CPU 缓存、JNI 图片路径、持有像素所有权的 GPU 纹理缓存。
+- 原远程网页资源/五字段表单、独立内存草稿、UTF-16 64K 上限与实际填入回执恢复；只填草稿、不自动保存。原 `/action` search/push/api 路由有回归；本地文件管理核心已接入有界 root-relative 列表、目录优先/隐藏排除、二进制读取、mkdir/delete、multipart 上传和 canonical containment；外部存储根目录、ZIP 安全解压和大文件分块仍缺失。
+- 30/50/100 历史保留及原子裁剪、同任务双字段配置/显式清空和部分失败反馈、WebDAV 显式端口/密码单独认证有离线回归。
+- 订阅双字段与 WebDAV 三字段联合弹窗已接入；远程字段集只填对应草稿，输入完成/Enter不提交；WebDAV 统一校验和单次原子写入，失败保留全部草稿，成功回执有 generation 栅栏。固定三宽控制键与30字符分页有多分辨率命中回归；Push 页面已接入有界 QR（原地址 payload、四模块静区、共享 RGBA/纹理）和“推送剪贴板内容”首项 JNI 读取，剪贴板通过 UTF-16/控制字符/字节上限后以 `push_agent` 进入原生播放；兼容 `GET /push/<url>` 和标准/URL-safe `b64:` payload，均经过访问码、Origin 和 URL 预算；权限和设备视觉仍未完成。
+- 原720宽地址历史弹窗、选中标记、成对值/删除控件及六行分页已接入；当前项不能删除，删除持久化后留在弹窗，陈旧结果不修改页面。直播历史明确选择只更新保存的别名、回执后恢复父表单直播草稿，不起播、不重排；配置历史只提交点播字段。API/直播地址历史重复项保留原位置，新项插入首位并限制30项，搜索历史仍独立最近优先；实际视觉/设备交互仍待完成。
+- WebDAV 专用列表恢复原返回/设置/刷新、路径/真实空状态和六行分页，目录成功后才提交有界路径/焦点栈。显式 Arc 列表/索引绑定播放，不可播放文件不起播；同名字幕按原优先级读取，失败仍可播放；picker 成功回执才替换旧字幕。首轮失败保留请求目录、页间/标题按钮焦点恢复、禁止认证重定向有回归。浏览器使用原视频图标、左对齐文本和不透明底层；TTML、SCC、STL 已用有界解析器接入同一 ASS 字形轨道；实际渲染/播放和原格式设备对照仍未验收。
+- 播放 HUD 绑定实际位置、暂停、时长、分辨率和 HDR 事件；全部旧版播放器控制仍未迁移。
+
+## 验证分层
+
+1. **主机回归**：2026-12-30 21:54:07 完整 workspace **427 项测试通过，0 失败**，其中 tvbox-app 205 项。新增有界文件 root-relative 列表/排序/隐藏项、二进制读取、目录创建标记、文件/目录删除、multipart 上传、canonical containment 和请求预算回归；此前有界 QR payload/像素/四模块静区/共享缓存、剪贴板文本 UTF-16 边界、Push QR/clipboard `push_agent`、兼容 `GET /push/<url>`/`b64:`、TTML/SCC/STL、WebDAV 及地址历史顺序检查仍通过。上一完整检查21:29:37为423项，21:13:15为420项。
+2. **Android Rust 检查**：同一轮 ARM32/ARM64 release `cargo check` 通过，日志无编译警告；涵盖 Android 条件编译代码，不是 APK 链接、GLSL 驱动编译或设备运行验证。最新日志位于 `E:\tools\toolscache\tvbox\rust-parity-{host,armeabi-v7a,arm64-v8a}-20261230-215407-f21bbc01.log`，使用 E 盘现有离线锁定依赖。
+   管理页面 script.js 的 Node 语法检查另行通过；浏览器及文件管理行为未验收。
+3. **APK/ELF/签名**：此前 0.3.16 的双 ABI 包通过打包校验；这些包不是本轮恢复后的构建。
+4. **运行/视觉/功能**：本轮原生启动、GLSL 驱动编译、实际海报解码、全部交互和旧版截图比较尚未验收。
+5. **性能/HDR**：真机帧耗时、PSS、起播/缓存、多核扩展性、HDR/DV/HLG/HDR10+ 输出待实测。
+
+不能跨层推断：第 1～3 层通过，不说明第 4～5 层通过。
+
+## 发布门槛
+
+- 清单中旧功能逐项实现并有可重复验收依据，无空菜单/无效设置代替功能。
+- 双 ABI 链接、安装、生命周期和遥控器/触摸验证；原版与 Rust 页面对照。
+- 旧数据、设置/历史/收藏迁移及备份恢复验证。
+- 有授权测试源与媒体的 JS/Python/JAR/直播/点播/字幕回归。
+- 真机播放及性能/HDR 报告；明确设备与格式限制。
+- 最终接受的代码和 APK 再同步 GitHub main/发布页，不把未完成工作标为完整正式版。
