@@ -65,7 +65,7 @@ impl<T: FrameTarget> RenderWorker<T> {
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("tvbox-native-render".into())
-            .stack_size(512 * 1024)
+            .stack_size(tvbox_compat::DeviceTopology::detect().worker_stack_bytes)
             .spawn(move || render_loop(worker_shared))?;
         Ok(Self {
             shared,
@@ -390,3 +390,4 @@ mod tests {
         assert_eq!(dropped.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
     }
 }
+
