@@ -3816,14 +3816,29 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
         }
     };
     let local_server = management.start().ok();
-    if !activity_ref.internal_data_path.is_null() {
-        let root = std::path::PathBuf::from(
-            unsafe { CStr::from_ptr(activity_ref.internal_data_path) }
-                .to_string_lossy()
-                .into_owned(),
-        )
-        .join("files");
-        let _ = management.set_file_root(root);
+    // NativeActivity exposes both app-private and app-specific external data
+    // directories.  Prefer the external directory so the management page can
+    // operate on the same user-visible storage as the legacy app.  A few OEM
+    // launchers return the parent directory instead of its `files` child, so
+    // try both documented forms and fall back to the private directory when
+    // external storage is unavailable or read-only.
+    let mut file_root_set = false;
+    for raw in [activity_ref.external_data_path, activity_ref.internal_data_path] {
+        if raw.is_null() {
+            continue;
+        }
+        let base = std::path::PathBuf::from(
+            unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned(),
+        );
+        for candidate in [base.clone(), base.join("files")] {
+            if management.set_file_root(candidate) {
+                file_root_set = true;
+                break;
+            }
+        }
+        if file_root_set {
+            break;
+        }
     }
     // Framework image decoding retains only JavaVM/eventfd, no Activity pointer.
     let vm = unsafe { jni::JavaVM::from_raw(activity_ref.vm.cast()) }
