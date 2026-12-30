@@ -796,6 +796,7 @@ struct Backend {
     python_sources: HashSet<String>,
     jar_artifacts: HashMap<String, JarArtifact>,
     proxy: crate::proxy::ProxyBridge,
+    m3u8_source: Option<String>,
 }
 impl Backend {
     fn new(
@@ -848,6 +849,7 @@ impl Backend {
             python_sources: HashSet::new(),
             jar_artifacts: HashMap::new(),
             proxy,
+            m3u8_source: None,
         };
         if let Some(stored) = backend
             .configuration
@@ -2012,6 +2014,9 @@ impl Backend {
         body.hash(&mut hasher);
         let source = format!("m3u8-{:#x}", hasher.finish());
         let content = Arc::clone(&body);
+        if let Some(previous) = self.m3u8_source.replace(source.clone()) {
+            self.proxy.remove(&previous);
+        }
         self.proxy.register(
             source.clone(),
             Arc::new(move |_params, _token| {
@@ -2585,6 +2590,22 @@ impl Backend {
                 if !multi_line {
                     model.groups.truncate(1);
                 }
+                if let Some(record) = self
+                    .user
+                    .history(&id, &model.id)
+                    .map_err(|error| error.to_string())?
+                {
+                    if !record.play_flag.is_empty() {
+                        if let Some(index) = model
+                            .groups
+                            .iter()
+                            .position(|group| group.flag == record.play_flag)
+                        {
+                            model.header.active_flag = index;
+                        }
+                    }
+                    model.header.reversed = record.reverse_sort;
+                }
                 model.header.preview_enabled = self
                     .user
                     .setting("show_preview")
@@ -2708,9 +2729,25 @@ impl Backend {
                 items = records
                     .into_iter()
                     .map(|record| {
+                        let subtitle = if favorites {
+                            "收藏".to_string()
+                        } else if record.play_flag.is_empty() {
+                            format!(
+                                "{} ms · 第 {} 集",
+                                record.position_ms,
+                                record.play_index.saturating_add(1)
+                            )
+                        } else {
+                            format!(
+                                "{} · {} ms · 第 {} 集",
+                                record.play_flag,
+                                record.position_ms,
+                                record.play_index.saturating_add(1)
+                            )
+                        };
                         let mut entry = item(
                             record.title,
-                            format!("{} ms", record.position_ms),
+                            subtitle,
                             ui::Action::Detail {
                                 source: record.source,
                                 id: record.id,

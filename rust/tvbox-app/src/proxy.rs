@@ -67,6 +67,13 @@ impl ProxyBridge {
             .unwrap_or_else(|p| p.into_inner())
             .clear();
     }
+    pub fn remove(&self, source: &str) {
+        self.0
+            .handlers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(source);
+    }
     pub fn close(&self) {
         self.0
             .closed
