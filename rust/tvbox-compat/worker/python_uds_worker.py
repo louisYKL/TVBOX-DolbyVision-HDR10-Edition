@@ -489,7 +489,17 @@ class Spider:
         return None
 
     def isVideoFormat(self, url):
-        return False
+        if type(url) is not str or not url.strip():
+            return False
+        # Match the legacy Spider helper's purpose without making a network
+        # request.  Query and fragment components are ignored and the suffix
+        # comparison is case insensitive.
+        path = url.split("?", 1)[0].split("#", 1)[0].rstrip().lower()
+        return path.endswith((
+            ".m3u8", ".m3u", ".mpd", ".mp4", ".m4v", ".mkv", ".webm",
+            ".mov", ".avi", ".flv", ".ts", ".m2ts", ".wmv", ".rm", ".rmvb",
+            ".mpeg", ".mpg", ".3gp",
+        ))
 
     def manualVideoCheck(self):
         return False

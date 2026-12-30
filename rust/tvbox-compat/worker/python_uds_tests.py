@@ -214,6 +214,13 @@ class Spider(Base):
         with self.assertRaises(w.ProtocolError): w.Response({"status": 200, "headers": {}, "body_base64": "bad!"})
         with self.assertRaises(w.UnsupportedSdk): w.DomNode("x").getparent()
 
+    def test_spider_video_format_helper_handles_urls_and_query_strings(self):
+        spider = w.Spider()
+        self.assertTrue(spider.isVideoFormat("https://cdn.invalid/movie.MP4?token=x"))
+        self.assertTrue(spider.isVideoFormat("https://cdn.invalid/live.m3u8#now"))
+        self.assertFalse(spider.isVideoFormat("https://cdn.invalid/page.html"))
+        self.assertFalse(spider.isVideoFormat(None))
+
     def test_response_headers_and_bounded_content_iteration_match_requests(self):
         response = w.Response({"status": 200, "headers": {"Content-Type": "text/plain"},
                                "body_base64": base64.b64encode(b"abcdef").decode("ascii")})

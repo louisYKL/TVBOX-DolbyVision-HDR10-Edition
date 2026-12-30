@@ -1973,7 +1973,7 @@ impl ActivityState {
                     config,
                 )
             }
-            "rtsp" | "rtmp" | "rtmps" | "srt" | "udp" | "tcp" | "rtp" => {
+            "rtsp" | "rtsps" | "rtmp" | "rtmps" | "srt" | "udp" | "tcp" | "rtp" => {
                 PlaybackSession::open_ffmpeg(url.to_string(), headers, Some(window), config)
             }
             "file" => match parsed.to_file_path() {
