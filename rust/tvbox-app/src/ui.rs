@@ -2151,7 +2151,12 @@ impl UiController {
                 return None;
             }
             if code == 66 {
-                return self.commit_live_number();
+                // OK commits a pending numeric channel entry. With no
+                // digits, the same key opens the live drawer like the
+                // original remote interaction.
+                if let Some(action) = self.commit_live_number() {
+                    return Some(action);
+                }
             }
             return match code {
                 19 => self.next_live(-1),
@@ -3991,5 +3996,26 @@ mod tests {
         ));
         ui.key(23);
         assert!(ui.scene().validate());
+    }
+
+    #[test]
+    fn live_ok_without_numeric_entry_opens_drawer() {
+        let mut ui = UiController::new();
+        let generation = ui.open(Page::Live, "直播", vec![]);
+        let channels = vec![crate::live::Channel {
+            name: "一台".into(),
+            group: "分组".into(),
+            urls: vec!["https://a/1".into()],
+            logo: None,
+            epg_id: None,
+            epg_now: None,
+            password: None,
+        }];
+        ui.show(generation, Page::Live, "直播".into(), live_items(channels), "".into());
+        assert!(ui.key(66).is_none());
+        assert!(matches!(
+            ui.scene().kind,
+            crate::ui_scene::SceneKind::Live { drawer_visible: true, .. }
+        ));
     }
 }
