@@ -40,7 +40,9 @@ struct Invocation {
     #[cfg_attr(not(unix), allow(dead_code))]
     script: Option<PathBuf>,
     // Arguments after -I -S -B. The bootstrap restores normal Python sys.argv.
+    #[cfg_attr(not(unix), allow(dead_code))]
     arguments: Vec<OsString>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     command_mode: bool,
 }
 
@@ -124,6 +126,7 @@ fn native_modules(native_dir: &Path) -> Result<BTreeMap<String, PathBuf>, String
 }
 
 // Encode trusted path text as a Python literal without code/string injection.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn py_literal(text: &str) -> String {
     let mut result = String::from("'");
     for character in text.chars() {
@@ -141,6 +144,7 @@ fn py_literal(text: &str) -> String {
     result
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn utf8_path(path: &Path) -> Result<&str, String> {
     let text = path.to_str().ok_or("SDK paths must be valid UTF-8")?;
     if text.contains('\0') || text.contains(':') {
@@ -149,6 +153,7 @@ fn utf8_path(path: &Path) -> Result<&str, String> {
     Ok(text)
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn bootstrap(modules: &BTreeMap<String, PathBuf>, command_mode: bool) -> Result<String, String> {
     let mut mapping = String::from("{");
     for (name, path) in modules {
