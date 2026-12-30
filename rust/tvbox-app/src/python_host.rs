@@ -34,8 +34,10 @@ impl PythonHost for NativePythonHost {
     fn capabilities(&self) -> Vec<PythonCapability> {
         vec![
             PythonCapability::Http,
+            PythonCapability::DomXpath,
             PythonCapability::DomPdfh,
             PythonCapability::DomPdfa,
+            PythonCapability::DomJsonpath,
             PythonCapability::Crypto,
             PythonCapability::ProxyUrl,
             PythonCapability::Cache,
@@ -179,6 +181,32 @@ impl PythonHost for NativePythonHost {
                     .parse(&control, "pdfa", &args)
                     .map_err(host_error)?
             }
+            PythonCapability::DomXpath => {
+                let args = [
+                    Value::String(string(value, "html")?.into()),
+                    Value::String(string(value, "expression")?.into()),
+                ];
+                self.host
+                    .parse(&control, "xpath", &args)
+                    .map_err(host_error)?
+            }
+            PythonCapability::DomJsonpath => {
+                let args = [
+                    Value::String(string(value, "json")?.into()),
+                    Value::String(string(value, "parse")?.into()),
+                    Value::String(string(value, "mode")?.into()),
+                    Value::String(
+                        value
+                            .get("base_url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .into(),
+                    ),
+                ];
+                self.host
+                    .parse(&control, "jsonpath", &args)
+                    .map_err(host_error)?
+            }
             PythonCapability::Crypto => {
                 let operation = string(value, "operation")?;
                 let arguments = value
@@ -230,11 +258,6 @@ impl PythonHost for NativePythonHost {
                     &[value.get("message").cloned().unwrap_or(Value::Null)],
                 );
                 Value::Null
-            }
-            _ => {
-                return Err(PythonUdsError::Unsupported(
-                    request.capability.wire_name().into(),
-                ))
             }
         };
         context.check()?;

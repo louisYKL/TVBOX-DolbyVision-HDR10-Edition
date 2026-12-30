@@ -90,7 +90,10 @@ impl<H: QuickJsHost> QuickJsHost for DomHost<H> {
         operation: &str,
         args: &[Value],
     ) -> Result<Value> {
-        if !matches!(operation, "pd" | "pdfh" | "pdfa" | "pdfla" | "joinUrl") {
+        if !matches!(
+            operation,
+            "pd" | "pdfh" | "pdfa" | "pdfla" | "joinUrl" | "xpath" | "jsonpath"
+        ) {
             return self.inner.parse(context, operation, args);
         }
         context.check()?;
@@ -103,6 +106,8 @@ impl<H: QuickJsHost> QuickJsHost for DomHost<H> {
         let arity = match operation {
             "pd" => 3,
             "pdfla" => 5,
+            "xpath" => 2,
+            "jsonpath" => 4,
             _ => 2,
         };
         if args.len() != arity {
@@ -116,6 +121,28 @@ impl<H: QuickJsHost> QuickJsHost for DomHost<H> {
         let mut budget = Budget::new(context);
         let output = if operation == "joinUrl" {
             Value::String(join_url(string(0)?, string(1)?)?)
+        } else if operation == "xpath" {
+            let mut budget = Budget::new(context);
+            Value::Array(xpath_scalars(string(0)?, string(1)?, &mut budget)?)
+        } else if operation == "jsonpath" {
+            let mut budget = Budget::new(context);
+            let mode = string(2)?;
+            let base_url = string(3)?;
+            let value =
+                serde_json::from_str(string(0)?).map_err(|_| failed("invalid JSON input"))?;
+            let mut values = jsonpath_values(&value, string(1)?, &mut budget)?;
+            if !base_url.is_empty() {
+                for value in &mut values {
+                    join_json_urls(value, base_url)?;
+                }
+            }
+            if mode == "first" {
+                values.into_iter().next().unwrap_or(Value::Null)
+            } else if mode == "array" {
+                Value::Array(values)
+            } else {
+                return Err(failed("invalid JSONPath output mode"));
+            }
         } else {
             let html = string(0)?;
             match operation {
@@ -290,6 +317,257 @@ fn parse_html(html: &str, budget: &mut Budget<'_>) -> Result<Html> {
     }
     budget.context.check()?;
     Ok(doc)
+}
+
+/// Evaluate the scalar XPath subset used by Pyramid sources. Element handles
+/// are deliberately not exposed across the Python IPC boundary. Supported
+/// forms are `//tag`, `//tag/text()`, `//tag/@attribute`, `//*[@id='value']`
+/// and `contains(@class, 'value')` predicates.
+fn xpath_scalars(html: &str, expression: &str, budget: &mut Budget<'_>) -> Result<Vec<Value>> {
+    let expression = expression.trim();
+    check_size(expression.len(), MAX_DOM_RULE_BYTES, "XPath expression")?;
+    if !expression.starts_with("//") {
+        return Err(unsupported("XPath must use a descendant expression"));
+    }
+    let mut expression = &expression[2..];
+    let terminal = if let Some(value) = expression.strip_suffix("/text()") {
+        expression = value;
+        "text"
+    } else if let Some(value) = expression.rsplit_once("/@") {
+        expression = value.0;
+        check_size(value.1.len(), 128, "XPath attribute")?;
+        value.1
+    } else if expression == "text()" {
+        expression = "*";
+        "text"
+    } else {
+        "text"
+    };
+    let (selector, predicate) = if let Some((selector, predicate)) = expression.split_once('[') {
+        let predicate = predicate
+            .strip_suffix(']')
+            .ok_or_else(|| failed("malformed XPath predicate"))?;
+        (selector, Some(predicate.trim()))
+    } else {
+        (expression, None)
+    };
+    let selector = if selector.is_empty() { "*" } else { selector };
+    let selector = if selector == "*" {
+        None
+    } else {
+        Some(parse_css(selector)?)
+    };
+    let predicate = predicate.map(parse_xpath_predicate).transpose()?;
+    let doc = parse_html(html, budget)?;
+    let mut output = Vec::new();
+    for node in doc.tree.root().descendants() {
+        budget.tick()?;
+        let Some(element) = ElementRef::wrap(node) else {
+            continue;
+        };
+        if selector
+            .as_ref()
+            .is_some_and(|selector| !selector.matches(&element))
+        {
+            continue;
+        }
+        if predicate
+            .as_ref()
+            .is_some_and(|predicate| !predicate.matches(&element))
+        {
+            continue;
+        }
+        if terminal == "text" {
+            output.push(Value::String(text_node(&doc, node.id(), budget)?));
+        } else if let Some(value) = element.attr(terminal) {
+            output.push(Value::String(value.to_string()));
+        }
+        check_size(output.len(), MAX_DOM_RESULTS, "XPath result count")?;
+    }
+    Ok(output)
+}
+
+#[derive(Clone)]
+enum XPathPredicate {
+    Attribute { name: String, value: String },
+    Contains { name: String, value: String },
+}
+impl XPathPredicate {
+    fn matches(&self, element: &ElementRef<'_>) -> bool {
+        match self {
+            Self::Attribute { name, value } => {
+                element.attr(name).is_some_and(|actual| actual == value)
+            }
+            Self::Contains { name, value } => element
+                .attr(name)
+                .is_some_and(|actual| actual.contains(value)),
+        }
+    }
+}
+fn parse_xpath_predicate(predicate: &str) -> Result<XPathPredicate> {
+    let predicate = predicate.trim();
+    if let Some(inner) = predicate
+        .strip_prefix("contains(")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        let (attribute, value) = inner
+            .split_once(',')
+            .ok_or_else(|| failed("malformed XPath contains predicate"))?;
+        let name = attribute
+            .trim()
+            .strip_prefix('@')
+            .ok_or_else(|| failed("XPath contains predicate must target an attribute"))?;
+        return Ok(XPathPredicate::Contains {
+            name: name.to_string(),
+            value: unquote_xpath(value.trim())?,
+        });
+    }
+    let (attribute, value) = predicate
+        .split_once('=')
+        .ok_or_else(|| failed("malformed XPath attribute predicate"))?;
+    let name = attribute
+        .trim()
+        .strip_prefix('@')
+        .ok_or_else(|| failed("XPath predicate must target an attribute"))?;
+    Ok(XPathPredicate::Attribute {
+        name: name.to_string(),
+        value: unquote_xpath(value.trim())?,
+    })
+}
+fn unquote_xpath(value: &str) -> Result<String> {
+    if value.len() >= 2
+        && ((value.starts_with('\'') && value.ends_with('\''))
+            || (value.starts_with('"') && value.ends_with('"')))
+    {
+        Ok(value[1..value.len() - 1].to_string())
+    } else {
+        Err(failed("XPath predicate values must be quoted"))
+    }
+}
+
+/// Evaluate a bounded JSONPath subset with object keys, array indexes,
+/// wildcards and recursive `..key` lookup. Results remain JSON scalars or
+/// objects and are capped by the same DOM result budget as XPath.
+fn jsonpath_values(value: &Value, expression: &str, budget: &mut Budget<'_>) -> Result<Vec<Value>> {
+    let expression = expression.trim();
+    check_size(expression.len(), MAX_DOM_RULE_BYTES, "JSONPath expression")?;
+    let expression = expression.strip_prefix('$').unwrap_or(expression);
+    let mut current = vec![value.clone()];
+    let mut rest = expression;
+    while !rest.is_empty() {
+        budget.context.check()?;
+        if let Some(value) = rest.strip_prefix("..") {
+            let end = value.find(['.', '[']).unwrap_or(value.len());
+            let key = &value[..end];
+            if key.is_empty() {
+                return Err(failed("empty JSONPath recursive key"));
+            }
+            let mut next = Vec::new();
+            for item in &current {
+                collect_json_key(item, key, &mut next, budget)?;
+            }
+            current = next;
+            rest = &value[end..];
+        } else {
+            rest = rest.strip_prefix('.').unwrap_or(rest);
+            let end = rest.find(['.', '[']).unwrap_or(rest.len());
+            let key = &rest[..end];
+            if !key.is_empty() {
+                let mut next = Vec::new();
+                for item in &current {
+                    if key == "*" {
+                        collect_json_children(item, &mut next, budget)?;
+                    } else if let Some(value) = item.get(key) {
+                        next.push(value.clone());
+                    }
+                }
+                current = next;
+                rest = &rest[end..];
+            }
+        }
+        while let Some(value) = rest.strip_prefix('[') {
+            let end = value
+                .find(']')
+                .ok_or_else(|| failed("unterminated JSONPath index"))?;
+            let token = value[..end].trim();
+            let mut next = Vec::new();
+            for item in &current {
+                if token == "*" {
+                    collect_json_children(item, &mut next, budget)?;
+                } else if let Ok(index) = token.parse::<usize>() {
+                    if let Some(value) = item.as_array().and_then(|values| values.get(index)) {
+                        next.push(value.clone());
+                    }
+                } else {
+                    let key = unquote_xpath(token)?;
+                    if let Some(value) = item.get(&key) {
+                        next.push(value.clone());
+                    }
+                }
+            }
+            current = next;
+            rest = &value[end + 1..];
+        }
+    }
+    check_size(current.len(), MAX_DOM_RESULTS, "JSONPath result count")?;
+    Ok(current)
+}
+fn collect_json_children(
+    value: &Value,
+    output: &mut Vec<Value>,
+    budget: &mut Budget<'_>,
+) -> Result<()> {
+    match value {
+        Value::Array(values) => output.extend(values.iter().cloned()),
+        Value::Object(values) => output.extend(values.values().cloned()),
+        _ => {}
+    }
+    budget.tick()?;
+    check_size(output.len(), MAX_DOM_RESULTS, "JSONPath result count")
+}
+fn collect_json_key(
+    value: &Value,
+    key: &str,
+    output: &mut Vec<Value>,
+    budget: &mut Budget<'_>,
+) -> Result<()> {
+    match value {
+        Value::Array(values) => {
+            for value in values {
+                collect_json_key(value, key, output, budget)?;
+            }
+        }
+        Value::Object(values) => {
+            if let Some(value) = values.get(key) {
+                output.push(value.clone());
+                check_size(output.len(), MAX_DOM_RESULTS, "JSONPath result count")?;
+            }
+            for value in values.values() {
+                collect_json_key(value, key, output, budget)?;
+            }
+        }
+        _ => {}
+    }
+    budget.tick()
+}
+fn join_json_urls(value: &mut Value, base: &str) -> Result<()> {
+    match value {
+        Value::String(text) if !text.is_empty() => {
+            *text = join_url(base, text)?;
+        }
+        Value::Array(values) => {
+            for value in values {
+                join_json_urls(value, base)?;
+            }
+        }
+        Value::Object(values) => {
+            for value in values.values_mut() {
+                join_json_urls(value, base)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
