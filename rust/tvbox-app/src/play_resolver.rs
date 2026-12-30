@@ -131,6 +131,18 @@ pub fn validate_special_playback_url(value: &str) -> Result<PlaybackScheme, &'st
 use std::collections::HashSet;
 use tvbox_network::{CancellationToken, NetworkClient, RedirectPolicy, Request, ReqwestTransport};
 
+fn parser_header(parser: &Value) -> Value {
+    let Some(ext) = parser.get("ext") else {
+        return Value::Null;
+    };
+    let ext = if let Some(text) = ext.as_str() {
+        serde_json::from_str::<Value>(text).unwrap_or(Value::Null)
+    } else {
+        ext.clone()
+    };
+    ext.get("header").cloned().unwrap_or(Value::Null)
+}
+
 /// Normalize a bounded HLS playlist before it reaches the native decoder.
 /// Relative media and key URLs are resolved against the effective playlist
 /// URL. Ad cue blocks are removed only when they carry an explicit cue or ad
@@ -233,11 +245,7 @@ pub fn resolve(
                 if let Some(url) = parser.get("url").and_then(Value::as_str) {
                     endpoints.push((
                         url.to_owned(),
-                        parser
-                            .get("ext")
-                            .and_then(|ext| ext.get("header"))
-                            .cloned()
-                            .unwrap_or(Value::Null),
+                        parser_header(parser),
                     ));
                 }
             }
@@ -264,11 +272,7 @@ pub fn resolve(
             if let Some(endpoint) = parser.get("url").and_then(Value::as_str) {
                 endpoints.push((
                     endpoint.to_string(),
-                    parser
-                        .get("ext")
-                        .and_then(|ext| ext.get("header"))
-                        .cloned()
-                        .unwrap_or(Value::Null),
+                    parser_header(parser),
                 ));
             }
         }
@@ -283,6 +287,12 @@ pub fn resolve(
         let encoded = url::form_urlencoded::byte_serialize(url.as_bytes()).collect::<String>();
         let target = if endpoint.contains("{url}") {
             endpoint.replace("{url}", &encoded)
+        } else if endpoint.contains('?')
+            && !endpoint.ends_with('?')
+            && !endpoint.ends_with('&')
+            && !endpoint.ends_with('=')
+        {
+            format!("{endpoint}&url={encoded}")
         } else {
             format!("{endpoint}{encoded}")
         };
