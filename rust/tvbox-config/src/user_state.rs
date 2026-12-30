@@ -316,7 +316,11 @@ impl UserStateStore {
         &self,
         directory: impl AsRef<Path>,
     ) -> Result<MigrationReport, StoreError> {
-        if self.has_data()? {
+        if self
+            .setting("legacy_imported")?
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
             return Ok(MigrationReport::default());
         }
         const CANDIDATES: &[&str] = &[
@@ -332,6 +336,13 @@ impl UserStateStore {
             let path = directory.as_ref().join(name);
             if path.is_file() {
                 if let Ok(report) = self.import_legacy_json(&path) {
+                    if report.history_imported > 0
+                        || report.favorites_imported > 0
+                        || report.settings_imported > 0
+                        || report.active_source_imported
+                    {
+                        self.set_setting("legacy_imported", Value::Bool(true))?;
+                    }
                     return Ok(report);
                 }
             }
