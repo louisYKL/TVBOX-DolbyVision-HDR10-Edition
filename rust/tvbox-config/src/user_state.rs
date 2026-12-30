@@ -983,8 +983,14 @@ mod tests {
         assert!(report.active_source_imported);
         assert_eq!(state.active_source().unwrap().as_deref(), Some("source-a"));
         assert_eq!(state.setting("scheme").unwrap(), Some(Value::from("https")));
-        assert_eq!(state.setting("local").unwrap(), Some(Value::from("local-token")));
-        assert_eq!(state.setting("clan").unwrap(), Some(Value::from("clan-token")));
+        assert_eq!(
+            state.setting("local").unwrap(),
+            Some(Value::from("local-token"))
+        );
+        assert_eq!(
+            state.setting("clan").unwrap(),
+            Some(Value::from("clan-token"))
+        );
         std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]

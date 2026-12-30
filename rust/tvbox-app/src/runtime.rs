@@ -2557,33 +2557,36 @@ impl Backend {
                         .unwrap_or(true)
                 });
                 items.push(item(
-                    if all_checked { "取消全选" } else { "全选搜索源" },
+                    if all_checked {
+                        "取消全选"
+                    } else {
+                        "全选搜索源"
+                    },
                     "",
                     ui::Action::ToggleSearchSource("__all__".into()),
                 ));
-                items.extend(sources
-                    .into_iter()
-                    .map(|source| {
-                        let checked = selected
-                            .as_ref()
-                            .and_then(Value::as_object)
-                            .and_then(|fields| fields.get(source.key()))
-                            .and_then(Value::as_bool)
-                            .unwrap_or(true);
-                        item(
-                            format!("{} {}", if checked { "✓" } else { "□" }, source.name()),
-                            "",
-                            ui::Action::ToggleSearchSource(source.key().into()),
-                        )
-                    }));
+                items.extend(sources.into_iter().map(|source| {
+                    let checked = selected
+                        .as_ref()
+                        .and_then(Value::as_object)
+                        .and_then(|fields| fields.get(source.key()))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    item(
+                        format!("{} {}", if checked { "✓" } else { "□" }, source.name()),
+                        "",
+                        ui::Action::ToggleSearchSource(source.key().into()),
+                    )
+                }));
                 page = Page::SearchSources;
                 title = "指定搜索源".into();
             }
             Command::ToggleSearchSource(source) => {
-                if source != "__all__" && !self
-                    .subscription
-                    .as_ref()
-                    .is_some_and(|s| s.source(&source).is_some())
+                if source != "__all__"
+                    && !self
+                        .subscription
+                        .as_ref()
+                        .is_some_and(|s| s.source(&source).is_some())
                 {
                     return Err("搜索来源不存在".into());
                 }
@@ -2602,9 +2605,9 @@ impl Backend {
                         .filter(|entry| entry.searchable())
                         .map(|entry| entry.key().to_owned())
                         .collect::<Vec<_>>();
-                    let all_checked = sources.iter().all(|key| {
-                        fields.get(key).and_then(Value::as_bool).unwrap_or(true)
-                    });
+                    let all_checked = sources
+                        .iter()
+                        .all(|key| fields.get(key).and_then(Value::as_bool).unwrap_or(true));
                     for key in sources {
                         fields.insert(key, Value::Bool(!all_checked));
                     }
@@ -3471,6 +3474,11 @@ impl Backend {
                 // Keep the clear-all control in the same bounded list scene so
                 // it participates in normal focus navigation and remains
                 // available when the collection is non-empty.
+                items.push(item(
+                    "删除模式",
+                    "选择条目后删除观看记录",
+                    ui::Action::ToggleLibraryDelete { favorites },
+                ));
                 items.push(item(
                     if favorites {
                         "清空收藏"

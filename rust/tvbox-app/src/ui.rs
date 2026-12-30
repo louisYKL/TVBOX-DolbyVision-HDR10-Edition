@@ -178,6 +178,9 @@ pub enum Action {
         source: String,
         id: String,
     },
+    ToggleLibraryDelete {
+        favorites: bool,
+    },
     /// Remove every entry from the current history or favorites collection.
     /// The operation is explicit and only exposed on the corresponding list
     /// screen, matching the legacy clear-all affordance.
@@ -601,6 +604,7 @@ pub struct UiController {
     pressed: Option<(u64, usize)>,
     wallpaper_url: Option<String>,
     live_osd_until: Option<std::time::Instant>,
+    library_delete_mode: bool,
 }
 impl Default for UiController {
     fn default() -> Self {
@@ -621,6 +625,7 @@ impl UiController {
             pressed: None,
             wallpaper_url: None,
             live_osd_until: None,
+            library_delete_mode: false,
         }
     }
     pub fn generation(&self) -> u64 {
@@ -637,6 +642,52 @@ impl UiController {
     }
     pub fn page(&self) -> &Page {
         &self.current.page
+    }
+    pub fn toggle_library_delete(&mut self, favorites: bool) -> bool {
+        let page_matches = (favorites && self.current.page == Page::Favorites)
+            || (!favorites && self.current.page == Page::History);
+        if !page_matches {
+            return false;
+        }
+        self.library_delete_mode = !self.library_delete_mode;
+        let mut items = self.current.items.to_vec();
+        for entry in &mut items {
+            if matches!(
+                entry.action,
+                Action::ToggleLibraryDelete { favorites: value } if value == favorites
+            ) {
+                entry.card.title = if self.library_delete_mode {
+                    "退出删除模式".into()
+                } else {
+                    "删除模式".into()
+                };
+                entry.card.subtitle = if self.library_delete_mode {
+                    "选择条目删除，长按可退出".into()
+                } else {
+                    "选择条目后删除观看记录".into()
+                };
+            }
+        }
+        self.current.items = items.into();
+        true
+    }
+    fn library_action(&self, action: Action) -> Action {
+        if !self.library_delete_mode {
+            return action;
+        }
+        let favorites = match self.current.page {
+            Page::Favorites => true,
+            Page::History => false,
+            _ => return action,
+        };
+        match action {
+            Action::Detail { source, id } => Action::RemoveLibrary {
+                favorites,
+                source,
+                id,
+            },
+            action => action,
+        }
     }
     pub fn has_back(&self) -> bool {
         !self.back.is_empty()
@@ -692,6 +743,7 @@ impl UiController {
             self.back.push(self.current.clone());
         }
         self.editor = None;
+        self.library_delete_mode = false;
         self.current = View::new(page, title, items);
         self.advance();
         self.generation
@@ -2172,9 +2224,8 @@ impl UiController {
                     if channel_number_osd.len() < 3 {
                         channel_number_osd.push_str(&(code - 7).to_string());
                     }
-                    self.live_osd_until = Some(
-                        std::time::Instant::now() + std::time::Duration::from_secs(3),
-                    );
+                    self.live_osd_until =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
                 }
                 return None;
             }
@@ -2214,7 +2265,10 @@ impl UiController {
         }
         if matches!(code, 23 | 66) {
             let selected = &self.current.items[self.current.focus];
-            return selected.card.enabled.then(|| selected.action.clone());
+            return selected
+                .card
+                .enabled
+                .then(|| self.library_action(selected.action.clone()));
         }
         if self.busy
             && (self.current.form.is_some()
@@ -2369,7 +2423,7 @@ impl UiController {
             return None;
         }
         self.current.focus = absolute;
-        Some(selected.action.clone())
+        Some(self.library_action(selected.action.clone()))
     }
     pub fn pointer_hit(&self, x: f32, y: f32, viewport: UiViewport) -> Option<usize> {
         let (width, height) = crate::gpu_ui::raster_size(viewport.width, viewport.height).ok()?;
@@ -2442,10 +2496,15 @@ impl UiController {
             && item.card.style == CardStyle::Poster
         {
             if let Action::Detail { source, id } = &item.action {
-                return Some(Action::RemoveLibrary {
+                if self.library_delete_mode {
+                    return Some(Action::RemoveLibrary {
+                        favorites: self.current.page == Page::Favorites,
+                        source: source.clone(),
+                        id: id.clone(),
+                    });
+                }
+                return Some(Action::ToggleLibraryDelete {
                     favorites: self.current.page == Page::Favorites,
-                    source: source.clone(),
-                    id: id.clone(),
                 });
             }
         }
@@ -4039,11 +4098,33 @@ mod tests {
             epg_now: None,
             password: None,
         }];
-        ui.show(generation, Page::Live, "直播".into(), live_items(channels), "".into());
+        ui.show(
+            generation,
+            Page::Live,
+            "直播".into(),
+            live_items(channels),
+            "".into(),
+        );
+        // The live list opens as a drawer. Select the first channel to enter
+        // the player view before checking the no digit OK behavior.
+        let channel = crate::live::Channel {
+            name: "一台".into(),
+            group: "分组".into(),
+            urls: vec!["https://a/1".into()],
+            logo: None,
+            epg_id: None,
+            epg_now: None,
+            password: None,
+        };
+        ui.select_live_channel(&channel, 1);
+        let _ = ui.tick_live_osd(std::time::Instant::now() + std::time::Duration::from_secs(4));
         assert!(ui.key(66).is_none());
         assert!(matches!(
             ui.scene().kind,
-            crate::ui_scene::SceneKind::Live { drawer_visible: true, .. }
+            crate::ui_scene::SceneKind::Live {
+                drawer_visible: true,
+                ..
+            }
         ));
     }
 
@@ -4060,7 +4141,23 @@ mod tests {
             epg_now: None,
             password: None,
         }];
-        ui.show(generation, Page::Live, "直播".into(), live_items(channels), "".into());
+        ui.show(
+            generation,
+            Page::Live,
+            "直播".into(),
+            live_items(channels),
+            "".into(),
+        );
+        let channel = crate::live::Channel {
+            name: "一台".into(),
+            group: "分组".into(),
+            urls: vec!["https://a/1".into()],
+            logo: None,
+            epg_id: None,
+            epg_now: None,
+            password: None,
+        };
+        ui.select_live_channel(&channel, 1);
         let _ = ui.key(7);
         assert!(matches!(
             ui.scene().kind,
@@ -4073,6 +4170,36 @@ mod tests {
             ui.scene().kind,
             crate::ui_scene::SceneKind::Live { ref channel_number_osd, .. }
                 if channel_number_osd.is_empty()
+        ));
+    }
+
+    #[test]
+    fn library_delete_mode_converts_detail_activation_to_remove() {
+        let mut ui = UiController::new();
+        let generation = ui.open(Page::History, "观看历史", vec![]);
+        let mut entry = Item {
+            card: UiCard::glass("影片", "").styled(CardStyle::Poster),
+            action: Action::Detail {
+                source: "source".into(),
+                id: "id".into(),
+            },
+        };
+        entry.card.enabled = true;
+        assert!(ui.show(
+            generation,
+            Page::History,
+            "观看历史".into(),
+            vec![entry],
+            "".into()
+        ));
+        assert!(matches!(ui.key(66), Some(Action::Detail { .. })));
+        assert!(ui.toggle_library_delete(false));
+        assert!(matches!(
+            ui.key(66),
+            Some(Action::RemoveLibrary {
+                favorites: false,
+                ..
+            })
         ));
     }
 }

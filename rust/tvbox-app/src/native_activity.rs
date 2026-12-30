@@ -2050,9 +2050,7 @@ impl ActivityState {
     }
     fn poll_media(&mut self) -> bool {
         self.open_pending_player();
-        let mut changed = self
-            .ui
-            .tick_live_osd(std::time::Instant::now());
+        let mut changed = self.ui.tick_live_osd(std::time::Instant::now());
         let draw_hud =
             !self.video_visible || self.ui.page() != &Page::Player || self.controls_visible();
         changed |= self.ui.page() == &Page::Player && draw_hud != self.painted_controls.get();
@@ -2704,6 +2702,10 @@ impl ActivityState {
             }),
             Action::ClearLibrary { favorites } => {
                 self.request(runtime::Command::ClearLibrary { favorites });
+            }
+            Action::ToggleLibraryDelete { favorites } => {
+                self.ui.toggle_library_delete(favorites);
+                self.redraw(false);
             }
         }
         let _ = self.sync_remote_input();
