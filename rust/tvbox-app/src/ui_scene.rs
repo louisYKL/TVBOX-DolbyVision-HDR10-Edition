@@ -203,6 +203,10 @@ pub enum SceneKind {
         active_group: usize,
         channel_number_osd: String,
         current_channel: String,
+        /// Keeps the last frame area covered while a channel switch is
+        /// starting. SurfaceView capture is optional on Android, so the
+        /// retained overlay remains useful even when no bitmap is available.
+        snapshot_visible: bool,
         drawer_visible: bool,
         cross_group: bool,
         show_time: bool,

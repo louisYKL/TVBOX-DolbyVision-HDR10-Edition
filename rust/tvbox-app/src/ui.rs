@@ -1616,6 +1616,7 @@ impl UiController {
             active_group: 0,
             channel_number_osd: String::new(),
             current_channel: String::new(),
+            snapshot_visible: false,
             drawer_visible: true,
             cross_group: false,
             show_time: true,
@@ -1681,6 +1682,7 @@ impl UiController {
             active_group,
             channel_number_osd,
             current_channel,
+            snapshot_visible,
             drawer_visible,
             ..
         } = &mut self.current.kind
@@ -1688,6 +1690,7 @@ impl UiController {
             return;
         };
         *current_channel = channel.name.clone();
+        *snapshot_visible = true;
         *channel_number_osd = number.to_string();
         *drawer_visible = false;
         if let Some(index) = groups.iter().position(|g| g == &channel.group) {
@@ -1696,6 +1699,15 @@ impl UiController {
         self.current.live_index = number.saturating_sub(1);
         self.current.live_line = 0;
         self.append_live_player_controls();
+    }
+
+    pub fn live_snapshot(&mut self, visible: bool) {
+        if let SceneKind::Live {
+            snapshot_visible, ..
+        } = &mut self.current.kind
+        {
+            *snapshot_visible = visible;
+        }
     }
 
     fn append_live_player_controls(&mut self) {

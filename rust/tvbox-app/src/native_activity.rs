@@ -2055,6 +2055,7 @@ impl ActivityState {
                         changed = true;
                     }
                     SessionEvent::VideoRendered { .. } => {
+                        self.ui.live_snapshot(false);
                         if !self.video_visible {
                             self.video_visible = true;
                             changed = true;
@@ -2068,6 +2069,7 @@ impl ActivityState {
                         changed = true;
                     }
                     SessionEvent::Error(error) => {
+                        self.ui.live_snapshot(false);
                         self.video_visible = false;
                         self.media_status = format!("播放失败: {error:?}");
                         retry_live = self.live_base.is_some();

@@ -29,7 +29,7 @@
 | 搜索 `SearchActivity` / `FastSearchActivity` | 原六列字母数字键盘、输入与结果共存、指定来源 | 热词/历史列、checkbox 弹窗、快速搜索、原远程输入/IME、取消/排序/刷新 |
 | 历史 `HistoryActivity` | 源+ID 的 JSON 记录、位置、海报卡；30/50/100 保留设置与记录裁剪原子更新；长按删除 | 旧 SQLite 记录、线路/集数/备注/播放器配置、清空/恢复与原 UI |
 | 收藏 `CollectActivity` | 源+ID 独立存储、添加/取消；长按删除 | 旧库导入、清空/编辑、完整布局/排序与跳转行为 |
-| 直播 `LivePlayActivity` | 组与所有频道 URL、上下频道/左右线路、抽屉；有界 XMLTV EPG 拉取和频道节目标题显示；数字输入、组密码掩码校验、频道反序、跨组换台、时间 OSD、连接超时、时移按钮、多档时移窗口和压缩字节速率 HUD 已接入 | 频道设置、定时 OSD、加载/重试/截图快照、原控件和设备对照 |
+| 直播 `LivePlayActivity` | 组与所有频道 URL、上下频道/左右线路、抽屉；有界 XMLTV EPG 拉取和频道节目标题显示；数字输入、组密码掩码校验、频道反序、跨组换台、时间 OSD、连接超时、时移按钮、多档时移窗口、频道切换遮罩和压缩字节速率 HUD 已接入 | 频道设置、定时 OSD、真实上一帧位图捕获、原控件和设备对照 |
 | 播放 `PlayActivity` / `PlayFragment` | 原生会话、暂停/恢复/±步长/停止、跳头尾、0.5/1/1.5/2x PCM 变速、下混设置消费者、比例设置回显和受控 producer geometry、HUD 真实位置/暂停/时长/分辨率/HDR、上一集/下一集、详情嵌入预览、播放失败后的直播备用线路切换、MX/Reex/Just/附近 TVBox 入口 | SurfaceFlinger 像素级比例对照、Passthrough 硬件输出、内置播放器音轨弹窗视觉、全屏切换、更多原手势/进度条和设备对照 |
 | 字幕 | SRT/VTT/ASS/PGS/TTML/SCC/STL 解析与呈现、外挂 URL/偏移、字号与默认延时设置；WebDAV 原扩展名 picker、同名侧车优先顺序和读取失败仍播放视频有回归；picker 成功回执后才替换旧字幕；FFmpeg 内嵌字幕轨选择和增量字幕追加已接入 | 完整 ASS 标签/特效/排版、内嵌轨道弹窗视觉、格式/设备视觉与播放对照 |
 | 推送 `PushActivity` | 本地地址/访问码展示、原 `http://<address>/push.html` QR（有界 RGBA/四模块静区/共享纹理）、“推送剪贴板内容”首项读取与 UTF-16/控制字符/字节上限、`push_agent` 原生直连播放入口、兼容 `GET /push/<url>` 与 `b64:` 路由（访问码/Origin/URL 预算） | 原页面/安全兼容的设备视觉和权限验收 |
@@ -60,7 +60,7 @@
 
 ## 验证记录与发布门槛
 
-- 主机：2026-12-31 03:10 的完整 workspace 测试套件全部通过，0 失败，其中 tvbox-app 214 项。最新一轮覆盖下混设置消费者、历史/收藏长按删除、直播多档时移窗口、播放器 HUD 状态和双 ABI 条件编译。日志位于 `E:\tools\toolscache\tvbox\rust-parity-host-20261231-031020-da793b7f.log`，ARM32/ARM64 日志位于同目录的 `rust-parity-armeabi-v7a-20261231-031020-da793b7f.log` 和 `rust-parity-arm64-v8a-20261231-031020-da793b7f.log`。
+- 主机：2026-12-31 03:17 的完整 workspace 测试套件全部通过，0 失败，其中 tvbox-app 214 项。最新一轮覆盖下混设置消费者、历史/收藏长按删除、直播多档时移窗口、频道切换遮罩、播放器 HUD 状态和双 ABI 条件编译。日志位于 `E:\tools\toolscache\tvbox\rust-parity-host-20261231-031757-67c36f14.log`，ARM32/ARM64 日志位于同目录的 `rust-parity-armeabi-v7a-20261231-031757-67c36f14.log` 和 `rust-parity-arm64-v8a-20261231-031757-67c36f14.log`。
 - Android：同一轮 ARM32/ARM64 release Rust 检查通过，日志无编译警告。**尚不证明链接、安装或 GLSL/图片实际工作。** 原 shader 文本仍须由实际 OpenGL ES 驱动编译和显示验收。
 - 定向 JS 检查：原管理页面 script.js 的 Node 语法检查通过；不等于浏览器、上传/文件操作或设备交互验收。
 - 最新日志：`E:\tools\toolscache\tvbox\rust-parity-{host,armeabi-v7a,arm64-v8a}-20261230-215407-f21bbc01.log`。测试使用 E 盘现有缓存并离线锁定依赖；QR、clipboard、GET push 和文件管理核心均已在三目标检查中验证。

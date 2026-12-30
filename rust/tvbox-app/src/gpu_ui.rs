@@ -1695,6 +1695,7 @@ mod android {
                 SceneKind::Live {
                     channel_number_osd,
                     current_channel,
+                    snapshot_visible,
                     drawer_visible,
                     show_time,
                     show_net_speed,
@@ -1702,6 +1703,23 @@ mod android {
                     network_speed_text,
                     ..
                 } => {
+                    if *snapshot_visible {
+                        self.glass(
+                            self.design_rect(0.0, 0.0, 1280.0, 720.0, s),
+                            false,
+                            0.95,
+                            0.0,
+                            s,
+                        );
+                        self.centered_text(
+                            fonts,
+                            "正在切换频道…",
+                            self.design_rect(420.0, 324.0, 440.0, 48.0, s),
+                            24.0 * s,
+                            primary,
+                            &mut budget,
+                        )?;
+                    }
                     if *drawer_visible {
                         self.glass(
                             self.design_rect(30.0, 112.0, 522.0, 584.0, s),
