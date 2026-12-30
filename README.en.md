@@ -50,20 +50,20 @@ See the [release notes](release-notes-v0.3.16.md), [migration status](rust/MIGRA
 - HDR classification combines video-track information, PQ/HLG, HDR metadata, and Dolby Vision/HDR10+ markers rather than relying on a filename, bit depth, or wide gamut alone. With playback controls visible, the badge shows the identified video resolution and HDR/SDR state.
 - Devices with the necessary decoding and display capabilities retain native Dolby Vision. Other devices use HDR10/HLG/SDR fallback only when the source supplies that compatible base layer. The app requests the appropriate output mode; actual output also depends on firmware, codec, display, and the format profile.
 - HDR display brightness remains device-controlled. Unstyled HDR text uses light-gray glyphs and a black outline; ASS/SSA, styled text, and PGS/VobSub bitmap subtitles retain their source presentation. SDR keeps the original subtitle style.
-- Audio prefers the available FFmpeg extension, with platform decoders handling unsupported formats. PCM downmixing now runs in the Rust playback core while retaining the Java fallback and the existing 16-bit stereo output algorithm.
+- Audio is demuxed via statically linked FFmpeg 8 and decoded with Android `AMediaCodec`; PCM downmixing runs natively in Rust (with ARMv7/ARM64 NEON auto-vectorization) and outputs through `AAudio`.
 - On touch devices, a single tap shows or hides the controls, and a double tap toggles playback. Transport buttons and TV remotes also control playback.
 
 ## WebDAV and external subtitles
 
 Save a WebDAV URL, username, and password in Settings, then browse and play remote files from the Home screen's Local entry. An AList HTTP URL can use `http://device-address:5244/dav/`; an HTTPS hostname or IP can use `https://server-address/dav/` (default port `443` when omitted).
 
-Same-name sibling subtitles can load automatically. The external-subtitle dialog also browses other local or WebDAV folders. Supported formats are SRT, ASS/SSA, VTT, TTML, SCC, and STL, with an `8 MiB` read limit. Selecting an external subtitle switches to that subtitle instead of rendering internal and external subtitles together; the selection can be restored on later playback.
+Same-name sibling subtitles can load automatically. The native Rust subtitle engine supports SRT, WebVTT, ASS/SSA, and PGS bitmap subtitles with strictly bounded memory arenas and caches.
 
-Local browsing is limited to directories Android permits the app to read. Use the storage-permission entry in Settings when access is needed; the browser does not bypass system permissions.
+Local browsing is limited to directories Android permits the app to read and never bypasses system permissions.
 
 ## Port 9978 input page
 
-The management server starts with the main application process. Open `http://device-IP:9978/api` from a browser on the same network. If the port is occupied, use the actual address shown in the app.
+The native Rust management HTTP server starts with the application. Open `http://device-IP:9978/api` from a browser on the same network. If the port is occupied, use the actual address shown in the app.
 
 1. Enter one subscription URL, live URL, WebDAV URL, username, or password in the web page.
 2. Confirm that individual field. Its open application input updates immediately; otherwise the value waits in memory until the matching settings dialog opens.
@@ -71,27 +71,32 @@ The management server starts with the main application process. Open `http://dev
 
 The five fields do not overwrite each other. Empty values can clear a field. Unsaved browser inputs do not survive an application restart.
 
-## Process and memory boundaries
+## Multicore scheduling and memory boundaries
 
-Standalone fullscreen playback and live activities use the `:player` process. The 32-bit TV detail page retains an embedded preview, whose player runs in the detail activity's main process and does not have a separate heap.
-
-Raw Range data, demuxed sample queues, subtitles, images, and UI all consume resources. Cached payloads, metadata, and in-flight blocks in a player process share a heap-based ceiling: up to `192 MiB` on 32-bit and low-heap devices, and `192/288/384 MiB` on high-heap 64-bit devices. Background prefetch also preserves heap headroom, usually `96 MiB` on low-heap devices and `128 MiB` on high-heap devices; minimum-runway admission uses a tighter playback reserve. If actual memory cannot support the required window, a retryable memory message stays on the playback page. A larger video does not cause allocation of the entire file. Internal logs record errors only, rotate automatically, and are bounded to `512 KiB` in total.
+- **Topology-aware multicore utilization (`DeviceTopology`)**: Automatically scales across `1..=128` logical threads with compact worker stacks (`256 KiB` on 32-bit, `512 KiB` on 64-bit). Multi-source search uses a lock-free atomic work-stealing queue to eliminate slow-source tail latency; demux, video decode, audio decode, GPU render, and native service threads run concurrently with generation-fenced cancellation.
+- **Bounded memory pools**: Range streaming windows (24 MiB slab pool), subtitle arenas, PGS frame cache, script pools (up to 3 × 16 MiB QuickJS runtimes and up to 2 isolated Python UDS workers), and command/event queues all enforce explicit byte budgets.
 
 ## Local build
 
-Windows build tools are installed under `E:\tools`. Caches and intermediates use `E:\tools\toolscache\tvbox`. Run `setup-local-runtime.ps1` to reuse installed tools and install missing components, place the existing keystore at `E:\tools\tvbox\signing\debug.keystore`, then run from the repository root:
+Offline Windows builds use tools and caches strictly under `E:\tools` and `E:\tools\toolscache\tvbox`, with the historical keystore at `E:\tools\tvbox\signing\debug.keystore`. Run from the repository root:
 
 ```powershell
 .\build-local.ps1
+.\scripts\verify-local.ps1 -RunId '<build-run-id>'
 ```
 
-The script builds both release variants and preserves APKs, SHA-256 checksums, logs, and verification reports under `E:\tools\tvbox\artifacts\<build-run>`. It removes build caches and intermediates after each run, including failed builds. Before publishing, verify each package's version, ABI, historical signing certificate, and SHA-256. The basic GitHub Actions workflow builds debug packages and does not replace release-signature verification. See [the build environment guide](BUILD_ENV.md) for paths and commands.
+The script runs `cargo fmt --all -- --check` and `cargo test --offline --locked --workspace` (238 tests), cross-compiles `armeabi-v7a` (with `+neon`) and `arm64-v8a` pure-Rust `libtvbox_app.so`, packages and signs both 0-DEX APKs (`16 KiB` LOAD alignment), saves APKs, SHA-256 checksums, and reports under `E:\tools\tvbox\artifacts\<build-run>`, and removes per-run intermediates on exit. See [the build environment guide](BUILD_ENV.md) for details.
 
 ```text
-app/        Application, UI, HDR, subtitles, WebDAV, and management server
-player/     Player abstraction, native playback, and Range cache
-quickjs/    JS engine module
-pyramid/    Python extension module
+rust/
+├── tvbox-app/       Android NativeActivity entry, OpenGL ES 3 UI, fonts, WebDAV, management server & runtime
+├── tvbox-player/    Static FFmpeg 8 demuxer, AMediaCodec, AAudio, Range cache & HEVC/PCM hot paths
+├── tvbox-media/     Strict HDR / Dolby Vision / HLG / HDR10+ evidence matrix & ASurfaceControl output
+├── tvbox-network/   Shared reqwest + rustls pool, bounded Range pool & local HTTP server
+├── tvbox-compat/    rquickjs pool, isolated Python UDS pool (libtvbox_python_worker.so), JAR & crypto hosts
+├── tvbox-config/    Single-document subscription parser, structured ext & atomic JSON user store
+└── tvbox-subtitle/  Native SRT / WebVTT / ASS / PGS bitmap subtitle parser & timeline index
+scripts/             Offline E:\tools build environment isolation and pure-Rust APK/ELF/signature verifier
 ```
 
 ## Community and notes

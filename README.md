@@ -50,20 +50,20 @@
 - HDR 判断结合视频轨道、PQ/HLG、HDR 元数据和 Dolby Vision/HDR10+ 标记，避免仅凭标题、位深或广色域猜测。播放控制栏显示时，角标显示当前已识别的视频分辨率与 HDR/SDR 状态。
 - 具备相应解码与显示能力的设备保留原生 Dolby Vision；其他设备仅在源视频具备实际兼容基础层时使用 HDR10/HLG/SDR 路径。应用请求相应输出模式，是否实际输出仍受系统、解码器、显示设备和格式配置限制。
 - HDR 播放亮度由设备控制。无自定义样式的 HDR 文本字幕使用浅灰字与黑色描边；ASS/SSA、带样式的文本和 PGS/VobSub 位图保留源设计，SDR 保留原字幕样式。
-- 音频在 FFmpeg 扩展可用时优先解码，格式不支持时回退到系统解码器。PCM 下混通过 Rust 播放核心执行，并保留 Java 回退和原有 16 位双声道输出算法。
+- 音频通过静态链接的 FFmpeg 8 解复用并由 Android `AMediaCodec` 解码，PCM 下混完全在 Rust 播放核心（启用 ARMv7/ARM64 NEON 自动向量化）执行并通过 `AAudio` 输出。
 - 触屏单击显示或隐藏播放栏，双击切换播放/暂停；播放栏按钮和电视遥控器也可操作播放。
 
 ## WebDAV 与外挂字幕
 
 在设置中保存 WebDAV 地址、账号和密码，随后从首页“本地”入口浏览远程目录并播放。AList HTTP 地址可使用 `http://设备地址:5244/dav/`；HTTPS 域名或 IP 可使用 `https://服务器地址/dav/`（未写端口时默认 `443`）。
 
-同目录同名字幕可自动加载；播放中的外挂字幕选择窗也可浏览其他本地或 WebDAV 文件夹。支持 SRT、ASS/SSA、VTT、TTML、SCC 和 STL，读取上限为 `8 MiB`。选择外挂字幕后切换到该字幕，避免内置字幕与外挂字幕同时渲染；选择记录可用于再次播放。
+同目录同名字幕可自动加载；播放中的外挂字幕选择窗也可浏览其他本地或 WebDAV 文件夹。原生 Rust 字幕引擎支持 SRT、WebVTT、ASS/SSA 与 PGS 位图字幕，读取与缓存均严格有界。
 
-本地文件只显示 Android 允许应用读取的目录。若系统限制访问，请先在设置的存储权限入口授权；文件浏览不会绕过系统权限。
+本地文件只显示 Android 允许应用读取的目录；文件浏览不会绕过系统权限。
 
 ## 9978 网页输入
 
-应用主进程启动时启动管理服务。使用同一局域网的浏览器打开 `http://设备IP:9978/api`；端口占用时以软件显示的实际地址为准。
+应用启动时自动运行原生 Rust 本地管理 HTTP 服务。使用同一局域网的浏览器打开 `http://设备IP:9978/api`；端口占用时以软件显示的实际地址为准。
 
 1. 在网页中填写订阅源、直播源、WebDAV 地址、账号或密码中的一项。
 2. 点击这一项旁边的确认。已打开的对应软件输入框会更新；尚未打开时暂存在内存，打开相应设置框后填入。
@@ -71,27 +71,32 @@
 
 五项互不覆盖。空值可以清空对应字段；尚未保存的网页输入不会跨应用重启保留。
 
-## 进程与内存边界
+## 多核调度与内存边界
 
-独立全屏播放页和直播页使用 `:player` 进程。32 位电视的详情页保留内嵌预览，该播放器仍在详情页所属的主进程中，不能把它算作另一个独立堆。
-
-Range 原始数据、解封装后的样本队列、字幕、图片与界面都会占用资源。同一播放器进程中的已缓存数据、元数据和在途块共享按堆大小确定的上限：32 位与低堆设备最高 `192 MiB`；高堆 64 位设备为 `192/288/384 MiB`。后台预取同时保留堆余量，低堆通常为 `96 MiB`、高堆为 `128 MiB`；补齐最小连续缓冲时按更紧的播放余量准入。若实际内存无法容纳所需窗口，播放页显示可重试的内存不足提示，保留页面供用户操作。增大视频文件体积不会按比例申请整个文件的内存。应用内部日志只记录错误，总量限制为 `512 KiB` 并自动轮转。
+- **拓扑自适应多核利用（`DeviceTopology`）**：自动识别 `1..=128` 逻辑核心与 32/64 位指针宽度，配置紧凑工作线程栈（32 位 `256 KiB` / 64 位 `512 KiB`）。聚合搜索采用无锁原子任务窃取队列，避免慢源长尾阻塞；音视频解码、解复用、GPU 渲染与后台服务运行在独立有界线程中，通过单调代际（`generation`）与取消令牌即时回收过期任务。
+- **有界内存与零冗余复制**：Range 流式缓存（24 MiB 窗口与两槽复用池）、字幕 Arena、PGS 位图缓存、脚本引擎池（QuickJS 最多 3 个 16 MiB Runtime，Python 隔离 UDS 子进程最多 2 个 worker）以及事件/命令队列全部受明确字节预算约束，避免随文件体积线性膨胀。
 
 ## 本地构建
 
-Windows 构建只使用 `E:\tools` 下已有工具与离线依赖，Cargo 使用 `E:\tools\cargo`，中间文件位于 `E:\tools\toolscache\tvbox`。历史签名文件保留在 `E:\tools\tvbox\signing\debug.keystore`，在仓库根目录运行：
+Windows 离线构建严格仅使用 `E:\tools` 下的工具与 `E:\tools\toolscache\tvbox` 缓存目录，历史签名文件位于 `E:\tools\tvbox\signing\debug.keystore`，在仓库根目录运行：
 
 ```powershell
 .\build-local.ps1
+.\scripts\verify-local.ps1 -RunId '<构建批次 ID>'
 ```
 
-脚本一次构建 32 位和 64 位正式包，将 APK、SHA-256、日志与验证报告保存到 `E:\tools\tvbox\artifacts\<构建批次>`。每次结束时，包括失败后，清理本次缓存和中间文件。正式发布前需核对两个版本的版本号、ABI、历史签名与 SHA-256；仓库基础 GitHub Actions 为调试构建，不代替该签名核验。详细路径见 [构建环境说明](BUILD_ENV.md)。
+脚本自动执行 `cargo fmt --all -- --check`、`cargo test --offline --locked --workspace`（238 项测试），交叉编译 `armeabi-v7a`（启用 `+neon`）与 `arm64-v8a` 纯 Rust `libtvbox_app.so` 并打包签名（`0 DEX`、`16 KiB` 对齐），将最终 APK、SHA-256 与日志输出到 `E:\tools\tvbox\artifacts\<构建批次>` 并在退出时清理当次临时目录。详细说明见 [构建环境说明](BUILD_ENV.md)。
 
 ```text
-app/        主应用、界面、HDR、字幕、WebDAV 与管理服务
-player/     播放器抽象、原生播放与 Range 缓存
-quickjs/    JS 引擎模块
-pyramid/    Python 扩展模块
+rust/
+├── tvbox-app/       Android NativeActivity 入口、OpenGL ES 3 UI、字体、WebDAV、管理服务与主运行时
+├── tvbox-player/    静态 FFmpeg 8 解复用、AMediaCodec、AAudio、Range 缓存与 HEVC/PCM 热路径
+├── tvbox-media/     严格 HDR / Dolby Vision / HLG / HDR10+ 证据判定与 ASurfaceControl 输出控制
+├── tvbox-network/   reqwest + rustls 共享连接池、有界 Range 池与本地 HTTP 服务
+├── tvbox-compat/    rquickjs 多核池、Python UDS 隔离池（libtvbox_python_worker.so）、JAR 与加解密宿主
+├── tvbox-config/    单文档订阅模型、结构化 ext 解析与原子 JSON 状态存储
+└── tvbox-subtitle/  原生 SRT / WebVTT / ASS / PGS 位图字幕解析与时间线索引
+scripts/             本地离线环境隔离与纯 Rust APK/ELF/签名校验脚本
 ```
 
 ## 协作与说明
