@@ -73,6 +73,8 @@ pub enum Command {
         id: String,
         video_id: String,
         title: String,
+        previous_id: Option<String>,
+        next_id: Option<String>,
     },
     History(tvbox_config::user_state::LibraryRecord),
     Library {
@@ -157,12 +159,16 @@ impl Command {
                 id,
                 video_id,
                 title,
+                previous_id,
+                next_id,
             } => {
                 source.capacity()
                     + flag.capacity()
                     + id.capacity()
                     + video_id.capacity()
                     + title.capacity()
+                    + previous_id.as_ref().map_or(0, String::capacity)
+                    + next_id.as_ref().map_or(0, String::capacity)
             }
             Self::History(record) => {
                 record.source.capacity()
@@ -2648,6 +2654,8 @@ impl Backend {
                 id: episode,
                 video_id,
                 title,
+                previous_id,
+                next_id,
             } => {
                 if id == "__live" {
                     return Ok(Event::Player {
@@ -2686,6 +2694,11 @@ impl Backend {
                 fields.insert("video_id".into(), Value::String(video_id));
                 fields.insert("title".into(), Value::String(title));
                 fields.insert("resume_ms".into(), Value::from(resume));
+                fields.insert(
+                    "previous_id".into(),
+                    previous_id.map_or(Value::Null, Value::String),
+                );
+                fields.insert("next_id".into(), next_id.map_or(Value::Null, Value::String));
                 fields.insert(
                     "play_scale".into(),
                     self.user

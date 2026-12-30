@@ -958,6 +958,35 @@ impl ActivityState {
             action: Action::Media(action),
         })
         .collect();
+        let play_title = result
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let play_video_id = result
+            .get("video_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let play_flag = result
+            .get("flag")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        for (label, field) in [("上一集", "previous_id"), ("下一集", "next_id")] {
+            if let Some(episode) = result.get(field).and_then(serde_json::Value::as_str) {
+                controls.push(Item {
+                    card: UiCard::glass(label, "")
+                        .styled(crate::ui_scene::CardStyle::PlayerControl),
+                    action: Action::Play {
+                        source: source.clone(),
+                        flag: play_flag.to_owned(),
+                        id: episode.to_owned(),
+                        video_id: play_video_id.to_owned(),
+                        title: Arc::from(play_title),
+                        previous_id: None,
+                        next_id: None,
+                    },
+                });
+            }
+        }
         controls.extend([
             Item {
                 card: UiCard::glass("外挂字幕", "输入字幕文件 URL")
@@ -1667,6 +1696,8 @@ impl ActivityState {
                 id,
                 video_id,
                 title,
+                previous_id,
+                next_id,
             } => {
                 self.request(runtime::Command::Play {
                     source,
@@ -1674,6 +1705,8 @@ impl ActivityState {
                     id,
                     video_id,
                     title: title.to_string(),
+                    previous_id,
+                    next_id,
                 });
             }
             Action::BrowseDav(directory) => {
