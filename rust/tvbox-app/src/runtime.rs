@@ -2363,6 +2363,23 @@ impl Backend {
                             .and_then(|subscription| subscription.live_config())
                     })
                     .ok_or("没有直播配置")?;
+                let live_timeout = self
+                    .user
+                    .setting("live_connect_timeout")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_u64())
+                    .filter(|value| (1..=120).contains(value))
+                    .unwrap_or(10);
+                let live_http = self
+                    .http
+                    .with_maximum_timeout(std::time::Duration::from_secs(live_timeout))
+                    .map_err(|error| error.to_string())?;
+                let reverse_channels = self
+                    .user
+                    .setting("live_channel_reverse")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
                 let base = subscription
                     .as_ref()
                     .map(|subscription| subscription.base());
@@ -2387,7 +2404,7 @@ impl Backend {
                         .cancellation_token(network_token(token))
                         .build()
                         .map_err(|error| error.to_string())?;
-                    let response = NetworkClient::new(self.http.clone())
+                    let response = NetworkClient::new(live_http.clone())
                         .execute(request)
                         .map_err(|error| error.to_string())?;
                     if !(200..=299).contains(&response.status()) {
@@ -2437,7 +2454,7 @@ impl Backend {
                         .cancellation_token(network_token(token))
                         .build()
                         .map_err(|error| error.to_string())?;
-                    let response = NetworkClient::new(self.http.clone())
+                    let response = NetworkClient::new(live_http.clone())
                         .execute(request)
                         .map_err(|error| error.to_string())?;
                     if !(200..=299).contains(&response.status()) {
@@ -2459,6 +2476,9 @@ impl Backend {
                                     .map(str::to_owned);
                         }
                     }
+                }
+                if reverse_channels {
+                    channels.reverse();
                 }
                 items = ui::live_items(channels);
                 page = Page::Live;
@@ -2646,6 +2666,18 @@ impl Backend {
                 page = Page::Search;
                 title = format!("搜索 · {keyword}");
                 items = ui::catalog_items(&id, &result);
+                let thumbnail = self
+                    .user
+                    .setting("search_view")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0)
+                    == 1;
+                if !thumbnail {
+                    for entry in &mut items {
+                        entry.card.style = crate::ui_scene::CardStyle::GlassButton;
+                    }
+                }
                 source = Some(id);
             }
             Command::Play {
@@ -2895,18 +2927,25 @@ impl Backend {
                     notice = Some("播放与脚本缓存已清理".into());
                 } else if key == "doh_url" {
                     let url = value.as_str().ok_or("DoH 地址必须是字符串")?.trim();
-                    let parsed = url::Url::parse(url).map_err(|_| "DoH 地址无效")?;
-                    if parsed.scheme() != "https"
-                        || parsed.host_str().is_none()
-                        || parsed.username() != ""
-                        || parsed.password().is_some()
-                    {
-                        return Err("DoH 必须使用无凭据 HTTPS 地址".into());
+                    if url.is_empty() {
+                        self.user
+                            .set_setting(&key, Value::String(String::new()))
+                            .map_err(|error| error.to_string())?;
+                        notice = Some("DoH 已恢复系统解析".into());
+                    } else {
+                        let parsed = url::Url::parse(url).map_err(|_| "DoH 地址无效")?;
+                        if parsed.scheme() != "https"
+                            || parsed.host_str().is_none()
+                            || parsed.username() != ""
+                            || parsed.password().is_some()
+                        {
+                            return Err("DoH 必须使用无凭据 HTTPS 地址".into());
+                        }
+                        self.user
+                            .set_setting(&key, Value::String(parsed.to_string()))
+                            .map_err(|error| error.to_string())?;
+                        notice = Some("DoH 地址已保存".into());
                     }
-                    self.user
-                        .set_setting(&key, Value::String(parsed.to_string()))
-                        .map_err(|error| error.to_string())?;
-                    notice = Some("DoH 地址已保存".into());
                 } else if key == "remote_tvbox_host" {
                     let host = value.as_str().ok_or("远程 TVBox 地址必须是字符串")?.trim();
                     if host.len() > 255
@@ -3015,6 +3054,78 @@ impl Backend {
                     .map_err(|error| error.to_string())?
                     .and_then(|value| value.as_bool())
                     .unwrap_or(false);
+                let parse_webview = self
+                    .user
+                    .setting("parse_webview")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(true);
+                let home_rec = self
+                    .user
+                    .setting("home_rec")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_u64())
+                    .filter(|value| *value < 3)
+                    .unwrap_or(0);
+                let home_rec_style = self
+                    .user
+                    .setting("home_rec_style")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                let search_view = self
+                    .user
+                    .setting("search_view")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_u64())
+                    .filter(|value| *value < 2)
+                    .unwrap_or(0);
+                let live_reverse = self
+                    .user
+                    .setting("live_channel_reverse")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                let live_cross_group = self
+                    .user
+                    .setting("live_cross_group")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                let live_show_time = self
+                    .user
+                    .setting("live_show_time")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(true);
+                let live_show_net_speed = self
+                    .user
+                    .setting("live_show_net_speed")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                let live_timeout = self
+                    .user
+                    .setting("live_connect_timeout")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_u64())
+                    .filter(|value| (1..=120).contains(value))
+                    .unwrap_or(10);
+                let doh_url = self
+                    .user
+                    .setting("doh_url")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let doh_label = if doh_url.is_empty() {
+                    "系统 DNS"
+                } else if doh_url.contains("cloudflare") {
+                    "Cloudflare DoH"
+                } else if doh_url.contains("google") {
+                    "Google DoH"
+                } else {
+                    "自定义 DoH"
+                };
                 items = {
                     let items = vec![
                         item(
@@ -3023,6 +3134,100 @@ impl Backend {
                             ui::Action::Setting {
                                 key: "downmix".into(),
                                 value: Value::Bool(!enabled),
+                            },
+                        ),
+                        item(
+                            "网页解析引擎",
+                            if parse_webview { "系统 WebView" } else { "XWalk WebView" },
+                            ui::Action::Setting {
+                                key: "parse_webview".into(),
+                                value: Value::Bool(!parse_webview),
+                            },
+                        ),
+                        item(
+                            "安全 DNS",
+                            doh_label,
+                            ui::Action::Setting {
+                                key: "doh_url".into(),
+                                value: Value::String(if doh_url.is_empty() {
+                                    "https://cloudflare-dns.com/dns-query".into()
+                                } else if doh_url.contains("cloudflare") {
+                                    "https://dns.google/dns-query".into()
+                                } else {
+                                    String::new()
+                                }),
+                            },
+                        ),
+                        item(
+                            "首页推荐",
+                            ["豆瓣热播", "站点推荐", "观看历史"][home_rec as usize],
+                            ui::Action::Setting {
+                                key: "home_rec".into(),
+                                value: Value::from((home_rec + 1) % 3),
+                            },
+                        ),
+                        item(
+                            "推荐卡片样式",
+                            if home_rec_style { "海报" } else { "列表" },
+                            ui::Action::Setting {
+                                key: "home_rec_style".into(),
+                                value: Value::Bool(!home_rec_style),
+                            },
+                        ),
+                        item(
+                            "搜索视图",
+                            if search_view == 0 { "文字列表" } else { "缩略图" },
+                            ui::Action::Setting {
+                                key: "search_view".into(),
+                                value: Value::from((search_view + 1) % 2),
+                            },
+                        ),
+                        item(
+                            "直播频道反序",
+                            if live_reverse { "开启" } else { "关闭" },
+                            ui::Action::Setting {
+                                key: "live_channel_reverse".into(),
+                                value: Value::Bool(!live_reverse),
+                            },
+                        ),
+                        item(
+                            "直播跨组换台",
+                            if live_cross_group { "开启" } else { "关闭" },
+                            ui::Action::Setting {
+                                key: "live_cross_group".into(),
+                                value: Value::Bool(!live_cross_group),
+                            },
+                        ),
+                        item(
+                            "直播显示时间",
+                            if live_show_time { "开启" } else { "关闭" },
+                            ui::Action::Setting {
+                                key: "live_show_time".into(),
+                                value: Value::Bool(!live_show_time),
+                            },
+                        ),
+                        item(
+                            "直播显示网速",
+                            if live_show_net_speed { "开启" } else { "关闭" },
+                            ui::Action::Setting {
+                                key: "live_show_net_speed".into(),
+                                value: Value::Bool(!live_show_net_speed),
+                            },
+                        ),
+                        item(
+                            "直播连接超时",
+                            format!("{} 秒", live_timeout),
+                            ui::Action::Setting {
+                                key: "live_connect_timeout".into(),
+                                value: Value::from(if live_timeout >= 30 {
+                                    5
+                                } else if live_timeout >= 20 {
+                                    30
+                                } else if live_timeout >= 10 {
+                                    20
+                                } else {
+                                    10
+                                }),
                             },
                         ),
                         item(

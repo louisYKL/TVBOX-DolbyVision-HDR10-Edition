@@ -3361,6 +3361,7 @@ mod tests {
             ui.key(66),
             Some(Action::LiveChannel { number: 2, .. })
         ));
+        ui.select_live_channel(&channel, number);
         assert!(matches!(
             ui.key(20),
             Some(Action::LiveChannel { number: 2, .. })
