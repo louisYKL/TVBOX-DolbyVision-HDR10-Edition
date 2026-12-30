@@ -2330,10 +2330,11 @@ impl Backend {
                     }
                 }
                 // Fetch an optional XMLTV endpoint declared by a live group
-                // and attach the first bounded programme title to matching
-                // channels. The source timestamp remains available in the
-                // parser API for callers that need clock aware selection.
-                let mut epg_titles = HashMap::<String, String>::new();
+                // and attach the programme active at the current wall clock.
+                // Keep the parsed windows until all channels have been
+                // processed so feeds with overlapping entries remain
+                // deterministic.
+                let mut epg_programmes = Vec::new();
                 for group in lives.as_array().ok_or("直播配置不是数组")? {
                     let Some(epg_url) = group
                         .get("epg")
@@ -2356,16 +2357,20 @@ impl Backend {
                     if !(200..=299).contains(&response.status()) {
                         continue;
                     }
-                    for programme in crate::live::parse_xmltv(response.body()).unwrap_or_default() {
-                        epg_titles
-                            .entry(programme.channel_id)
-                            .or_insert(programme.title);
-                    }
+                    epg_programmes
+                        .extend(crate::live::parse_xmltv(response.body()).unwrap_or_default());
                 }
-                if !epg_titles.is_empty() {
+                if !epg_programmes.is_empty() {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+                        .unwrap_or(0);
                     for channel in &mut channels {
                         if let Some(epg_id) = channel.epg_id.as_deref() {
-                            channel.epg_now = epg_titles.get(epg_id).cloned();
+                            channel.epg_now =
+                                crate::live::current_epg_title(&epg_programmes, epg_id, now_ms)
+                                    .map(str::to_owned);
                         }
                     }
                 }

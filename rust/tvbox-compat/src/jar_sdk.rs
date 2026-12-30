@@ -10,7 +10,6 @@ const OBJECT: &str = "Ljava/lang/Object;";
 const STRING: &str = "Ljava/lang/String;";
 const CONTEXT: &str = "Landroid/content/Context;";
 const JSON: &str = "Lorg/json/JSONObject;";
-const ERROR: &str = "Ljava/lang/UnsupportedOperationException;";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Proto {
@@ -32,7 +31,9 @@ enum Body {
     Clinit,
     Init,
     InitExt,
-    Unsupported,
+    EmptyString,
+    False,
+    Null,
     Noop,
 }
 fn method(
@@ -92,28 +93,27 @@ fn shorty(p: &Proto) -> String {
 }
 
 /// Bounded (one class, sixteen ABI methods) DEX generator. Base capability
-/// defaults throw UnsupportedOperationException, rather than returning empty
-/// success. init(Context,String) dispatches virtually to init(Context), matching
-/// the original SDK; lifecycle defaults are genuinely no-ops in that SDK.
+/// defaults match the original SDK's empty-string, false, and null returns.
+/// init(Context,String) dispatches virtually to init(Context), matching the
+/// original SDK. Lifecycle defaults are genuinely no-ops in that SDK.
 pub(crate) fn generate() -> Vec<u8> {
     use Body::*;
     let mut methods = vec![
         method(OBJECT, "<init>", "V", &[], 0, External),
         method(JSON, "<init>", "V", &[], 0, External),
-        method(ERROR, "<init>", "V", &[STRING], 0, External),
         method(BASE, "<init>", "V", &[], 0x10001, Constructor),
         method(BASE, "<clinit>", "V", &[], 0x10008, Clinit),
         method(BASE, "init", "V", &[CONTEXT], 1, Init),
         method(BASE, "init", "V", &[CONTEXT, STRING], 1, InitExt),
-        method(BASE, "homeContent", STRING, &["Z"], 1, Unsupported),
-        method(BASE, "homeVideoContent", STRING, &[], 1, Unsupported),
+        method(BASE, "homeContent", STRING, &["Z"], 1, EmptyString),
+        method(BASE, "homeVideoContent", STRING, &[], 1, EmptyString),
         method(
             BASE,
             "categoryContent",
             STRING,
             &[STRING, STRING, "Z", "Ljava/util/HashMap;"],
             1,
-            Unsupported,
+            EmptyString,
         ),
         method(
             BASE,
@@ -121,7 +121,7 @@ pub(crate) fn generate() -> Vec<u8> {
             STRING,
             &["Ljava/util/List;"],
             1,
-            Unsupported,
+            EmptyString,
         ),
         method(
             BASE,
@@ -129,7 +129,7 @@ pub(crate) fn generate() -> Vec<u8> {
             STRING,
             &[STRING, "Z"],
             1,
-            Unsupported,
+            EmptyString,
         ),
         method(
             BASE,
@@ -137,20 +137,20 @@ pub(crate) fn generate() -> Vec<u8> {
             STRING,
             &[STRING, STRING, "Ljava/util/List;"],
             1,
-            Unsupported,
+            EmptyString,
         ),
-        method(BASE, "liveContent", STRING, &[STRING], 1, Unsupported),
-        method(BASE, "isVideoFormat", "Z", &[STRING], 1, Unsupported),
-        method(BASE, "manualVideoCheck", "Z", &[], 1, Unsupported),
+        method(BASE, "liveContent", STRING, &[STRING], 1, EmptyString),
+        method(BASE, "isVideoFormat", "Z", &[STRING], 1, False),
+        method(BASE, "manualVideoCheck", "Z", &[], 1, False),
         method(
             BASE,
             "proxyLocal",
             "[Ljava/lang/Object;",
             &["Ljava/util/Map;"],
             1,
-            Unsupported,
+            Null,
         ),
-        method(BASE, "safeDns", "Lokhttp3/Dns;", &[], 9, Unsupported),
+        method(BASE, "safeDns", "Lokhttp3/Dns;", &[], 9, Null),
         method(BASE, "cancelByTag", "V", &[], 1, Noop),
         method(BASE, "destroy", "V", &[], 1, Noop),
     ];
@@ -170,7 +170,7 @@ pub(crate) fn generate() -> Vec<u8> {
         strings.insert(name.to_owned());
         types.insert(typ);
     }
-    strings.insert("Spider SDK capability is not implemented by this source".to_owned());
+    strings.insert("".to_owned());
     for t in &types {
         strings.insert((*t).to_owned());
     }
@@ -286,20 +286,9 @@ pub(crate) fn generate() -> Vec<u8> {
                 vec![0x206e, mi(BASE, "init", &[CONTEXT]) as u16, 0x0010, 0x000e],
             ),
             Noop => (ins, 0, vec![0x000e]),
-            Unsupported => (
-                ins + 2,
-                2,
-                vec![
-                    0x0022,
-                    ti(ERROR) as u16,
-                    0x011a,
-                    si("Spider SDK capability is not implemented by this source") as u16,
-                    0x2070,
-                    mi(ERROR, "<init>", &[STRING]) as u16,
-                    0x0010,
-                    0x0027,
-                ],
-            ),
+            EmptyString => (ins.max(1), 0, vec![0x001a, si("") as u16, 0x0011]),
+            False => (ins.max(1), 0, vec![0x0012, 0x0010]),
+            Null => (ins.max(1), 0, vec![0x0012, 0x0011]),
             External => unreachable!(),
         };
         u16out(&mut b, registers);

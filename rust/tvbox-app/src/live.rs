@@ -28,6 +28,85 @@ pub struct EpgProgram {
     pub stop: String,
     pub title: String,
 }
+
+/// Convert the XMLTV timestamp form (`YYYYMMDDhhmmss +/-HHMM`) to Unix
+/// milliseconds. XMLTV permits a fractional suffix, which is ignored because
+/// programme windows are selected at second precision.
+pub fn epg_timestamp_ms(value: &str) -> Option<i64> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 14 || !bytes[..14].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let number = |start: usize, end: usize| -> Option<i64> { value.get(start..end)?.parse().ok() };
+    let year = number(0, 4)? as i32;
+    let month = number(4, 6)? as i32;
+    let day = number(6, 8)? as i32;
+    let hour = number(8, 10)? as i64;
+    let minute = number(10, 12)? as i64;
+    let second = number(12, 14)? as i64;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    // Howard Hinnant's civil date conversion, with the Unix epoch as origin.
+    let adjusted_year = year - i32::from(month <= 2);
+    let era = adjusted_year.div_euclid(400);
+    let year_of_era = adjusted_year - era * 400;
+    let month_index = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146097 + day_of_era - 719468;
+    let mut timestamp = (days as i64)
+        .saturating_mul(86_400)
+        .saturating_add(hour * 3_600 + minute * 60 + second);
+    let rest = value[14..].trim_start();
+    if let Some(offset) = rest
+        .as_bytes()
+        .get(..5)
+        .and_then(|part| std::str::from_utf8(part).ok())
+    {
+        if (offset.starts_with('+') || offset.starts_with('-'))
+            && offset.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+        {
+            let hours: i64 = offset[1..3].parse().ok()?;
+            let minutes: i64 = offset[3..5].parse().ok()?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let delta = hours * 3_600 + minutes * 60;
+            timestamp = if offset.starts_with('+') {
+                timestamp.saturating_sub(delta)
+            } else {
+                timestamp.saturating_add(delta)
+            };
+        }
+    }
+    timestamp.checked_mul(1000)
+}
+
+/// Select the programme active at `now_ms`, preferring the narrowest window
+/// when malformed feeds overlap entries for the same channel.
+pub fn current_epg_title<'a>(
+    programmes: &'a [EpgProgram],
+    channel_id: &str,
+    now_ms: i64,
+) -> Option<&'a str> {
+    programmes
+        .iter()
+        .filter(|programme| programme.channel_id == channel_id)
+        .filter_map(|programme| {
+            let start = epg_timestamp_ms(&programme.start)?;
+            let stop = epg_timestamp_ms(&programme.stop)?;
+            (start <= now_ms && now_ms < stop)
+                .then_some((stop.saturating_sub(start), programme.title.as_str()))
+        })
+        .min_by_key(|(duration, _)| *duration)
+        .map(|(_, title)| title)
+}
 #[derive(Debug)]
 pub enum LiveError {
     TooLarge,
@@ -394,5 +473,33 @@ mod epg_tests {
                 title: "新闻 & 体育".into(),
             }]
         );
+    }
+
+    #[test]
+    fn xmltv_timestamp_applies_offset_and_selects_active_window() {
+        assert_eq!(epg_timestamp_ms("19700101080000 +0800"), Some(0));
+        let programmes = vec![
+            EpgProgram {
+                channel_id: "c1".into(),
+                start: "19700101075900 +0800".into(),
+                stop: "19700101080100 +0800".into(),
+                title: "当前节目".into(),
+            },
+            EpgProgram {
+                channel_id: "c1".into(),
+                start: "19700101080030 +0800".into(),
+                stop: "19700101080130 +0800".into(),
+                title: "重叠节目".into(),
+            },
+        ];
+        assert_eq!(
+            current_epg_title(&programmes, "c1", 30_000),
+            Some("当前节目")
+        );
+        assert_eq!(
+            current_epg_title(&programmes, "c1", 60_000),
+            Some("重叠节目")
+        );
+        assert_eq!(current_epg_title(&programmes, "c1", 120_000), None);
     }
 }

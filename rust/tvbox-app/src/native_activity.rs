@@ -217,6 +217,84 @@ fn sqlite_text(
         .into_owned())
 }
 
+fn migrate_legacy_hawk(
+    vm: Option<&Arc<jni::JavaVM>>,
+    activity: *mut c_void,
+    directory: &std::path::Path,
+) {
+    let Some(vm) = vm else { return };
+    if activity.is_null() {
+        return;
+    }
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    let result = env.with_local_frame(512, |env| -> jni::errors::Result<Option<String>> {
+        let activity = unsafe { jni::objects::JObject::from_raw(activity.cast()) };
+        let mut settings = serde_json::Map::new();
+        for name in ["Hawk2", "crypto.KEY_256"] {
+            let pref_name = env.new_string(name)?;
+            let prefs = env
+                .call_method(
+                    &activity,
+                    "getSharedPreferences",
+                    "(Ljava/lang/String;I)Landroid/content/SharedPreferences;",
+                    &[
+                        jni::objects::JValue::Object(pref_name.as_ref()),
+                        jni::objects::JValue::Int(0),
+                    ],
+                )?
+                .l()?;
+            if prefs.is_null() {
+                continue;
+            }
+            let all = env
+                .call_method(&prefs, "getAll", "()Ljava/util/Map;", &[])?
+                .l()?;
+            if all.is_null() {
+                continue;
+            }
+            let entries = env
+                .call_method(&all, "entrySet", "()Ljava/util/Set;", &[])?
+                .l()?;
+            let iterator = env
+                .call_method(&entries, "iterator", "()Ljava/util/Iterator;", &[])?
+                .l()?;
+            while env.call_method(&iterator, "hasNext", "()Z", &[])?.z()? {
+                let entry = env
+                    .call_method(&iterator, "next", "()Ljava/lang/Object;", &[])?
+                    .l()?;
+                let key = env
+                    .call_method(&entry, "getKey", "()Ljava/lang/Object;", &[])?
+                    .l()?;
+                let value = env
+                    .call_method(&entry, "getValue", "()Ljava/lang/Object;", &[])?
+                    .l()?;
+                let key = sqlite_text(env, key)?;
+                let value = sqlite_text(env, value)?;
+                if key.is_empty() || key.len() > 256 || value.len() > 256 * 1024 {
+                    continue;
+                }
+                let parsed = serde_json::from_str::<serde_json::Value>(&value)
+                    .unwrap_or(serde_json::Value::String(value));
+                settings.insert(key, parsed);
+            }
+        }
+        if settings.is_empty() {
+            return Ok(None);
+        }
+        let bytes =
+            serde_json::to_vec(&serde_json::json!({"settings": settings})).unwrap_or_default();
+        Ok(String::from_utf8(bytes).ok())
+    });
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    if let Ok(Some(json)) = result {
+        let _ = std::fs::write(directory.join("tvbox-hawk-export.json"), json);
+    }
+}
+
 /// Read the legacy Room database through Android's own SQLite implementation
 /// and leave a bounded JSON export for the Rust storage importer. Keeping the
 /// query on the framework side avoids shipping a second SQLite engine into the
@@ -2549,6 +2627,7 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
                 .into_owned(),
         );
         migrate_legacy_sqlite(vm.as_ref(), &directory);
+        migrate_legacy_hawk(vm.as_ref(), activity_ref.clazz.cast(), &directory);
         let platform = (|| -> Result<tvbox_compat::JarPlatform, String> {
             let vm = vm
                 .as_ref()

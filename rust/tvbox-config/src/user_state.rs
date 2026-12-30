@@ -326,28 +326,34 @@ impl UserStateStore {
         const CANDIDATES: &[&str] = &[
             "tvbox-user-state.json",
             "tvbox-sqlite-export.json",
+            "tvbox-hawk-export.json",
             "tvbox-state.json",
             "tvbox.json",
             "user_state.json",
             "settings.json",
             "backup.json",
         ];
+        let mut total = MigrationReport::default();
         for name in CANDIDATES {
             let path = directory.as_ref().join(name);
             if path.is_file() {
                 if let Ok(report) = self.import_legacy_json(&path) {
-                    if report.history_imported > 0
-                        || report.favorites_imported > 0
-                        || report.settings_imported > 0
-                        || report.active_source_imported
-                    {
-                        self.set_setting("legacy_imported", Value::Bool(true))?;
-                    }
-                    return Ok(report);
+                    total.history_imported += report.history_imported;
+                    total.favorites_imported += report.favorites_imported;
+                    total.settings_imported += report.settings_imported;
+                    total.skipped_records += report.skipped_records;
+                    total.active_source_imported |= report.active_source_imported;
                 }
             }
         }
-        Ok(MigrationReport::default())
+        if total.history_imported > 0
+            || total.favorites_imported > 0
+            || total.settings_imported > 0
+            || total.active_source_imported
+        {
+            self.set_setting("legacy_imported", Value::Bool(true))?;
+        }
+        Ok(total)
     }
     pub fn history(&self, source: &str, id: &str) -> Result<Option<LibraryRecord>, StoreError> {
         self.lookup("history", source, id)
