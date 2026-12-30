@@ -2246,6 +2246,27 @@ impl UiController {
         }
         self.tap_in_viewport(end.0, end.1, viewport)
     }
+    /// Long press on a title opens the fast search flow used by the legacy
+    /// grid and home rails. The card title is copied into the normal bounded
+    /// search action, so no separate gesture-only request path is retained.
+    pub fn pointer_long_press(
+        &self,
+        start: (f32, f32),
+        end: (f32, f32),
+        viewport: UiViewport,
+    ) -> Option<Action> {
+        let initial = self.pointer_hit(start.0, start.1, viewport)?;
+        if self.pointer_hit(end.0, end.1, viewport) != Some(initial) {
+            return None;
+        }
+        let item = self.current.items.get(initial)?;
+        if !item.card.enabled || !matches!(item.card.style, CardStyle::Poster | CardStyle::Episode)
+        {
+            return None;
+        }
+        let title = item.card.title.trim();
+        (!title.is_empty()).then(|| Action::Search(title.chars().take(160).collect()))
+    }
     /// A wheel/drag moves through the existing rail/list, never activates cards.
     /// Keep the touched rail as the scrolling owner and preserve page windows.
     pub fn scroll_pointer(

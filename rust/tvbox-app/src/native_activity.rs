@@ -533,6 +533,109 @@ impl ClipboardBridge {
             .and_then(|text| crate::qr::bound_clipboard_text(&text))
     }
 
+    fn adjust_volume(&self, delta: f32) -> Option<u8> {
+        let mut env = self.vm.attach_current_thread().ok()?;
+        env.with_local_frame(16, |env| -> jni::errors::Result<Option<u8>> {
+            let service = env.new_string("audio")?;
+            let manager = env
+                .call_method(
+                    self.activity.as_obj(),
+                    "getSystemService",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    &[jni::objects::JValue::Object(service.as_ref())],
+                )?
+                .l()?;
+            if manager.is_null() {
+                return Ok(None);
+            }
+            let current = env
+                .call_method(
+                    &manager,
+                    "getStreamVolume",
+                    "(I)I",
+                    &[jni::objects::JValue::Int(3)],
+                )?
+                .i()?;
+            let maximum = env
+                .call_method(
+                    &manager,
+                    "getStreamMaxVolume",
+                    "(I)I",
+                    &[jni::objects::JValue::Int(3)],
+                )?
+                .i()?;
+            if maximum <= 0 {
+                return Ok(None);
+            }
+            let next = (current as f32 + delta * maximum as f32 * 2.0)
+                .round()
+                .clamp(0.0, maximum as f32) as i32;
+            env.call_method(
+                &manager,
+                "setStreamVolume",
+                "(III)V",
+                &[
+                    jni::objects::JValue::Int(3),
+                    jni::objects::JValue::Int(next),
+                    jni::objects::JValue::Int(0),
+                ],
+            )?;
+            Ok(Some((next * 100 / maximum).clamp(0, 100) as u8))
+        })
+        .ok()
+        .flatten()
+    }
+
+    fn adjust_brightness(&self, delta: f32) -> Option<u8> {
+        let mut env = self.vm.attach_current_thread().ok()?;
+        env.with_local_frame(16, |env| -> jni::errors::Result<Option<u8>> {
+            let window = env
+                .call_method(
+                    self.activity.as_obj(),
+                    "getWindow",
+                    "()Landroid/view/Window;",
+                    &[],
+                )?
+                .l()?;
+            if window.is_null() {
+                return Ok(None);
+            }
+            let attrs = env
+                .call_method(
+                    &window,
+                    "getAttributes",
+                    "()Landroid/view/WindowManager$LayoutParams;",
+                    &[],
+                )?
+                .l()?;
+            if attrs.is_null() {
+                return Ok(None);
+            }
+            let current = env.get_field(&attrs, "screenBrightness", "F")?.f()?;
+            let current = if current.is_finite() && current >= 0.0 {
+                current
+            } else {
+                0.5
+            };
+            let next = (current + delta * 2.0).clamp(0.0, 1.0);
+            env.set_field(
+                &attrs,
+                "screenBrightness",
+                "F",
+                jni::objects::JValue::Float(next),
+            )?;
+            env.call_method(
+                &window,
+                "setAttributes",
+                "(Landroid/view/WindowManager$LayoutParams;)V",
+                &[jni::objects::JValue::Object(&attrs)],
+            )?;
+            Ok(Some((next * 100.0).round() as u8))
+        })
+        .ok()
+        .flatten()
+    }
+
     /// Start one of the legacy external players using the same Android Intent
     /// contract as the original app. Package lookup and the activity launch
     /// happen on the activity thread, while no Java object is retained after
@@ -1107,11 +1210,20 @@ impl ActivityState {
                     false
                 }
             }
-            PointerGesture::LongPress { .. } => {
-                // Never activate a normal click on long-press release. Legacy
-                // page-specific long-press menus remain separate parity work.
+            PointerGesture::LongPress { x, y } => {
+                let start = (x, y);
+                let end = (x, y);
                 self.cancel_pointer();
-                false
+                if self.ui.pointer_hit(start.0, start.1, viewport) != self.pointer_target {
+                    return false;
+                }
+                if let Some(action) = self.ui.pointer_long_press(start, end, viewport) {
+                    self.show_controls();
+                    self.dispatch(action);
+                    true
+                } else {
+                    false
+                }
             }
             PointerGesture::Scroll {
                 x,
@@ -1148,8 +1260,22 @@ impl ActivityState {
                             self.pointer_seek_preview = None;
                         }
                     }
-                    // Native brightness/volume gestures are not replaced with
-                    // shader brightness/tone mapping. They are still unported.
+                    if !horizontal && delta.1 != 0.0 {
+                        let midpoint = viewport.content.x + viewport.content.w * 0.5;
+                        if let Some(clipboard) = &self.clipboard {
+                            if start.0 < midpoint {
+                                if let Some(percent) = clipboard
+                                    .adjust_brightness(-delta.1 / viewport.content.h.max(1.0))
+                                {
+                                    self.ui.player_status(format!("亮度 {percent}%"));
+                                }
+                            } else if let Some(percent) =
+                                clipboard.adjust_volume(-delta.1 / viewport.content.h.max(1.0))
+                            {
+                                self.ui.player_status(format!("音量 {percent}%"));
+                            }
+                        }
+                    }
                     return true;
                 }
                 if self.ui.page() == &Page::Live && horizontal {
