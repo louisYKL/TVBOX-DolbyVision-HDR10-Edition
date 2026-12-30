@@ -476,6 +476,7 @@ fn migrate_legacy_sqlite(vm: Option<&Arc<jni::JavaVM>>, directory: &std::path::P
                 .unwrap_or(0)
                 .clamp(0, 64);
             let mut rows = Vec::new();
+            let mut retained = 0usize;
             while env.call_method(&cursor, "moveToNext", "()Z", &[]).ok().and_then(|v| v.z().ok()).unwrap_or(false) {
                 let mut row = serde_json::Map::new();
                 for index in 0..count {
@@ -491,7 +492,15 @@ fn migrate_legacy_sqlite(vm: Option<&Arc<jni::JavaVM>>, directory: &std::path::P
                         .and_then(|value| value.l().ok())
                         .map(|value| sqlite_text(env, value).unwrap_or_default())
                         .unwrap_or_default();
-                    if !name.is_empty() && name.len() <= 128 && value.len() <= 256 * 1024 {
+                    if !name.is_empty()
+                        && name.len() <= 128
+                        && value.len() <= 256 * 1024
+                        && retained.saturating_add(name.len()).saturating_add(value.len())
+                            <= 1024 * 1024
+                    {
+                        retained = retained
+                            .saturating_add(name.len())
+                            .saturating_add(value.len());
                         row.insert(name, serde_json::Value::String(value));
                     }
                 }
