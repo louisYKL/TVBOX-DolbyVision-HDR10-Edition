@@ -220,8 +220,26 @@ class Spider(Base):
         self.assertEqual(response.headers["content-type"], "text/plain")
         self.assertEqual(response.headers.get("CONTENT-TYPE"), "text/plain")
         self.assertEqual(list(response.iter_content(2)), [b"ab", b"cd", b"ef"])
+        self.assertEqual(response.apparent_encoding, "utf-8")
+        self.assertFalse(response.is_redirect)
+        self.assertEqual(response.links, {})
         self.assertTrue(response)
         response.close()
+
+    def test_response_redirect_links_and_common_request_methods(self):
+        response = w.Response({
+            "status": 301,
+            "headers": {"Location": "https://example.invalid/next",
+                         "Link": '<https://example.invalid/next>; rel="next"'},
+            "body_base64": "",
+        })
+        self.assertTrue(response.is_redirect)
+        self.assertTrue(response.is_permanent_redirect)
+        self.assertEqual(response.links["next"]["url"], "https://example.invalid/next")
+        self.assertEqual(response.history, ())
+        self.assertIsNone(response.request)
+        with self.assertRaises(w.UnsupportedSdk):
+            w._get("https://fixture.invalid", stream="yes")
 
 
 if __name__ == "__main__":

@@ -159,7 +159,13 @@ def _rpc(capability, payload):
 
 
 class Response:
-    """Bounded requests.Response subset; no streaming, raw socket, or redirect history."""
+    """Bounded requests.Response subset backed by one buffered host response.
+
+    The Rust host always bounds and buffers the body.  ``stream=True`` is
+    accepted for source compatibility and the iterators below expose that
+    already bounded body without opening a second socket or retaining a raw
+    transport handle.
+    """
     def __init__(self, data):
         if type(data) is not dict or type(data.get("status")) is not int or not 100 <= data["status"] <= 599:
             raise ProtocolError("HTTP host must return status/headers/body_base64")
@@ -183,6 +189,11 @@ class Response:
         self.cookies = data.get("cookies", {})
         if type(self.encoding) is not str or type(self.url) is not str or type(self.cookies) is not dict:
             raise ProtocolError("invalid HTTP metadata")
+        # Common requests.Response attributes used by Pyramid sources.  The
+        # host deliberately does not expose redirect history or a raw socket.
+        self.history = ()
+        self.elapsed = 0
+        self.request = None
 
     @property
     def text(self):
@@ -195,6 +206,41 @@ class Response:
     @property
     def reason(self):
         return _STATUS_REASONS.get(self.status_code, "")
+
+    @property
+    def apparent_encoding(self):
+        return self.encoding
+
+    @property
+    def is_redirect(self):
+        return self.status_code in (301, 302, 303, 307, 308) and "location" in self.headers
+
+    @property
+    def is_permanent_redirect(self):
+        return self.status_code in (301, 308) and "location" in self.headers
+
+    @property
+    def links(self):
+        # Link header parsing is intentionally bounded to a small mapping.
+        # Invalid entries are ignored, matching requests' tolerant behavior.
+        value = self.headers.get("link", "")
+        links = {}
+        for item in value.split(","):
+            if ";" not in item or "<" not in item or ">" not in item:
+                continue
+            target, *params = item.split(";")
+            target = target[target.find("<") + 1:target.find(">")].strip()
+            if not target:
+                continue
+            relation = None
+            for param in params:
+                key, sep, val = param.strip().partition("=")
+                if sep and key.lower() == "rel":
+                    relation = val.strip().strip('"').split()[0]
+                    break
+            if relation:
+                links[relation] = {"url": target, "rel": relation}
+        return links
 
     def iter_lines(self, chunk_size=512, decode_unicode=False):
         if type(chunk_size) is not int or chunk_size <= 0:
@@ -268,8 +314,8 @@ class _HeaderMap(dict):
 
 def _http(method, url, params=None, data=None, json=None, headers=None, cookies=None,
           timeout=15, verify=True, stream=False, allow_redirects=True, **unknown):
-    if unknown or stream is not False or type(url) is not str:
-        raise UnsupportedSdk("HTTP streaming/extra requests options are not implemented")
+    if unknown or type(stream) is not bool or type(url) is not str:
+        raise UnsupportedSdk("HTTP extra requests options are not implemented")
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 60:
         raise UnsupportedSdk("HTTP timeout must be scalar in (0,60], also capped by Rust deadline")
     if type(verify) is not bool or type(allow_redirects) is not bool:
@@ -299,6 +345,14 @@ def _put(url, data=None, json=None, **kwargs):
 
 def _delete(url, **kwargs):
     return _http("DELETE", url, **kwargs)
+
+
+def _options(url, **kwargs):
+    return _http("OPTIONS", url, **kwargs)
+
+
+def _patch(url, data=None, json=None, **kwargs):
+    return _http("PATCH", url, data=data, json=json, **kwargs)
 
 
 class Session:
@@ -332,6 +386,12 @@ class Session:
 
     def delete(self, url, **kwargs):
         return self.request("DELETE", url, **kwargs)
+
+    def options(self, url, **kwargs):
+        return self.request("OPTIONS", url, **kwargs)
+
+    def patch(self, url, data=None, json=None, **kwargs):
+        return self.request("PATCH", url, data=data, json=json, **kwargs)
 
     def close(self):
         return None
@@ -558,6 +618,7 @@ def _install_sdk():
             raise UnsupportedSdk("localProxy TCP port is unsupported; use Rust host cache/proxy")
     base.localProxy = module("base.localProxy", Proxy=Proxy)
     module("requests", get=_get, post=_post, head=_head, put=_put, delete=_delete,
+           options=_options, patch=_patch,
            request=_http, Session=Session, Response=Response)
     lxml = module("lxml")
     lxml.__path__ = []
