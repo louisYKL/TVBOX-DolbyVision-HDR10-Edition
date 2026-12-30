@@ -1974,7 +1974,7 @@ impl Backend {
     }
 
     fn purify_m3u8_result(
-        &self,
+        &mut self,
         result: Value,
         token: &CancellationToken,
     ) -> Result<Value, String> {
