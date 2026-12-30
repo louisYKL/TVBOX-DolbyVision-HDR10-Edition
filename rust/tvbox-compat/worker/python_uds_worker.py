@@ -289,6 +289,18 @@ def _post(url, data=None, json=None, **kwargs):
     return _http("POST", url, data=data, json=json, **kwargs)
 
 
+def _head(url, **kwargs):
+    return _http("HEAD", url, **kwargs)
+
+
+def _put(url, data=None, json=None, **kwargs):
+    return _http("PUT", url, data=data, json=json, **kwargs)
+
+
+def _delete(url, **kwargs):
+    return _http("DELETE", url, **kwargs)
+
+
 class Session:
     """Bounded requests.Session compatibility for sources that reuse headers.
 
@@ -311,6 +323,15 @@ class Session:
 
     def post(self, url, data=None, json=None, **kwargs):
         return self.request("POST", url, data=data, json=json, **kwargs)
+
+    def head(self, url, **kwargs):
+        return self.request("HEAD", url, **kwargs)
+
+    def put(self, url, data=None, json=None, **kwargs):
+        return self.request("PUT", url, data=data, json=json, **kwargs)
+
+    def delete(self, url, **kwargs):
+        return self.request("DELETE", url, **kwargs)
 
     def close(self):
         return None
@@ -536,7 +557,8 @@ def _install_sdk():
         def getPort(self):
             raise UnsupportedSdk("localProxy TCP port is unsupported; use Rust host cache/proxy")
     base.localProxy = module("base.localProxy", Proxy=Proxy)
-    module("requests", get=_get, post=_post, request=_http, Session=Session, Response=Response)
+    module("requests", get=_get, post=_post, head=_head, put=_put, delete=_delete,
+           request=_http, Session=Session, Response=Response)
     lxml = module("lxml")
     lxml.__path__ = []
     lxml.etree = module("lxml.etree", HTML=DomNode)
