@@ -73,6 +73,9 @@ pub struct SessionConfig {
     pub audio_budget: PacketBudget,
     /// Android Display.HdrCapabilities bit mask; supplied by the host.
     pub display_hdr_types: u32,
+    /// Android MediaCodec scaling mode. 1 keeps the full frame inside the
+    /// surface, 2 crops to fill it.
+    pub video_scaling_mode: u32,
     pub autoplay: bool,
 }
 impl Default for SessionConfig {
@@ -90,6 +93,7 @@ impl Default for SessionConfig {
                 max_packet_bytes: 64 * 1024,
             },
             display_hdr_types: 0,
+            video_scaling_mode: 1,
             autoplay: false,
         }
     }
@@ -103,6 +107,9 @@ impl SessionConfig {
         }
         if self.video == TrackSelection::Disabled && self.audio == TrackSelection::Disabled {
             return Err(SessionError::NoTracks);
+        }
+        if !(1..=2).contains(&self.video_scaling_mode) {
+            return Err(SessionError::InvalidConfig);
         }
         Ok(())
     }
@@ -749,6 +756,7 @@ pub mod android {
         cancel: AtomicBool,
         done: AtomicBool,
         video_window: Option<VideoWindowControl>,
+        video_scaling_mode: u32,
         demux_ack: AtomicU64,
         video_ack: AtomicU64,
         audio_ack: AtomicU64,
@@ -969,6 +977,7 @@ pub mod android {
                 cancel: AtomicBool::new(false),
                 done: AtomicBool::new(false),
                 video_window: window.as_ref().map(VideoWindow::control),
+                video_scaling_mode: config.video_scaling_mode,
                 demux_ack: AtomicU64::new(0),
                 video_ack: AtomicU64::new(0),
                 audio_ack: AtomicU64::new(0),
@@ -2148,6 +2157,11 @@ pub mod android {
                     }
                     unsafe { decoder.configure(&selected.format, pointer) }
                         .map_err(|e| codec_error(kind, e))?;
+                    if kind == TrackKind::Video {
+                        decoder
+                            .set_video_scaling_mode(shared.video_scaling_mode)
+                            .map_err(|e| codec_error(kind, e))?;
+                    }
                     if shared.should_stop() {
                         return Err(SessionError::VideoWindowRevoked);
                     }

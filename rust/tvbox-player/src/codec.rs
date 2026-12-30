@@ -331,6 +331,7 @@ pub mod android {
         fn AMediaCodec_start(codec: *mut c_void) -> i32;
         fn AMediaCodec_stop(codec: *mut c_void) -> i32;
         fn AMediaCodec_flush(codec: *mut c_void) -> i32;
+        fn AMediaCodec_setVideoScalingMode(codec: *mut c_void, mode: u32) -> i32;
         fn AMediaCodec_dequeueInputBuffer(codec: *mut c_void, timeout_us: i64) -> isize;
         fn AMediaCodec_getInputBuffer(
             codec: *mut c_void,
@@ -559,6 +560,16 @@ pub mod android {
             status(unsafe { AMediaCodec_start(self.handle.as_ptr()) })?;
             self.state = CodecState::Started;
             Ok(())
+        }
+        /// Apply the platform video scaling policy before the decoder starts.
+        /// NDK mode 1 preserves the source inside the surface, while mode 2
+        /// crops to fill the surface. The call is deliberately limited to the
+        /// two Android defined modes so malformed settings cannot reach JNI.
+        pub fn set_video_scaling_mode(&mut self, mode: u32) -> Result<(), CodecError> {
+            if self.state != CodecState::Configured || !(1..=2).contains(&mode) {
+                return Err(CodecError::InvalidState);
+            }
+            status(unsafe { AMediaCodec_setVideoScalingMode(self.handle.as_ptr(), mode) })
         }
         pub fn flush(&mut self) -> Result<(), CodecError> {
             if self.state != CodecState::Started {
