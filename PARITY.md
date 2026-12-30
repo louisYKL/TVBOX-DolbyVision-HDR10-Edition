@@ -30,7 +30,7 @@
 | 历史 `HistoryActivity` | 源+ID 的 JSON 记录、位置、线路、集数、备注、播放器配置和倒序状态；30/50/100 保留设置与记录裁剪原子更新；旧 SQLite/Hawk 导入、长按删除、删除模式和清空 | 旧 UI 的精确布局、完整排序和设备对照 |
 | 收藏 `CollectActivity` | 源+ID 独立存储、添加/取消；长按删除、删除模式和清空 | 旧库导入、完整布局/排序与跳转行为 |
 | 直播 `LivePlayActivity` | 组与所有频道 URL、上下频道/左右线路、抽屉；有界 XMLTV EPG 拉取和频道节目标题显示；数字输入、组密码掩码校验、频道反序、组恢复、跨组换台、时间 OSD、连接超时、直播页设置、时移按钮、多档时移窗口、频道切换遮罩、频道数字 OSD 自动消退和压缩字节速率 HUD 已接入 | 设备画面对照与真实上一帧显示记录 |
-| 播放 `PlayActivity` / `PlayFragment` | 原生会话、暂停/恢复/±步长/停止、跳头尾、0.5/1/1.5/2x PCM 变速及历史恢复、下混设置消费者、比例设置回显和受控 producer geometry、播放渲染/屏幕显示配置、HUD 真实位置/暂停/时长/分辨率/HDR、上一集/下一集、详情嵌入预览、HLS/DASH/RTSP、播放失败后的直播备用线路切换、MX/Reex/Just/附近 TVBox 入口 | 设备画面对照与硬件直通能力记录 |
+| 播放 `PlayActivity` / `PlayFragment` | 原生会话、暂停/恢复/±步长/停止、跳头尾、0.5/1/1.5/2x PCM 变速及历史恢复、下混设置消费者、比例设置回显和受控 producer geometry、播放渲染/屏幕显示配置、HUD 真实位置/暂停/时长/分辨率/HDR、上一集/下一集、详情嵌入预览、HLS/DASH/RTSP/RTMPS/SRT/UDP/TCP/RTP、播放失败后的直播备用线路切换、MX/Reex/Just/附近 TVBox 入口 | 设备画面对照与硬件直通能力记录 |
 | 字幕 | SRT/VTT/ASS/PGS/TTML/SCC/STL 解析与呈现、外挂 URL/偏移、字号与默认延时设置；WebDAV 原扩展名 picker、同名侧车优先顺序和读取失败仍播放视频有回归；picker 成功回执后才替换旧字幕；FFmpeg 内嵌字幕轨选择和增量字幕追加已接入 | 完整 ASS 标签/特效/排版、内嵌轨道弹窗视觉、格式/设备视觉与播放对照 |
 | 推送 `PushActivity` | 本地地址/访问码展示、原 `http://<address>/push.html` QR（有界 RGBA/四模块静区/共享纹理）、“推送剪贴板内容”首项读取与 UTF-16/控制字符/字节上限、`push_agent` 原生直连播放入口、兼容 `GET /push/<url>` 与 `b64:` 路由（访问码/Origin/URL 预算） | 原页面/安全兼容的设备视觉和权限验收 |
 | “本地” `WebDavBrowserActivity` | 原专用列表、返回/设置/刷新/路径/真实空状态；六行分页及焦点恢复；目录成功后才提交有界路径栈；视频扩展名筛选、同名字幕/picker；共享 Arc 列表与显式索引绑定；认证请求禁止重定向、目录/字幕错误脱敏；原视频图标、左对齐文件名和浏览器不透明底层；TTML/SCC/STL 有界解析接入现有字幕轨道；三字段原子保存 | 原尺寸/滚动/文件大小格式与完整设备交互；联合表单/字幕层实际显示和播放验收 |
@@ -40,7 +40,7 @@
 | 本地 HTTP 文件管理 | 原网页资源和安全文本节点/闭包文件行；已接入有界 root-relative 列表、目录优先排序、隐藏项排除、二进制读取、目录创建标记、文件/目录删除、multipart 上传、断点分块上传、canonical containment 和 1 MiB 请求预算 | 外部存储权限/根目录与原设备路径、ZIP 安全解压、完整原页面/设备验收 |
 | 备份/恢复 `BackupDialog` | Rust 设置、历史和收藏支持有界时间戳备份、恢复最近快照 | 原 BackupDialog 视觉/重启流程、Hawk/Hawk2/key 全量打包、设备恢复验收 |
 | 旧存储迁移 | Android 启动时通过系统 SQLite 读取 `vodRecord`/`vodCollect` 及 `localSource`/`localParse`/`localLive`/`sourceState`，生成有界 JSON 并导入；旧 JSON/Hawk 导出字段映射已接入 | Hawk/Hawk2/key 加密值、辅助表导出后的完整运行时重建、跨版本真实数据库验收 |
-| JS/Python/JAR 源 | 引擎/宿主/池/代理基础有主机测试；JAR `Spider` 基类默认返回值已与原版一致 | 原内置资产/脚本/API、真实有授权 fixtures、缓存/取消/故障、完整源运行对照 |
+| JS/Python/JAR 源 | QuickJS、Android JAR `Spider`、隔离 Python/Pyramid 引擎、Rust 网络/缓存/代理宿主和有界 DOM 解析均有入口与主机回归；Python 已覆盖常用 requests 方法、`isVideoFormat`、标量 XPath/JSONPath；缺少运行时解释器、JAR 或未授权宿主能力时显式返回错误 | 原内置资产/脚本/API、真实有授权 fixtures、缓存/取消/故障、完整源运行对照 |
 
 ## 设置完整清单
 

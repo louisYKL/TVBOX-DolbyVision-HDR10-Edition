@@ -9,9 +9,11 @@
 - 旧 Room `localLive`、`localSource` 辅助表在启动时恢复直播和订阅地址。
 - 直播分组、频道反序、跨组换台、时间/网速 HUD、连接超时和播放器选择在直播页可直接切换并持久化。
 - HLS、DASH 和 RTSP 播放地址从 NativeActivity 正常路由到 FFmpeg 解复用，普通 HTTP 文件继续使用有界 Range 路径。
+- RTMPS、SRT、UDP、TCP、RTP 和 RTSPS 直播传输同样路由到 FFmpeg，播放器控制、音轨/字幕轨选择和有限时移状态由 Rust 会话管理。
 - 搜索热词与历史查询去重，分类筛选提供清除入口，内嵌音轨事件按会话 generation 隔离。
 - 本地管理文件根目录优先使用应用外部目录，ZIP 读取校验 central directory 与 local header，并拒绝符号链接越界。
 - 旧版数值布尔设置在导入后统一为 JSON 布尔值，Python `requests` 常用 HTTP 方法继续复用 Rust 网络宿主。
+- Python/Pyramid 兼容层补齐 `Session`、常用请求方法、`isVideoFormat`、标量 XPath 和 JSONPath。结果受 Rust 预算限制，无法提供的宿主能力会显式报错。
 
 ## 验证
 
