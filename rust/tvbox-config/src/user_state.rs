@@ -788,9 +788,20 @@ fn parse_legacy_record(value: &Value) -> Result<LibraryRecord, StoreError> {
             .unwrap_or("")
             .to_string()
     };
+    // Room/Hawk exports are not consistent about JSON types.  Room usually
+    // emits numbers while Hawk adapters and hand written backups commonly
+    // stringify them.  Accept both representations so a legacy export does
+    // not silently lose resume position, episode index or timestamps.
     let number = |keys: &[&str]| {
         keys.iter()
-            .find_map(|key| value.get(*key).and_then(Value::as_u64))
+            .find_map(|key| {
+                let value = value.get(*key)?;
+                value.as_u64().or_else(|| {
+                    value
+                        .as_str()
+                        .and_then(|text| text.trim().parse::<u64>().ok())
+                })
+            })
             .unwrap_or(0)
     };
     let optional_text = |keys: &[&str]| {
@@ -814,7 +825,15 @@ fn parse_legacy_record(value: &Value) -> Result<LibraryRecord, StoreError> {
         reverse_sort: value
             .get("reverse_sort")
             .or_else(|| value.get("reverseSort"))
-            .and_then(Value::as_bool)
+            .and_then(|value| {
+                value.as_bool().or_else(|| {
+                    value.as_str().and_then(|text| match text.trim() {
+                        "1" | "true" | "TRUE" | "yes" | "on" => Some(true),
+                        "0" | "false" | "FALSE" | "no" | "off" => Some(false),
+                        _ => None,
+                    })
+                })
+            })
             .unwrap_or(false),
     };
     record.validate().map(|_| record)
@@ -881,6 +900,39 @@ mod tests {
         assert_eq!(value.play_flag, "线路二");
         assert_eq!(value.play_note, "备注");
         assert_eq!(value.player_cfg, "{\"pl\":0}");
+        assert!(value.reverse_sort);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn legacy_string_numbers_and_boolean_flags_are_converted() {
+        let directory = directory();
+        let state = UserStateStore::open(&directory).unwrap();
+        let path = directory.join("legacy-string-types.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "history": [{
+                    "sourceKey": "source",
+                    "vodId": "item",
+                    "name": "Title",
+                    "pic": "poster",
+                    "position_ms": "1200",
+                    "playIndex": "7",
+                    "duration": "9000",
+                    "updateTime": "42",
+                    "reverseSort": "1"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        state.import_legacy_json(&path).unwrap();
+        let value = state.history("source", "item").unwrap().unwrap();
+        assert_eq!(value.position_ms, 1200);
+        assert_eq!(value.play_index, 7);
+        assert_eq!(value.duration_ms, 9000);
+        assert_eq!(value.updated_at_ms, 42);
         assert!(value.reverse_sort);
         std::fs::remove_dir_all(directory).unwrap();
     }
