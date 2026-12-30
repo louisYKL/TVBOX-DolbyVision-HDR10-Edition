@@ -507,7 +507,7 @@ impl ManagementBridge {
             let _ = fs::remove_file(&staging);
             return response(400, "Bad Request", "final chunk does not complete upload");
         }
-        plain_response(&next.to_string())
+        LocalResponse::ok_text(next.to_string())
     }
     pub fn try_action(&self) -> Option<RemoteAction> {
         self.0
@@ -789,7 +789,7 @@ fn decode_legacy_push_url(path: &str) -> Option<String> {
     Some(value.to_owned())
 }
 
-fn plain_response(body: &'static str) -> LocalResponse {
+fn plain_response(body: &str) -> LocalResponse {
     LocalResponse {
         status: 200,
         reason: "OK",
