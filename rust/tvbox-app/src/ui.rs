@@ -1595,6 +1595,24 @@ impl UiController {
         self.current.live_index = number.saturating_sub(1);
         self.current.live_line = 0;
     }
+    /// Commit digits entered from a remote or numeric TV keypad.
+    pub fn commit_live_number(&mut self) -> Option<Action> {
+        let number = match &self.current.kind {
+            SceneKind::Live {
+                channel_number_osd, ..
+            } => channel_number_osd.parse::<usize>().ok()?,
+            _ => return None,
+        };
+        let all = self.current.live.as_ref()?;
+        let entry = all.get(number.checked_sub(1)?)?;
+        let action = entry.action.clone();
+        if let Action::LiveChannel { channel, number } = &action {
+            self.select_live_channel(channel, *number);
+            Some(action)
+        } else {
+            None
+        }
+    }
     fn next_live(&self, delta: isize) -> Option<Action> {
         let all = self.current.live.as_ref()?;
         if all.is_empty() {
@@ -1766,6 +1784,20 @@ impl UiController {
             ..
         } = self.current.kind
         {
+            if (7..=16).contains(&code) {
+                if let SceneKind::Live {
+                    channel_number_osd, ..
+                } = &mut self.current.kind
+                {
+                    if channel_number_osd.len() < 3 {
+                        channel_number_osd.push_str(&(code - 7).to_string());
+                    }
+                }
+                return None;
+            }
+            if code == 66 {
+                return self.commit_live_number();
+            }
             return match code {
                 19 => self.next_live(-1),
                 20 => self.next_live(1),
@@ -3282,6 +3314,11 @@ mod tests {
         ui.show(generation, Page::Live, "直播".into(), entries, "".into());
         ui.select_live_channel(&channel, number);
         assert!(matches!(ui.key(22), Some(Action::Play { id, .. }) if id == "https://a/2"));
+        assert!(ui.key(9).is_none());
+        assert!(matches!(
+            ui.key(66),
+            Some(Action::LiveChannel { number: 2, .. })
+        ));
         assert!(matches!(
             ui.key(20),
             Some(Action::LiveChannel { number: 2, .. })
