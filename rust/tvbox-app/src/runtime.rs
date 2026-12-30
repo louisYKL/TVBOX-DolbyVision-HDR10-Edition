@@ -67,6 +67,8 @@ pub enum Command {
     SearchAll {
         keyword: String,
     },
+    /// Load the bounded local search panel without contacting providers.
+    SearchHistory,
     Search {
         source: String,
         keyword: String,
@@ -171,6 +173,7 @@ impl Command {
             } => source.capacity() + id.capacity() + crate::footprint::json(filters),
             Self::Detail { source, id } => source.capacity() + id.capacity(),
             Self::SearchAll { keyword } => keyword.capacity(),
+            Self::SearchHistory => 0,
             Self::Search { source, keyword } => source.capacity() + keyword.capacity(),
             Self::Play {
                 source,
@@ -2888,6 +2891,11 @@ impl Backend {
                         }
                     }
                 }
+                // Keep the home rail responsive when a provider returns an
+                // unexpectedly large recommendation list. The original home
+                // screen shows a bounded first window and category paging is
+                // still available for the complete catalogue.
+                recommendations.truncate(30);
                 if !home_rec_style {
                     for entry in &mut recommendations {
                         entry.card.style = crate::ui_scene::CardStyle::GlassButton;
@@ -3009,6 +3017,27 @@ impl Backend {
                     .is_some();
                 return Ok(Event::Detail { generation, model });
             }
+            Command::SearchHistory => {
+                let history = self
+                    .user
+                    .setting("search_history")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_array().cloned())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|value| value.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>();
+                return Ok(Event::Items {
+                    generation,
+                    page: Page::Search,
+                    source: None,
+                    title: "搜索".into(),
+                    items: ui::search_items_with_history(&history),
+                    message: String::new(),
+                    wallpaper: self.wallpaper_url()?,
+                    live_options: None,
+                });
+            }
             Command::SearchAll { keyword } => return self.search_all(generation, keyword, token),
             Command::Search {
                 source: id,
@@ -3085,7 +3114,7 @@ impl Backend {
                             "play_render": self.user.setting("play_render")
                                 .map_err(|error| error.to_string())?
                                 .and_then(|value| value.as_u64())
-                                .filter(|value| *value < 3)
+                                .filter(|value| *value == 1)
                                 .unwrap_or(1),
                             "screen_display": self.user.setting("screen_display")
                                 .map_err(|error| error.to_string())?
@@ -3158,7 +3187,7 @@ impl Backend {
                         .setting("play_render")
                         .map_err(|error| error.to_string())?
                         .and_then(|value| value.as_u64())
-                        .filter(|value| *value < 3)
+                        .filter(|value| *value == 1)
                         .map_or_else(|| Value::from(1), Value::from),
                 );
                 fields.insert(
@@ -3600,7 +3629,7 @@ impl Backend {
                     .setting("play_render")
                     .map_err(|error| error.to_string())?
                     .and_then(|value| value.as_u64())
-                    .filter(|value| *value < 3)
+                    .filter(|value| *value == 1)
                     .unwrap_or(1);
                 let screen_display = self
                     .user
@@ -3689,7 +3718,7 @@ impl Backend {
                     .setting("home_rec")
                     .map_err(|error| error.to_string())?
                     .and_then(|value| value.as_u64())
-                    .filter(|value| *value < 3)
+                    .filter(|value| *value == 0 || *value == 8)
                     .unwrap_or(0);
                 let home_rec_style = self
                     .user
