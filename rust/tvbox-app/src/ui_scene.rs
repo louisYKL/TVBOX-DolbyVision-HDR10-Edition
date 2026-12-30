@@ -93,6 +93,10 @@ pub struct DetailHeader {
     pub reversed: bool,
     pub favorited: bool,
     pub preview_enabled: bool,
+    /// Episode index restored from the legacy history record. It remains
+    /// available while the detail page creates its initial preview, then the
+    /// activity clears it before interactive navigation begins.
+    pub resume_episode: Option<usize>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct PlayerHud {

@@ -1481,6 +1481,11 @@ impl ActivityState {
             .get("flag")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
+        let play_index = result
+            .get("play_index")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(0);
         for (label, field) in [("上一集", "previous_id"), ("下一集", "next_id")] {
             if let Some(episode) = result.get(field).and_then(serde_json::Value::as_str) {
                 controls.push(Item {
@@ -1492,6 +1497,11 @@ impl ActivityState {
                         id: episode.to_owned(),
                         video_id: play_video_id.to_owned(),
                         title: Arc::from(play_title),
+                        play_index: if field == "previous_id" {
+                            play_index.saturating_sub(1)
+                        } else {
+                            play_index.saturating_add(1)
+                        },
                         previous_id: None,
                         next_id: None,
                     },
@@ -2524,6 +2534,7 @@ impl ActivityState {
                 id,
                 video_id,
                 title,
+                play_index,
                 previous_id,
                 next_id,
             } => {
@@ -2536,6 +2547,7 @@ impl ActivityState {
                     id,
                     video_id,
                     title: title.to_string(),
+                    play_index,
                     previous_id,
                     next_id,
                 });
@@ -2728,6 +2740,7 @@ impl ActivityState {
                         if let Some(action) = self.ui.preview_action() {
                             self.preview_requested = true;
                             self.dispatch(action);
+                            self.ui.clear_resume_episode();
                             changed = true;
                         }
                     }

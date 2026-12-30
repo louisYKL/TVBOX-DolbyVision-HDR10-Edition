@@ -150,6 +150,7 @@ pub enum Action {
         id: String,
         video_id: String,
         title: Arc<str>,
+        play_index: usize,
         previous_id: Option<String>,
         next_id: Option<String>,
     },
@@ -248,6 +249,7 @@ impl Action {
                 id,
                 video_id,
                 title,
+                play_index: _,
                 previous_id,
                 next_id,
             } => source
@@ -413,6 +415,7 @@ impl DetailModel {
                         id: url.into(),
                         video_id: id.clone(),
                         title: Arc::from(title.as_str()),
+                        play_index: position,
                         previous_id: None,
                         next_id: None,
                     },
@@ -852,17 +855,35 @@ impl UiController {
         self.busy = false;
         true
     }
+
     /// Return the first playable episode for the detail page's embedded
     /// preview. The normal episode action remains unchanged, so a preview can
     /// be cancelled or promoted to the full player without duplicating data.
     pub fn preview_action(&self) -> Option<Action> {
         let model = self.current.detail.as_ref()?;
         let group = model.groups.get(model.header.active_flag)?;
-        group
-            .episodes
-            .iter()
-            .find(|entry| entry.card.enabled)
+        let preferred = model.header.resume_episode.unwrap_or_else(|| {
+            if model.header.reversed {
+                group.episodes.len().saturating_sub(1)
+            } else {
+                0
+            }
+        });
+        let entries = if model.header.reversed {
+            group.episodes.iter().rev().collect::<Vec<_>>()
+        } else {
+            group.episodes.iter().collect::<Vec<_>>()
+        };
+        entries
+            .get(preferred.min(entries.len().saturating_sub(1)))
+            .filter(|entry| entry.card.enabled)
+            .or_else(|| entries.iter().find(|entry| entry.card.enabled))
             .map(|entry| entry.action.clone())
+    }
+    pub fn clear_resume_episode(&mut self) {
+        if let SceneKind::Detail(header) = &mut self.current.kind {
+            header.resume_episode = None;
+        }
     }
     fn rebuild_detail(&mut self) {
         self.clear_press();
@@ -872,11 +893,15 @@ impl UiController {
         let SceneKind::Detail(header) = &mut self.current.kind else {
             return;
         };
+        let resume_episode = header.resume_episode;
         header.active_flag = header.active_flag.min(model.groups.len().saturating_sub(1));
         let group = model.groups.get(header.active_flag);
         self.current.columns = episode_columns(group.map_or(&[][..], |g| g.episodes.as_ref()));
         let count = group.map_or(0, |g| g.episodes.len());
         let size = episode_group_size(count, self.current.columns);
+        if let Some(index) = resume_episode {
+            header.active_group = index.min(count.saturating_sub(1)) / size;
+        }
         header.group_labels = if count > 1 {
             (0..count.div_ceil(size))
                 .map(|n| {
@@ -895,18 +920,27 @@ impl UiController {
         header.active_group = header
             .active_group
             .min(header.group_labels.len().saturating_sub(1));
+        let preferred_episode = resume_episode
+            .unwrap_or_else(|| {
+                if header.reversed {
+                    count.saturating_sub(1)
+                } else {
+                    0
+                }
+            })
+            .min(count.saturating_sub(1));
         let first_play = group
             .and_then(|g| {
                 if header.reversed {
-                    g.episodes.last()
+                    g.episodes.iter().rev().nth(preferred_episode)
                 } else {
-                    g.episodes.first()
+                    g.episodes.get(preferred_episode)
                 }
             })
             .map(|i| i.action.clone())
             .unwrap_or(Action::Back);
         let mut entries = vec![
-            item("立即播放", CardStyle::DetailAction, first_play),
+            item("立即播放", CardStyle::DetailAction, first_play.clone()),
             item(
                 "快速搜索",
                 CardStyle::DetailAction,
@@ -933,10 +967,7 @@ impl UiController {
             ),
         ];
         if header.preview_enabled {
-            let preview = group
-                .and_then(|g| g.episodes.first())
-                .map(|entry| entry.action.clone())
-                .unwrap_or(Action::Back);
+            let preview = first_play.clone();
             entries.insert(1, item("预览", CardStyle::DetailAction, preview));
         }
         entries[0].card.enabled = count != 0;
@@ -973,10 +1004,22 @@ impl UiController {
             }
         }
         self.current.items = entries.into();
-        self.current.focus = self
-            .current
-            .focus
-            .min(self.current.items.len().saturating_sub(1));
+        if let Some(index) = resume_episode {
+            let first = self
+                .current
+                .items
+                .iter()
+                .position(|entry| entry.card.style == CardStyle::Episode);
+            self.current.focus = first
+                .map(|first| first + index.min(count.saturating_sub(1)))
+                .unwrap_or(0)
+                .min(self.current.items.len().saturating_sub(1));
+        } else {
+            self.current.focus = self
+                .current
+                .focus
+                .min(self.current.items.len().saturating_sub(1));
+        }
     }
     pub fn favorite_changed(
         &mut self,
@@ -1009,6 +1052,15 @@ impl UiController {
         true
     }
     pub fn select_flag(&mut self, index: usize) {
+        self.clear_resume_episode();
+        let selected = self
+            .current
+            .items
+            .get(self.current.focus)
+            .and_then(|entry| match &entry.action {
+                Action::Play { id, .. } => Some((id.clone(), entry.card.title.clone())),
+                _ => None,
+            });
         let SceneKind::Detail(header) = &mut self.current.kind else {
             return;
         };
@@ -1018,9 +1070,19 @@ impl UiController {
         header.active_flag = index;
         header.active_group = 0;
         self.rebuild_detail();
+        if let Some((id, title)) = selected {
+            if let Some(position) = self.current.items.iter().position(|entry| {
+                matches!(&entry.action, Action::Play { id: candidate, .. } if candidate == &id)
+                    || (entry.card.style == CardStyle::Episode && entry.card.title == title)
+            }) {
+                self.current.focus = position;
+                return;
+            }
+        }
         self.current.focus = 4 + index;
     }
     pub fn reverse_episodes(&mut self) {
+        self.clear_resume_episode();
         let selected = self
             .current
             .items
@@ -1046,6 +1108,7 @@ impl UiController {
         }
     }
     pub fn episode_range(&mut self, index: usize) {
+        self.clear_resume_episode();
         let SceneKind::Detail(header) = &mut self.current.kind else {
             return;
         };
@@ -1855,6 +1918,7 @@ impl UiController {
             id: channel.urls[self.current.live_line].clone(),
             video_id: channel.name.clone(),
             title: Arc::from(channel.name.as_str()),
+            play_index: 0,
             previous_id: None,
             next_id: None,
         })

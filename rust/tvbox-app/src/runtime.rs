@@ -79,6 +79,7 @@ pub enum Command {
         id: String,
         video_id: String,
         title: String,
+        play_index: usize,
         previous_id: Option<String>,
         next_id: Option<String>,
     },
@@ -181,6 +182,7 @@ impl Command {
                 id,
                 video_id,
                 title,
+                play_index: _,
                 previous_id,
                 next_id,
             } => {
@@ -3003,6 +3005,7 @@ impl Backend {
                         }
                     }
                     model.header.reversed = record.reverse_sort;
+                    model.header.resume_episode = Some(record.play_index as usize);
                 }
                 model.header.preview_enabled = self
                     .user
@@ -3092,6 +3095,7 @@ impl Backend {
                 id: episode,
                 video_id,
                 title,
+                play_index,
                 previous_id,
                 next_id,
             } => {
@@ -3124,6 +3128,7 @@ impl Backend {
                         }),
                     });
                 }
+                let playback_flag = flag.clone();
                 let result = self.fetch(&id, ApiOperation::Play { flag, id: episode }, token)?;
                 let parsers = self
                     .subscription
@@ -3157,15 +3162,35 @@ impl Backend {
                 if purify {
                     result = self.purify_m3u8_result(result, token)?;
                 }
-                let resume = self
+                let history_record = self
                     .user
                     .history(&id, &video_id)
-                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?;
+                let history_player_cfg = history_record
+                    .as_ref()
+                    .and_then(|record| serde_json::from_str::<Value>(&record.player_cfg).ok())
+                    .filter(|value| value.is_object());
+                let resume = history_record
+                    .as_ref()
                     .map(|record| record.position_ms)
                     .unwrap_or(0);
+                let global_play_scale = self
+                    .user
+                    .setting("play_scale")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_u64())
+                    .filter(|value| *value < 6);
+                let global_play_render = self
+                    .user
+                    .setting("play_render")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_u64())
+                    .filter(|value| *value == 1);
                 let fields = result.as_object_mut().ok_or("播放信息无效")?;
                 fields.insert("video_id".into(), Value::String(video_id));
                 fields.insert("title".into(), Value::String(title));
+                fields.insert("flag".into(), Value::String(playback_flag));
+                fields.insert("play_index".into(), Value::from(play_index));
                 fields.insert("resume_ms".into(), Value::from(resume));
                 fields.insert(
                     "previous_id".into(),
@@ -3174,20 +3199,22 @@ impl Backend {
                 fields.insert("next_id".into(), next_id.map_or(Value::Null, Value::String));
                 fields.insert(
                     "play_scale".into(),
-                    self.user
-                        .setting("play_scale")
-                        .map_err(|error| error.to_string())?
-                        .and_then(|value| value.as_u64())
+                    history_player_cfg
+                        .as_ref()
+                        .and_then(|value| value.get("sc"))
+                        .and_then(Value::as_u64)
                         .filter(|value| *value < 6)
+                        .or(global_play_scale)
                         .map_or_else(|| Value::from(0), Value::from),
                 );
                 fields.insert(
                     "play_render".into(),
-                    self.user
-                        .setting("play_render")
-                        .map_err(|error| error.to_string())?
-                        .and_then(|value| value.as_u64())
+                    history_player_cfg
+                        .as_ref()
+                        .and_then(|value| value.get("pr"))
+                        .and_then(Value::as_u64)
                         .filter(|value| *value == 1)
+                        .or(global_play_render)
                         .map_or_else(|| Value::from(1), Value::from),
                 );
                 fields.insert(
