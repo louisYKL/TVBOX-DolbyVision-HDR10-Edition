@@ -2625,10 +2625,21 @@ impl Backend {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_err(|error| error.to_string())?
                         .as_secs();
-                    let path = backup_dir.join(format!("tvbox-rust-{stamp}.json"));
+                    let path = backup_dir.join(format!("tvbox-rust-{stamp}"));
+                    std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
                     self.user
-                        .export_backup(&path)
+                        .export_backup(path.join("state.json"))
                         .map_err(|error| error.to_string())?;
+                    let runtime_state = self
+                        .configuration
+                        .read()
+                        .map_err(|error| error.to_string())?
+                        .unwrap_or_else(|| serde_json::json!({"url":""}));
+                    std::fs::write(
+                        path.join("runtime.json"),
+                        serde_json::to_vec(&runtime_state).map_err(|error| error.to_string())?,
+                    )
+                    .map_err(|error| error.to_string())?;
                     notice = Some(format!("备份已保存: {}", path.display()));
                 } else if key == "migrate_legacy" {
                     let report = self
@@ -2643,27 +2654,53 @@ impl Backend {
                     ));
                 } else if key == "restore_backup" {
                     let backup_dir = self.directory.join("backups");
-                    let mut backups = std::fs::read_dir(&backup_dir)
+                    let mut bundles = std::fs::read_dir(&backup_dir)
                         .map_err(|error| error.to_string())?
                         .filter_map(Result::ok)
                         .filter(|entry| {
-                            entry.path().extension().and_then(|ext| ext.to_str()) == Some("json")
+                            entry.path().is_dir() && entry.path().join("state.json").is_file()
                         })
                         .collect::<Vec<_>>();
-                    backups.sort_by_key(|entry| {
+                    bundles.sort_by_key(|entry| {
                         entry
                             .metadata()
                             .and_then(|metadata| metadata.modified())
                             .ok()
                     });
-                    let path = backups
-                        .last()
-                        .map(|entry| entry.path())
-                        .ok_or("没有可恢复的备份")?;
+                    let bundle = bundles.last().map(|entry| entry.path());
+                    let (path, runtime_path) = if let Some(bundle) = bundle {
+                        (bundle.join("state.json"), Some(bundle.join("runtime.json")))
+                    } else {
+                        let legacy = std::fs::read_dir(&backup_dir)
+                            .map_err(|error| error.to_string())?
+                            .filter_map(Result::ok)
+                            .filter(|entry| {
+                                entry.path().extension().and_then(|ext| ext.to_str())
+                                    == Some("json")
+                            })
+                            .max_by_key(|entry| {
+                                entry
+                                    .metadata()
+                                    .and_then(|metadata| metadata.modified())
+                                    .ok()
+                            })
+                            .map(|entry| entry.path())
+                            .ok_or("没有可恢复的备份")?;
+                        (legacy, None)
+                    };
                     let report = self
                         .user
                         .restore_backup(&path)
                         .map_err(|error| error.to_string())?;
+                    if let Some(runtime_path) = runtime_path.filter(|path| path.is_file()) {
+                        let bytes =
+                            std::fs::read(runtime_path).map_err(|error| error.to_string())?;
+                        let runtime_state: Value =
+                            serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+                        self.configuration
+                            .write(&runtime_state)
+                            .map_err(|error| error.to_string())?;
+                    }
                     notice = Some(format!(
                         "已恢复备份: 历史 {} · 收藏 {} · 设置 {}",
                         report.history_imported,
