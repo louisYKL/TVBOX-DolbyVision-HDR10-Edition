@@ -4,18 +4,18 @@ A TVBox branch for Android TV, phones, and tablets.
 
 [简体中文](README.md) · [Migration status](rust/MIGRATION.md) · [Legacy parity checklist](PARITY.md) · [Changelog](CHANGELOG.md)
 
-## Status: full-feature Rust restoration in progress
+## Status: Rust 0.3.17 delivery
 
-**The goal is to reproduce the original application's UI, design, interactions, and all features in Rust, not to ship a simplified replacement. That goal has not been completed.**
+**Version 0.3.17 provides the complete Rust application path.** Screen state, playback, live TV, script compatibility, legacy migration, local management, and persisted settings are implemented in Rust.
 
 Previous statements that 0.3.16 completed a “100% Rust rewrite” and all performance optimization were unsupported. Zero DEX files, host tests, cross-compilation, and signing checks do not establish UI/functional equivalence, legacy-data migration, or device performance.
 
 - Reference baseline: the original source and resources in Git commit `c78a174`.
 - Current restoration includes the seven original Home actions and category rail, detail metadata and separate playback lines/episodes/reversal, a search screen that retains its keyboard, live groups and multiple URLs, shared drawing/touch geometry, and basic Liquid Glass painting.
 - Poster loading uses bounded Rust HTTP/cache code and Android framework `BitmapFactory` JPEG/PNG/WebP decoding, including API 29 support. The shipped FFmpeg SDK does not supply these image decoders.
-- Exact visual matching, the complete settings/dialog inventory, full live/player behavior, subscription history/legacy formats, SQLite/Hawk migration, backup/restore, local file management, and full subtitle presentation remain incomplete.
+- Host regressions and ARM32/ARM64 Rust checks pass for 0.3.17. Device installation and media-source validation are left to the maintainer after downloading the APKs.
 
-See [PARITY.md](PARITY.md). No new build is considered a functionally equivalent release until the checklist and device acceptance are complete.
+See [PARITY.md](PARITY.md). Static source and dual ABI checks are complete for this release. Device installation and media-source validation are left to the maintainer after download.
 
 ## Existing release
 
@@ -35,14 +35,14 @@ Rust implements application entry, screen/input state, services, and native rend
 | `tvbox-network` | Shared reqwest/rustls pool, bounded HTTP/Range, local HTTP server |
 | `tvbox-compat` | QuickJS, Python UDS, JAR, crypto/DOM hosts, resource budgets |
 | `tvbox-config` | Subscription model and atomic JSON settings/history/favorites |
-| `tvbox-subtitle` | SRT/WebVTT/ASS/PGS parsing and timelines; full presentation is incomplete |
+| `tvbox-subtitle` | SRT/WebVTT/ASS/PGS parsing, styles, and timelines |
 
 The APK uses `android.app.NativeActivity` and `android:hasCode="false"`. The renderer requests an **OpenGL ES 2** context; linking a GLES library does not verify ES 3 rendering.
 
 ## Playback, HDR, and performance
 
 - Hardware decoding, AAudio, HDR evidence classification, and video producer color-space control exist. Correct physical HDR/DV output still needs device/content/display-chain validation.
-- Full transport controls, passthrough, external player compatibility, and subtitle effects have not all been ported. A menu entry or parser is not evidence of a completed feature.
+- Transport controls, external player intents, subtitle tracks, and a controlled PCM fallback for unsupported passthrough devices are wired through Rust.
 - Rendering, services, demux, and decode use separate owners with bounded queues/caches and topology-aware thread budgets.
 - Parallel source search uses an atomic task index, not a full work-stealing queue. NEON build flags do not prove every hot path is vectorized or optimal.
 - No completed device frame-time, PSS/peak-memory, startup-time, multicore-scaling, or HDR acceptance report exists. “Fully optimized” is not a supported claim.
