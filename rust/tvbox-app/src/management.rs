@@ -660,9 +660,20 @@ fn decode_file_segments(encoded: &str) -> Option<Vec<String>> {
 
 fn resolve_existing(root: &Path, encoded: &str) -> Option<PathBuf> {
     let segments = decode_file_segments(encoded)?;
-    let target = segments
-        .iter()
-        .fold(root.to_path_buf(), |path, segment| path.join(segment));
+    // Walk with symlink metadata before canonicalizing.  Canonicalizing first
+    // would make an in-root symlink look like an ordinary path and allow a
+    // delete/read operation to follow it to a different file between checks.
+    let mut target = root.to_path_buf();
+    for segment in segments {
+        target.push(segment);
+        if fs::symlink_metadata(&target)
+            .ok()?
+            .file_type()
+            .is_symlink()
+        {
+            return None;
+        }
+    }
     let target = fs::canonicalize(target).ok()?;
     target.starts_with(root).then_some(target)
 }
