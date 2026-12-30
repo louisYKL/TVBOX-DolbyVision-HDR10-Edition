@@ -2809,12 +2809,25 @@ impl Backend {
                     .subscription
                     .as_ref()
                     .and_then(|subscription| subscription.parser_config());
-                let mut result = crate::play_resolver::resolve(
-                    result,
-                    parsers,
-                    &self.http,
-                    network_token(token),
-                )?;
+                let parse_webview = self
+                    .user
+                    .setting("parse_webview")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(true);
+                let mut result = if parse_webview {
+                    crate::play_resolver::resolve(
+                        result,
+                        parsers,
+                        &self.http,
+                        network_token(token),
+                    )?
+                } else {
+                    // Keep direct API results usable while honoring the user's
+                    // choice to disable player page parsing. A non direct
+                    // result is rejected later with the normal clear error.
+                    result
+                };
                 let purify = self
                     .user
                     .setting("m3u8_pure")
@@ -3322,12 +3335,8 @@ impl Backend {
                             },
                         ),
                         item(
-                            "网页解析引擎",
-                            if parse_webview {
-                                "系统 WebView"
-                            } else {
-                                "XWalk WebView"
-                            },
+                            "网页解析回退",
+                            if parse_webview { "开启" } else { "关闭" },
                             ui::Action::Setting {
                                 key: "parse_webview".into(),
                                 value: Value::Bool(!parse_webview),
