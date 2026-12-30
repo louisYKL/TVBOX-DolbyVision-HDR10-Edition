@@ -1965,12 +1965,23 @@ impl Backend {
         if token.is_cancelled() {
             return Err("搜索已取消".into());
         }
+        let history = self
+            .user
+            .setting("search_history")
+            .map_err(|error| error.to_string())?
+            .and_then(|value| value.as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect::<Vec<_>>();
+        let mut items = ui::search_history_items(&history);
+        items.extend(combined);
         Ok(Event::Items {
             generation,
             page: Page::Search,
             source: None,
             title: format!("搜索 · {}", keyword.chars().take(128).collect::<String>()),
-            items: combined,
+            items,
             message: if errors.is_empty() {
                 String::new()
             } else {
@@ -2650,6 +2661,7 @@ impl Backend {
                 source: id,
                 keyword,
             } => {
+                self.remember_history("search_history", &keyword, 30)?;
                 let result = self.fetch(
                     &id,
                     ApiOperation::Search {
@@ -2678,6 +2690,18 @@ impl Backend {
                         entry.card.style = crate::ui_scene::CardStyle::GlassButton;
                     }
                 }
+                let history = self
+                    .user
+                    .setting("search_history")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_array().cloned())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|value| value.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>();
+                let mut history_items = ui::search_history_items(&history);
+                history_items.append(&mut items);
+                items = history_items;
                 source = Some(id);
             }
             Command::Play {

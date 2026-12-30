@@ -2535,6 +2535,20 @@ fn search_items() -> Vec<Item> {
     );
     entries
 }
+pub fn search_history_items(values: &[String]) -> Vec<Item> {
+    values
+        .iter()
+        .take(8)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            item(
+                value.clone(),
+                CardStyle::SearchWord,
+                Action::Search(value.clone()),
+            )
+        })
+        .collect()
+}
 fn text(value: &Value, key: &str) -> String {
     match value.get(key) {
         Some(Value::String(v)) => v.clone(),
