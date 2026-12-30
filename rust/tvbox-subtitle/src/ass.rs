@@ -1110,6 +1110,35 @@ fn point(value: &str) -> Result<Point, AssError> {
         y: number(y).map_err(|_| AssError::InvalidOverride)?,
     })
 }
+
+/// Parse the geometric part of ASS `\\move`. The renderer currently paints a
+/// cue at one position per selected frame, so retaining the start point gives
+/// a deterministic first-frame placement while the cue still reports Motion
+/// for callers that can animate it later. Timed variants are accepted and
+/// their timing fields are validated by the caller's normal numeric limits.
+fn move_start(value: &str) -> Result<Point, AssError> {
+    let inner = value
+        .strip_prefix('(')
+        .and_then(|v| v.strip_suffix(')'))
+        .ok_or(AssError::InvalidOverride)?;
+    let mut fields = inner.split(',').map(str::trim);
+    let x = number(fields.next().ok_or(AssError::InvalidOverride)?)
+        .map_err(|_| AssError::InvalidOverride)?;
+    let y = number(fields.next().ok_or(AssError::InvalidOverride)?)
+        .map_err(|_| AssError::InvalidOverride)?;
+    let x2 = number(fields.next().ok_or(AssError::InvalidOverride)?)
+        .map_err(|_| AssError::InvalidOverride)?;
+    let y2 = number(fields.next().ok_or(AssError::InvalidOverride)?)
+        .map_err(|_| AssError::InvalidOverride)?;
+    if !x.is_finite() || !y.is_finite() || !x2.is_finite() || !y2.is_finite() {
+        return Err(AssError::InvalidOverride);
+    }
+    let rest: Vec<_> = fields.collect();
+    if !rest.is_empty() && (rest.len() != 2 || rest.iter().any(|v| uint(v).is_err())) {
+        return Err(AssError::InvalidOverride);
+    }
+    Ok(Point { x, y })
+}
 #[allow(clippy::too_many_arguments)]
 fn apply_tag(
     token: &str,
@@ -1289,7 +1318,13 @@ fn apply_tag(
         "fscy" => state.style.scale_y = positive_n(value)?,
         "fsp" => state.style.spacing = reset_n(value, base.spacing)?,
         "fr" | "frz" => state.style.rotation_z = reset_n(value, base.rotation_z)?,
-        "move" => unsupported.insert(UnsupportedFeature::Motion),
+        "move" => {
+            // Preserve the start position for the static renderer. A later
+            // frame-aware renderer can use the same parsed coordinates to
+            // interpolate toward the end point without reparsing subtitle text.
+            layout.position = Some(move_start(value)?);
+            unsupported.insert(UnsupportedFeature::Motion);
+        }
         "t" => unsupported.insert(UnsupportedFeature::Transform),
         "k" | "K" | "kf" | "ko" | "kt" => unsupported.insert(UnsupportedFeature::Karaoke),
         "fade" | "fad" => unsupported.insert(UnsupportedFeature::Fade),

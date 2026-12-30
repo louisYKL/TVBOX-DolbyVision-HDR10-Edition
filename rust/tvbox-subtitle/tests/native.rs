@@ -103,7 +103,10 @@ fn ass_drawing_static_position_and_complex_fallbacks_are_explicit() {
     let dto = track.render(0, 0).unwrap().unwrap();
     assert_eq!(dto.text, "BeforeAfter!");
     assert_eq!(dto.cue.layout.alignment, 9);
-    assert_eq!(dto.cue.layout.position.unwrap().x, 100.0);
+    // `\\move` retains its deterministic start point for the static renderer
+    // while still reporting Motion for frame-aware callers.
+    assert_eq!(dto.cue.layout.position.unwrap().x, 0.0);
+    assert_eq!(dto.cue.layout.position.unwrap().y, 0.0);
     assert_eq!(dto.cue.layout.origin.unwrap().y, 190.0);
     assert_eq!(dto.runs[0].style.font_size, None); // nested transform does not leak
     assert_eq!(
@@ -149,6 +152,7 @@ fn ass_unknown_and_malformed_overrides_do_not_eat_text_or_panic() {
         "{\\1a&H100&}a",
         "{\\c&Hbadhex&}a",
         "{\\t(1,\\fs20}a",
+        "{\\move(0,0,1)}a",
     ] {
         assert_eq!(
             parse_ass_track(&ass(source)).unwrap_err(),
