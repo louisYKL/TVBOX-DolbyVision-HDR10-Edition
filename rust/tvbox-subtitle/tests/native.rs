@@ -138,6 +138,22 @@ fn ass_drawing_static_position_and_complex_fallbacks_are_explicit() {
         "literal"
     );
 }
+
+#[test]
+fn ass_effects_are_parsed_for_frame_aware_renderers() {
+    let source = ass("{\\fad(120,340)\\fade(0,255,0,100,200,300,400)\\k20\\kf30\\clip(1,2,30,40)\\iclip(2,3,20,30)\\frx15\\fry-20\\blur2\\move(1,2,30,40,50,150)}hello");
+    let track = parse_ass_track(&source).unwrap();
+    let effects = &track.cues()[0].effects;
+    assert_eq!((effects.fade_in_ms, effects.fade_out_ms), (120, 340));
+    assert_eq!(effects.fade, Some([0, 255, 0, 100, 200, 300, 400]));
+    assert_eq!(effects.karaoke, vec![(0, 20), (2, 30)]);
+    assert_eq!(effects.clip.unwrap().x2, 20.0);
+    assert!(effects.inverse_clip);
+    assert_eq!(effects.motion.unwrap().start_ms, Some(50));
+    assert_eq!(effects.rotation_x, 15.0);
+    assert_eq!(effects.rotation_y, -20.0);
+    assert_eq!(effects.blur, 2.0);
+}
 #[test]
 fn ass_unknown_and_malformed_overrides_do_not_eat_text_or_panic() {
     let track = parse_ass_track(&ass("{comment}{\\unknown42}a{unclosed\\N\\z")).unwrap();

@@ -225,6 +225,7 @@ impl Builder {
             layout,
             runs: first..self.runs.len() as u32,
             unsupported: UnsupportedFeatures::default(),
+            effects: Default::default(),
         });
         if self.retained_bytes() > MAX_TRACK_BYTES {
             return Err(AssError::MemoryLimit);

@@ -134,6 +134,28 @@ pub struct Style {
     pub layout: Layout,
 }
 
+/// Time and geometry effects parsed from an ASS dialogue.  The renderer may
+/// evaluate these values against the subtitle clock without reparsing text.
+/// Keeping them on the cue also preserves the original override semantics for
+/// callers that provide a frame aware painter.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AssEffects {
+    pub fade_in_ms: u32,
+    pub fade_out_ms: u32,
+    pub fade: Option<[u32; 7]>,
+    pub karaoke: Vec<(u8, u32)>,
+    pub clip: Option<ClipRect>,
+    pub inverse_clip: bool,
+    pub motion: Option<Motion>,
+    pub blur: f32,
+    pub rotation_x: f32,
+    pub rotation_y: f32,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipRect { pub x1: f32, pub y1: f32, pub x2: f32, pub y2: f32 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Motion { pub from: Point, pub to: Point, pub start_ms: Option<u32>, pub end_ms: Option<u32> }
+
 /// These features were not rendered by the legacy C++/TextView ASS engine.
 /// Their presence is reported per cue and per track; the fallback is explicit.
 #[repr(u8)]
@@ -213,6 +235,7 @@ pub struct AssCue {
     pub layout: Layout,
     pub runs: Range<u32>,
     pub unsupported: UnsupportedFeatures,
+    pub effects: AssEffects,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct StyledCueDto<'a> {
@@ -867,6 +890,7 @@ pub fn parse_ass_track_with_timeline(
             .transpose()?
             .unwrap_or(0);
         let mut cue_unsupported = UnsupportedFeatures::default();
+        let mut effects = AssEffects::default();
         if get("effect").is_some_and(|s| !s.is_empty()) {
             cue_unsupported.insert(UnsupportedFeature::LegacyEffect);
         }
@@ -880,6 +904,7 @@ pub fn parse_ass_track_with_timeline(
             &mut arena,
             &mut runs,
             &mut cue_unsupported,
+            &mut effects,
         )?;
         unsupported.extend(cue_unsupported);
         if text.is_empty() {
@@ -896,6 +921,7 @@ pub fn parse_ass_track_with_timeline(
             layout,
             runs: run_start..runs.len() as u32,
             unsupported: cue_unsupported,
+            effects,
         });
         let used = arena.storage_bytes()
             + styles.capacity() * std::mem::size_of::<Style>()
@@ -968,6 +994,7 @@ fn parse_text(
     arena: &mut StringArena,
     runs: &mut Vec<StyledRun>,
     unsupported: &mut UnsupportedFeatures,
+    effects: &mut AssEffects,
 ) -> Result<String, AssError> {
     let mut output = String::with_capacity(source.len());
     let mut state = TextState {
@@ -1007,6 +1034,7 @@ fn parse_text(
                     names,
                     arena,
                     unsupported,
+                    effects,
                 )?;
                 if next.style != old_style {
                     flush(&mut state, &output, runs)?;
@@ -1057,6 +1085,7 @@ fn apply_tags(
     names: &BTreeMap<String, usize>,
     arena: &mut StringArena,
     unsupported: &mut UnsupportedFeatures,
+    effects: &mut AssEffects,
 ) -> Result<(), AssError> {
     let mut i = 0;
     while let Some(next) = tags[i..].find('\\') {
@@ -1095,6 +1124,7 @@ fn apply_tags(
             names,
             arena,
             unsupported,
+            effects,
         )?;
     }
     Ok(())
@@ -1139,6 +1169,17 @@ fn move_start(value: &str) -> Result<Point, AssError> {
     }
     Ok(Point { x, y })
 }
+fn effect_fields(value: &str, count: usize) -> Result<Vec<u32>, AssError> {
+    let inner = value.strip_prefix('(').and_then(|v| v.strip_suffix(')'))
+        .ok_or(AssError::InvalidOverride)?;
+    let fields: Vec<_> = inner.split(',').map(str::trim).collect();
+    if fields.len() != count { return Err(AssError::InvalidOverride); }
+    fields.into_iter().map(|v| uint(v).map_err(|_| AssError::InvalidOverride)).collect()
+}
+fn clip_rect(value: &str) -> Result<ClipRect, AssError> {
+    let fields = effect_fields(value, 4)?;
+    Ok(ClipRect { x1: fields[0] as f32, y1: fields[1] as f32, x2: fields[2] as f32, y2: fields[3] as f32 })
+}
 #[allow(clippy::too_many_arguments)]
 fn apply_tag(
     token: &str,
@@ -1149,6 +1190,7 @@ fn apply_tag(
     names: &BTreeMap<String, usize>,
     arena: &mut StringArena,
     unsupported: &mut UnsupportedFeatures,
+    effects: &mut AssEffects,
 ) -> Result<(), AssError> {
     // Longest names precede their prefixes; parentheses hide nested transform tags.
     const TAGS: &[&str] = &[
@@ -1322,15 +1364,46 @@ fn apply_tag(
             // Preserve the start position for the static renderer. A later
             // frame-aware renderer can use the same parsed coordinates to
             // interpolate toward the end point without reparsing subtitle text.
-            layout.position = Some(move_start(value)?);
+            let from = move_start(value)?;
+            let inner = value.strip_prefix('(').and_then(|v| v.strip_suffix(')')).ok_or(AssError::InvalidOverride)?;
+            let fields: Vec<_> = inner.split(',').map(str::trim).collect();
+            let to = Point { x: number(fields[2]).map_err(|_| AssError::InvalidOverride)?, y: number(fields[3]).map_err(|_| AssError::InvalidOverride)? };
+            let (start_ms, end_ms) = if fields.len() == 6 {
+                (Some(uint(fields[4]).map_err(|_| AssError::InvalidOverride)?), Some(uint(fields[5]).map_err(|_| AssError::InvalidOverride)?))
+            } else { (None, None) };
+            layout.position = Some(from);
+            effects.motion = Some(Motion { from, to, start_ms, end_ms });
             unsupported.insert(UnsupportedFeature::Motion);
         }
         "t" => unsupported.insert(UnsupportedFeature::Transform),
-        "k" | "K" | "kf" | "ko" | "kt" => unsupported.insert(UnsupportedFeature::Karaoke),
-        "fade" | "fad" => unsupported.insert(UnsupportedFeature::Fade),
-        "clip" | "iclip" => unsupported.insert(UnsupportedFeature::Clip),
-        "frx" | "fry" => unsupported.insert(UnsupportedFeature::Rotation3d),
-        "blur" | "be" => unsupported.insert(UnsupportedFeature::Blur),
+        "k" | "K" | "kf" | "ko" | "kt" => {
+            let duration = uint(value).map_err(|_| AssError::InvalidOverride)?;
+            effects.karaoke.push((match tag { "K" => 1, "kf" => 2, "ko" => 3, "kt" => 4, _ => 0 }, duration));
+            unsupported.insert(UnsupportedFeature::Karaoke)
+        }
+        "fad" => {
+            let fields = effect_fields(value, 2)?;
+            effects.fade_in_ms = fields[0]; effects.fade_out_ms = fields[1];
+            unsupported.insert(UnsupportedFeature::Fade)
+        }
+        "fade" => {
+            let fields = effect_fields(value, 7)?;
+            effects.fade = Some(fields.try_into().map_err(|_| AssError::InvalidOverride)?);
+            unsupported.insert(UnsupportedFeature::Fade)
+        }
+        "clip" | "iclip" => {
+            effects.clip = Some(clip_rect(value)?); effects.inverse_clip = tag == "iclip";
+            unsupported.insert(UnsupportedFeature::Clip)
+        }
+        "frx" | "fry" => {
+            let angle = n(value)?;
+            if tag == "frx" { effects.rotation_x = angle; } else { effects.rotation_y = angle; }
+            unsupported.insert(UnsupportedFeature::Rotation3d)
+        }
+        "blur" | "be" => {
+            effects.blur = positive_n(value)?;
+            unsupported.insert(UnsupportedFeature::Blur)
+        }
         "pbo" => unsupported.insert(UnsupportedFeature::VectorDrawing),
         _ => unsupported.insert(UnsupportedFeature::UnknownOverride),
     }
