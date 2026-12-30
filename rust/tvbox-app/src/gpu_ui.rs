@@ -848,6 +848,8 @@ mod android {
         bottom: i32,
         shape: i32,
         appearance: i32,
+        effect: i32,
+        clip: i32,
     }
     const BITMAP_TILE: usize = 256;
     struct CaptionGlyph {
@@ -881,6 +883,20 @@ mod android {
         offset: [f32; 2],
         clip: Option<Rect>,
         karaoke_progress: Option<f32>,
+        rotation: [f32; 2],
+        blur: f32,
+        inverse_clip: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    struct CaptionEffects {
+        opacity: f32,
+        offset: [f32; 2],
+        clip: Option<Rect>,
+        karaoke_progress: Option<f32>,
+        rotation: [f32; 2],
+        blur: f32,
+        inverse_clip: bool,
     }
 
     fn effect_alpha(effects: &AssEffects, elapsed: u64, duration: u64) -> f32 {
@@ -923,7 +939,7 @@ mod android {
         video: Rect,
         res_x: u32,
         res_y: u32,
-    ) -> (f32, [f32; 2], Option<Rect>, Option<f32>) {
+    ) -> CaptionEffects {
         let duration = end_ms.saturating_sub(start_ms).max(1);
         let elapsed = position_ms.saturating_sub(start_ms).min(duration);
         let opacity = effect_alpha(effects, elapsed, duration);
@@ -961,7 +977,18 @@ mod android {
             .sum();
         let karaoke_progress =
             (karaoke_total > 0).then(|| (elapsed as f32 / karaoke_total as f32).clamp(0.0, 1.0));
-        (opacity, offset, clip, karaoke_progress)
+        CaptionEffects {
+            opacity,
+            offset,
+            clip,
+            karaoke_progress,
+            rotation: [
+                effects.rotation_x.to_radians(),
+                effects.rotation_y.to_radians(),
+            ],
+            blur: effects.blur.clamp(0.0, 8.0),
+            inverse_clip: effects.inverse_clip,
+        }
     }
     struct DisplayState {
         handle: usize,
@@ -1033,6 +1060,8 @@ mod android {
         bitmap_scratch: Vec<u8>,
         caption_glyphs: Vec<CaptionGlyph>,
         caption_lines: Vec<CaptionLine>,
+        caption_effect: [f32; 4],
+        caption_clip: [f32; 4],
         uniforms: Uniforms,
         width: u32,
         height: u32,
@@ -1060,6 +1089,8 @@ mod android {
                 bitmap_scratch: Vec::new(),
                 caption_glyphs: Vec::new(),
                 caption_lines: Vec::new(),
+                caption_effect: [0.0; 4],
+                caption_clip: [0.0; 4],
                 uniforms: Uniforms {
                     screen: -1,
                     rect: -1,
@@ -1071,6 +1102,8 @@ mod android {
                     bottom: -1,
                     shape: -1,
                     appearance: -1,
+                    effect: -1,
+                    clip: -1,
                 },
                 width,
                 height,
@@ -1148,6 +1181,8 @@ mod android {
                 bottom: uniform!("bottom_color"),
                 shape: uniform!("shape"),
                 appearance: uniform!("appearance"),
+                effect: uniform!("effect"),
+                clip: uniform!("clip_rect"),
             };
             let quad: [f32; 12] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
             unsafe {
@@ -1328,6 +1363,8 @@ mod android {
                 glEnableVertexAttribArray(0);
                 glVertexAttribPointer(0, 2, 0x1406, 0, 0, ptr::null());
             }
+            self.caption_effect = [0.0; 4];
+            self.caption_clip = [0.0; 4];
             self.paint_screen(scene, fonts)?;
             if let Some((overlay, video)) = subtitles {
                 self.subtitles(fonts, overlay, video)?;
@@ -2606,6 +2643,9 @@ mod android {
                                 offset: [0.0, 0.0],
                                 clip: None,
                                 karaoke_progress: None,
+                                rotation: [0.0, 0.0],
+                                blur: 0.0,
+                                inverse_clip: false,
                             },
                             &mut budget,
                         )? + 4.0;
@@ -2625,7 +2665,7 @@ mod android {
                         if !overlay.active(cue.generation, cue.start_ms, cue.end_ms) {
                             continue;
                         }
-                        let (opacity, offset, clip, karaoke_progress) = caption_effects(
+                        let effects = caption_effects(
                             &cue.cue.effects,
                             overlay.position_ms,
                             cue.start_ms,
@@ -2646,10 +2686,13 @@ mod android {
                                 video,
                                 scaled_border: header.scaled_border_and_shadow,
                                 plain: false,
-                                opacity,
-                                offset,
-                                clip,
-                                karaoke_progress,
+                                opacity: effects.opacity,
+                                offset: effects.offset,
+                                clip: effects.clip,
+                                karaoke_progress: effects.karaoke_progress,
+                                rotation: effects.rotation,
+                                blur: effects.blur,
+                                inverse_clip: effects.inverse_clip,
                             },
                             &mut budget,
                         )?;
@@ -2983,7 +3026,20 @@ mod android {
             let paint_clip = spec
                 .clip
                 .map_or(spec.video, |clip| spec.video.intersection(clip));
-            self.scissor(paint_clip);
+            self.caption_effect = [
+                spec.rotation[0].clamp(-1.55, 1.55),
+                spec.rotation[1].clamp(-1.55, 1.55),
+                spec.blur.clamp(0.0, 8.0),
+                if spec.inverse_clip { 1.0 } else { 0.0 },
+            ];
+            self.caption_clip = spec.clip.map_or([0.0; 4], |clip| {
+                [clip.x, clip.y, clip.x + clip.w, clip.y + clip.h]
+            });
+            self.scissor(if spec.inverse_clip {
+                spec.video
+            } else {
+                paint_clip
+            });
             unsafe {
                 glBindTexture(TEXTURE, self.glyph_texture);
             }
@@ -3091,7 +3147,17 @@ mod android {
                             );
                         }
                     }
-                    self.raw_quad(rect, rgba(record.style.primary), 1, uv[0], uv[1], slant);
+                    let primary = spec
+                        .karaoke_progress
+                        .map(|progress| {
+                            if record.x + record.advance * 0.5 <= line.width * progress {
+                                record.style.secondary
+                            } else {
+                                record.style.primary
+                            }
+                        })
+                        .unwrap_or(record.style.primary);
+                    self.raw_quad(rect, rgba(primary), 1, uv[0], uv[1], slant);
                 }
                 let thickness = (line.height / 24.0).clamp(1.0, 3.0);
                 if record.style.underline {
@@ -3158,6 +3224,20 @@ mod android {
                 glUniform4f(self.uniforms.color, color[0], color[1], color[2], color[3]);
                 glUniform2f(self.uniforms.uv, uv_w, uv_h);
                 glUniform1i(self.uniforms.textured, mode);
+                glUniform4f(
+                    self.uniforms.effect,
+                    self.caption_effect[0],
+                    self.caption_effect[1],
+                    self.caption_effect[2],
+                    self.caption_effect[3],
+                );
+                glUniform4f(
+                    self.uniforms.clip,
+                    self.caption_clip[0],
+                    self.caption_clip[1],
+                    self.caption_clip[2],
+                    self.caption_clip[3],
+                );
                 glDrawArrays(0x0004, 0, 6);
             }
         }
@@ -3366,19 +3446,23 @@ mod android {
         // AHardwareBuffer row zero is the compositor's top row. Map logical
         // y-down coordinates to GL's bottom row rather than flipping the child
         // SurfaceControl (which would also flip the source crop).
-        let vertex = shader(0x8B31, b"attribute vec2 position; uniform vec2 screen; uniform vec4 rect; uniform vec2 uv_size; uniform float slant; varying mediump vec2 uv; void main(){vec2 p=rect.xy+position*rect.zw; p.x+=(1.0-position.y)*slant; gl_Position=vec4(p/screen*2.0-1.0,0.0,1.0); uv=position*uv_size;}")?;
+        let vertex = shader(0x8B31, b"attribute vec2 position; uniform vec2 screen; uniform vec4 rect; uniform vec2 uv_size; uniform float slant; uniform vec4 effect; varying mediump vec2 uv; varying mediump vec2 screen_pos; void main(){vec2 q=position-vec2(0.5); float cx=cos(effect.y); float cy=cos(effect.x); float sx=sin(effect.y); float sy=sin(effect.x); q.x= q.x*cy + q.y*sx*0.25; q.y= q.y*cx + q.x*sy*0.25; vec2 p=rect.xy+rect.zw*(q+vec2(0.5)); p.x+=(1.0-position.y)*slant; screen_pos=p; gl_Position=vec4(p/screen*2.0-1.0,0.0,1.0); uv=position*uv_size;}")?;
         let fragment = shader(0x8B30, br#"
 precision mediump float;
 uniform vec4 color;
 uniform vec4 bottom_color;
 uniform vec4 shape;
 uniform vec4 appearance;
+uniform vec4 effect;
+uniform vec4 clip_rect;
 uniform sampler2D glyph;
 uniform int textured;
 varying mediump vec2 uv;
+varying mediump vec2 screen_pos;
 float rounded(vec2 p,vec2 size,float r){vec2 q=abs(p-size*0.5)-(size*0.5-vec2(r));return length(max(q,0.0))+min(max(q.x,q.y),0.0)-r;}
 vec4 over(vec4 base,vec3 rgb,float alpha){return vec4(rgb*alpha+base.rgb*(1.0-alpha),alpha+base.a*(1.0-alpha));}
 void main(){
+ if(effect.w>0.5 && screen_pos.x>=clip_rect.x && screen_pos.x<=clip_rect.z && screen_pos.y>=clip_rect.y && screen_pos.y<=clip_rect.w){discard;}
  if(textured==6){float a=texture2D(glyph,uv).a*color.a;gl_FragColor=vec4(color.rgb*a,a);return;}
  if(textured==2||textured==5){vec4 s=texture2D(glyph,uv);float coverage=1.0;
   if(textured==5){coverage=1.0-smoothstep(-0.6,0.6,rounded(uv*shape.xy,shape.xy,shape.z));}
@@ -3407,7 +3491,11 @@ void main(){
   }
   gl_FragColor=outc*coverage;return;
  }
- float a=color.a;if(textured==1){a*=texture2D(glyph,uv).a;}gl_FragColor=vec4(color.rgb*a,a);
+ float a=color.a;if(textured==1){
+  float coverage=texture2D(glyph,uv).a;
+  if(effect.z>0.01){vec2 d=vec2(effect.z*0.0015);coverage=(coverage+texture2D(glyph,uv+d).a+texture2D(glyph,uv-d).a+texture2D(glyph,uv+vec2(d.x,-d.y)).a+texture2D(glyph,uv+vec2(-d.x,d.y)).a)/5.0;}
+  a*=coverage;
+ }gl_FragColor=vec4(color.rgb*a,a);
 }"#)?;
         let program = unsafe { glCreateProgram() };
         unsafe {
