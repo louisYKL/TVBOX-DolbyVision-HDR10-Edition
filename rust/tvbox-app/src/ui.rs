@@ -650,6 +650,10 @@ impl UiController {
             return false;
         }
         self.library_delete_mode = !self.library_delete_mode;
+        self.refresh_library_delete_label(favorites);
+        true
+    }
+    fn refresh_library_delete_label(&mut self, favorites: bool) {
         let mut items = self.current.items.to_vec();
         for entry in &mut items {
             if matches!(
@@ -669,7 +673,6 @@ impl UiController {
             }
         }
         self.current.items = items.into();
-        true
     }
     fn library_action(&self, action: Action) -> Action {
         if !self.library_delete_mode {
@@ -816,6 +819,12 @@ impl UiController {
         }
         self.clear_press();
         self.current.items = items.into();
+        if self.library_delete_mode {
+            let favorites = self.current.page == Page::Favorites;
+            if self.current.page == Page::History || favorites {
+                self.refresh_library_delete_label(favorites);
+            }
+        }
         self.current.focus = 0;
         self.current.message = bounded_message(message.into());
         self.busy = false;
