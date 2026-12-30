@@ -103,7 +103,15 @@ pub fn validate_special_playback_url(value: &str) -> Result<PlaybackScheme, &'st
         | PlaybackScheme::Rtp => Ok(scheme),
         PlaybackScheme::Ftp => {
             let parsed = url::Url::parse(value).map_err(|_| "invalid ftp URL")?;
-            if parsed.host_str().is_none() || parsed.fragment().is_some() {
+            let authority = value
+                .strip_prefix("ftp://")
+                .or_else(|| value.strip_prefix("FTP://"))
+                .and_then(|rest| rest.split('/').next())
+                .unwrap_or("");
+            if authority.is_empty()
+                || parsed.host_str().map_or(true, str::is_empty)
+                || parsed.fragment().is_some()
+            {
                 return Err("ftp URL must contain a host and no fragment");
             }
             Ok(scheme)
@@ -243,10 +251,7 @@ pub fn resolve(
                     .find(|parser| parser.get("name").and_then(Value::as_str) == Some(name))
             }) {
                 if let Some(url) = parser.get("url").and_then(Value::as_str) {
-                    endpoints.push((
-                        url.to_owned(),
-                        parser_header(parser),
-                    ));
+                    endpoints.push((url.to_owned(), parser_header(parser)));
                 }
             }
         } else {
@@ -270,10 +275,7 @@ pub fn resolve(
                 }
             }
             if let Some(endpoint) = parser.get("url").and_then(Value::as_str) {
-                endpoints.push((
-                    endpoint.to_string(),
-                    parser_header(parser),
-                ));
+                endpoints.push((endpoint.to_string(), parser_header(parser)));
             }
         }
     }
