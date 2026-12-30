@@ -1927,20 +1927,32 @@ impl ActivityState {
             video_scaling_mode,
             ..SessionConfig::default()
         };
-        let opened = match parsed.scheme() {
-            "http" | "https" => {
-                let mut headers = Vec::new();
-                if let Some(values) = result
-                    .get("header")
-                    .or_else(|| result.get("headers"))
-                    .and_then(serde_json::Value::as_object)
-                {
-                    for (key, value) in values {
-                        if let Some(value) = value.as_str() {
-                            headers.push((key.clone(), value.to_string()));
-                        }
-                    }
+        let mut headers = Vec::new();
+        if let Some(values) = result
+            .get("header")
+            .or_else(|| result.get("headers"))
+            .and_then(serde_json::Value::as_object)
+        {
+            for (key, value) in values {
+                if let Some(value) = value.as_str() {
+                    headers.push((key.clone(), value.to_string()));
                 }
+            }
+        }
+        let path = parsed.path().to_ascii_lowercase();
+        let demux = result
+            .get("demux")
+            .or_else(|| result.get("format"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_ascii_lowercase);
+        let use_ffmpeg = matches!(demux.as_deref(), Some("hls" | "dash" | "mpegts" | "rtsp"))
+            || path.ends_with(".m3u8")
+            || path.ends_with(".mpd");
+        let opened = match parsed.scheme() {
+            "http" | "https" if use_ffmpeg => {
+                PlaybackSession::open_ffmpeg(url.to_string(), headers, Some(window), config)
+            }
+            "http" | "https" => {
                 let pool = tvbox_network::BufferPool::new(
                     tvbox_network::MAX_RANGE_POOL_BUFFERS,
                     tvbox_network::MAX_RANGE_BUFFER_BYTES,
@@ -1954,6 +1966,7 @@ impl ActivityState {
                     config,
                 )
             }
+            "rtsp" => PlaybackSession::open_ffmpeg(url.to_string(), headers, Some(window), config),
             "file" => match parsed.to_file_path() {
                 Ok(path) => PlaybackSession::open_path(path, Some(window), config),
                 Err(_) => {
