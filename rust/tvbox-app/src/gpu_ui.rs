@@ -1558,6 +1558,17 @@ mod android {
                     );
                     if let Some(poster) = &header.poster {
                         self.poster(poster, area.inset(2.0 * s), 16.0 * s);
+                    } else {
+                        // Keep the detail header visually complete while a
+                        // remote poster is loading or unavailable. The same
+                        // bounded legacy video glyph is used by WebDAV rows.
+                        self.image(
+                            crate::icons::video_icon(),
+                            area.inset(112.0 * s),
+                            12.0 * s,
+                            [0.72, 0.78, 0.86, 0.72],
+                            true,
+                        );
                     }
                     self.text(
                         fonts,
@@ -2173,6 +2184,14 @@ mod android {
                 if card.style == CardStyle::Poster {
                     if let Some(poster) = &card.poster {
                         self.poster(poster, rect.inset(4.0 * s), 12.0 * s);
+                    } else {
+                        self.image(
+                            crate::icons::video_icon(),
+                            rect.inset(42.0 * s),
+                            12.0 * s,
+                            [0.72, 0.78, 0.86, 0.72],
+                            true,
+                        );
                     }
                     self.gradient(
                         Rect {
