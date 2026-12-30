@@ -439,6 +439,66 @@ fn migrate_legacy_sqlite(vm: Option<&Arc<jni::JavaVM>>, directory: &std::path::P
                 let _ = env.exception_clear();
             }
         }
+        // Some Room revisions keep user supplied sources/parsers in small
+        // auxiliary tables instead of SharedPreferences. Preserve those rows
+        // as bounded settings arrays so the Rust runtime can rehydrate them
+        // on first launch. Missing tables are expected on older databases.
+        let legacy_tables = [
+            ("localSource", "legacy_local_source"),
+            ("localParse", "legacy_local_parse"),
+            ("localLive", "legacy_local_live"),
+            ("sourceState", "legacy_source_state"),
+        ];
+        for (table, setting) in legacy_tables {
+            let Ok(query) = env.new_string(format!("SELECT * FROM {table} LIMIT 128")) else {
+                continue;
+            };
+            let Ok(cursor_value) = env.call_method(
+                &database,
+                "rawQuery",
+                "(Ljava/lang/String;[Ljava/lang/String;)Landroid/database/Cursor;",
+                &[
+                    jni::objects::JValue::Object(query.as_ref()),
+                    jni::objects::JValue::Object(&null),
+                ],
+            ) else {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                continue;
+            };
+            let Ok(cursor) = cursor_value.l() else { continue };
+            let count = env
+                .call_method(&cursor, "getColumnCount", "()I", &[])
+                .ok()
+                .and_then(|value| value.i().ok())
+                .unwrap_or(0)
+                .clamp(0, 64);
+            let mut rows = Vec::new();
+            while env.call_method(&cursor, "moveToNext", "()Z", &[]).ok().and_then(|v| v.z().ok()).unwrap_or(false) {
+                let mut row = serde_json::Map::new();
+                for index in 0..count {
+                    let Ok(name) = env
+                        .call_method(&cursor, "getColumnName", "(I)Ljava/lang/String;", &[jni::objects::JValue::Int(index)])
+                        .and_then(|value| value.l())
+                        .map(|value| sqlite_text(env, value))
+                        .and_then(|value| value)
+                    else { continue };
+                    let value = env
+                        .call_method(&cursor, "getString", "(I)Ljava/lang/String;", &[jni::objects::JValue::Int(index)])
+                        .ok()
+                        .and_then(|value| value.l().ok())
+                        .map(|value| sqlite_text(env, value).unwrap_or_default())
+                        .unwrap_or_default();
+                    if !name.is_empty() && name.len() <= 128 && value.len() <= 256 * 1024 {
+                        row.insert(name, serde_json::Value::String(value));
+                    }
+                }
+                if !row.is_empty() { rows.push(serde_json::Value::Object(row)); }
+            }
+            let _ = env.call_method(&cursor, "close", "()V", &[]);
+            if !rows.is_empty() { settings.insert(setting.into(), serde_json::Value::Array(rows)); }
+        }
         let _ = env.call_method(&database, "close", "()V", &[]);
         if history.is_empty() && favorites.is_empty() {
             return Ok(None);
