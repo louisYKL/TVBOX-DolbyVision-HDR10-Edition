@@ -2403,7 +2403,7 @@ impl Backend {
         let mut source = None;
         let page;
         let title;
-        let mut items;
+        let mut items: Vec<Item> = Vec::new();
         let mut message = String::new();
         match command {
             Command::AddressHistory { kind } => {
@@ -2544,9 +2544,25 @@ impl Backend {
                     .user
                     .setting("search_sources")
                     .map_err(|e| e.to_string())?;
-                items = subscription
+                let sources = subscription
                     .sources()
                     .filter(|source| source.searchable())
+                    .collect::<Vec<_>>();
+                let all_checked = sources.iter().all(|source| {
+                    selected
+                        .as_ref()
+                        .and_then(Value::as_object)
+                        .and_then(|fields| fields.get(source.key()))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true)
+                });
+                items.push(item(
+                    if all_checked { "取消全选" } else { "全选搜索源" },
+                    "",
+                    ui::Action::ToggleSearchSource("__all__".into()),
+                ));
+                items.extend(sources
+                    .into_iter()
                     .map(|source| {
                         let checked = selected
                             .as_ref()
@@ -2559,13 +2575,12 @@ impl Backend {
                             "",
                             ui::Action::ToggleSearchSource(source.key().into()),
                         )
-                    })
-                    .collect();
+                    }));
                 page = Page::SearchSources;
                 title = "指定搜索源".into();
             }
             Command::ToggleSearchSource(source) => {
-                if !self
+                if source != "__all__" && !self
                     .subscription
                     .as_ref()
                     .is_some_and(|s| s.source(&source).is_some())
@@ -2578,6 +2593,26 @@ impl Backend {
                     .map_err(|e| e.to_string())?
                     .unwrap_or_else(|| serde_json::json!({}));
                 let fields = selected.as_object_mut().ok_or("搜索源设置无效")?;
+                if source == "__all__" {
+                    let sources = self
+                        .subscription
+                        .as_ref()
+                        .ok_or("请先设置订阅")?
+                        .sources()
+                        .filter(|entry| entry.searchable())
+                        .map(|entry| entry.key().to_owned())
+                        .collect::<Vec<_>>();
+                    let all_checked = sources.iter().all(|key| {
+                        fields.get(key).and_then(Value::as_bool).unwrap_or(true)
+                    });
+                    for key in sources {
+                        fields.insert(key, Value::Bool(!all_checked));
+                    }
+                    self.user
+                        .set_setting("search_sources", selected)
+                        .map_err(|e| e.to_string())?;
+                    return self.run(generation, Command::SearchSources, token);
+                }
                 let old = fields.get(&source).and_then(Value::as_bool).unwrap_or(true);
                 fields.insert(source, Value::Bool(!old));
                 self.user
