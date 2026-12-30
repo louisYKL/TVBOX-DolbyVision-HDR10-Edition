@@ -2653,7 +2653,7 @@ impl Backend {
                 let result = self.fetch(
                     &id,
                     ApiOperation::Category {
-                        id: category,
+                        id: category.clone(),
                         page: position,
                         filters: serde_json::json!({}),
                     },
@@ -2662,6 +2662,32 @@ impl Backend {
                 page = Page::Catalog;
                 title = format!("影视目录 · 第 {position} 页");
                 items = ui::catalog_items(&id, &result);
+                let has_results = !items.is_empty();
+                if position > 1 {
+                    items.insert(
+                        0,
+                        item(
+                            "上一页",
+                            "",
+                            ui::Action::Category {
+                                source: id.clone(),
+                                id: category.clone(),
+                                page: position - 1,
+                            },
+                        ),
+                    );
+                }
+                if has_results {
+                    items.push(item(
+                        "下一页",
+                        "",
+                        ui::Action::Category {
+                            source: id.clone(),
+                            id: category,
+                            page: position.saturating_add(1),
+                        },
+                    ));
+                }
                 source = Some(id);
             }
             Command::Detail {

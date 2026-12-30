@@ -2675,7 +2675,11 @@ pub fn catalog_items(source: &str, document: &Value) -> Vec<Item> {
         .map(|items| {
             items
                 .iter()
-                .take(4096)
+                // Keep one page within the retained scene budget. The runtime
+                // adds navigation controls and requests the next page on
+                // demand, so a large source response never becomes a giant UI
+                // allocation.
+                .take(60)
                 .map(|video| {
                     let mut entry = item(
                         label(video, "vod_name"),
