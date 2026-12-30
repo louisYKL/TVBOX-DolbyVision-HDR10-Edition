@@ -2556,6 +2556,15 @@ impl Backend {
                 fields.insert("video_id".into(), Value::String(video_id));
                 fields.insert("title".into(), Value::String(title));
                 fields.insert("resume_ms".into(), Value::from(resume));
+                fields.insert(
+                    "play_scale".into(),
+                    self.user
+                        .setting("play_scale")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_u64())
+                        .filter(|value| *value < 6)
+                        .map_or_else(|| Value::from(0), Value::from),
+                );
                 return Ok(Event::Player {
                     generation,
                     source: id,

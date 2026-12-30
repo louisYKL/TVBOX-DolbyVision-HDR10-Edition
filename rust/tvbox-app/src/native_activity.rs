@@ -943,6 +943,18 @@ impl ActivityState {
         };
         self.ui.player_status("正在打开媒体…".into());
         if !is_live {
+            let aspect_label = match result
+                .get("play_scale")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+            {
+                1 => "16:9",
+                2 => "4:3",
+                3 => "填充",
+                4 => "原始",
+                5 => "裁剪",
+                _ => "默认",
+            };
             self.ui.player_hud(crate::ui_scene::PlayerHud {
                 episode_title: result
                     .get("title")
@@ -950,7 +962,7 @@ impl ActivityState {
                     .unwrap_or("")
                     .into(),
                 speed_label: "x1".into(),
-                aspect_label: "默认".into(),
+                aspect_label: aspect_label.into(),
                 ..Default::default()
             });
         }
