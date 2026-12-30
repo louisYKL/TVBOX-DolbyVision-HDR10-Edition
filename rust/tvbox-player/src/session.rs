@@ -200,6 +200,7 @@ pub enum SessionEvent {
     /// tracks are surfaced here so the UI can offer the embedded subtitle
     /// picker even though their rendering remains owned by tvbox-subtitle.
     EmbeddedTracks {
+        generation: u64,
         tracks: Vec<TrackInfo>,
     },
     /// A bounded text subtitle packet from the selected FFmpeg subtitle
@@ -1705,6 +1706,10 @@ pub mod android {
         if shared.should_stop() {
             return Err(SessionError::InvalidState);
         }
+        // Capture the session generation before publishing discovery results.
+        // A source replacement may otherwise leave an already queued track
+        // picker event attached to the next player scene.
+        let generation = lock(&shared.control).generation;
         if let DemuxBackend::Ffmpeg(demux) = &extractor {
             let tracks = demux
                 .tracks()
@@ -1726,7 +1731,7 @@ pub mod android {
                     })
                 })
                 .collect();
-            shared.event(SessionEvent::EmbeddedTracks { tracks });
+            shared.event(SessionEvent::EmbeddedTracks { generation, tracks });
         }
         let video = select(&mut extractor, config.video, TrackKind::Video)?;
         let audio = select(&mut extractor, config.audio, TrackKind::Audio)?;

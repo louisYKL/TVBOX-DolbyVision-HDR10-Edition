@@ -2149,7 +2149,8 @@ impl ActivityState {
                     | SessionEvent::SeekCompleted { generation, .. }
                     | SessionEvent::HdrResetRequested { generation, .. }
                     | SessionEvent::Hdr { generation, .. }
-                    | SessionEvent::VideoRendered { generation, .. } => Some(*generation),
+                    | SessionEvent::VideoRendered { generation, .. }
+                    | SessionEvent::EmbeddedTracks { generation, .. } => Some(*generation),
                     _ => None,
                 };
                 if event_generation.is_some() && event_generation != current_generation {
@@ -2210,8 +2211,8 @@ impl ActivityState {
                         }
                         changed = true;
                     }
-                    SessionEvent::EmbeddedTracks { tracks } => {
-                        changed |= self.ui.append_player_tracks(self.ui.generation(), &tracks);
+                    SessionEvent::EmbeddedTracks { generation, tracks } => {
+                        changed |= self.ui.append_player_tracks(generation, &tracks);
                     }
                     SessionEvent::EmbeddedSubtitle {
                         generation,
@@ -2489,6 +2490,13 @@ impl ActivityState {
                 if let Some(action) = self.ui.delete_address_history(index) {
                     self.dispatch(action);
                 }
+            }
+            // Live settings are persisted through the same bounded, atomic
+            // setting path as the general settings page.  Keeping this arm
+            // explicit also makes the Android-only dispatch exhaustive when
+            // live controls are enabled by the UI.
+            Action::LiveSetting { key, value } => {
+                self.request(runtime::Command::Setting { key, value });
             }
             Action::ApplyLiveHistory(value) => {
                 self.request(runtime::Command::ApplyLiveHistory(value))
