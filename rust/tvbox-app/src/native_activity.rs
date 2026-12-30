@@ -2050,10 +2050,12 @@ impl ActivityState {
     }
     fn poll_media(&mut self) -> bool {
         self.open_pending_player();
+        let mut changed = self
+            .ui
+            .tick_live_osd(std::time::Instant::now());
         let draw_hud =
             !self.video_visible || self.ui.page() != &Page::Player || self.controls_visible();
-        let mut changed =
-            self.ui.page() == &Page::Player && draw_hud != self.painted_controls.get();
+        changed |= self.ui.page() == &Page::Player && draw_hud != self.painted_controls.get();
         if let Some(point) = self
             .tap_confirmation
             .take_ready(self.ui.generation(), std::time::Instant::now())

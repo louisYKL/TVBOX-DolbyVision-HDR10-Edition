@@ -600,6 +600,7 @@ pub struct UiController {
     editor: Option<Editor>,
     pressed: Option<(u64, usize)>,
     wallpaper_url: Option<String>,
+    live_osd_until: Option<std::time::Instant>,
 }
 impl Default for UiController {
     fn default() -> Self {
@@ -619,6 +620,7 @@ impl UiController {
             editor: None,
             pressed: None,
             wallpaper_url: None,
+            live_osd_until: None,
         }
     }
     pub fn generation(&self) -> u64 {
@@ -1791,6 +1793,7 @@ impl UiController {
         *current_channel = channel.name.clone();
         *snapshot_visible = true;
         *channel_number_osd = number.to_string();
+        self.live_osd_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
         *drawer_visible = false;
         if let Some(index) = groups.iter().position(|g| g == &channel.group) {
             *active_group = index;
@@ -1798,6 +1801,28 @@ impl UiController {
         self.current.live_index = number.saturating_sub(1);
         self.current.live_line = 0;
         self.append_live_player_controls();
+    }
+
+    /// Expire the transient channel number overlay after the same short
+    /// confirmation window used by the legacy live player.
+    pub fn tick_live_osd(&mut self, now: std::time::Instant) -> bool {
+        let Some(deadline) = self.live_osd_until else {
+            return false;
+        };
+        if now < deadline {
+            return false;
+        }
+        self.live_osd_until = None;
+        if let SceneKind::Live {
+            channel_number_osd, ..
+        } = &mut self.current.kind
+        {
+            if !channel_number_osd.is_empty() {
+                channel_number_osd.clear();
+                return true;
+            }
+        }
+        false
     }
 
     pub fn live_snapshot(&mut self, visible: bool) {
@@ -2147,6 +2172,9 @@ impl UiController {
                     if channel_number_osd.len() < 3 {
                         channel_number_osd.push_str(&(code - 7).to_string());
                     }
+                    self.live_osd_until = Some(
+                        std::time::Instant::now() + std::time::Duration::from_secs(3),
+                    );
                 }
                 return None;
             }
@@ -4016,6 +4044,35 @@ mod tests {
         assert!(matches!(
             ui.scene().kind,
             crate::ui_scene::SceneKind::Live { drawer_visible: true, .. }
+        ));
+    }
+
+    #[test]
+    fn live_channel_number_osd_expires_after_deadline() {
+        let mut ui = UiController::new();
+        let generation = ui.open(Page::Live, "直播", vec![]);
+        let channels = vec![crate::live::Channel {
+            name: "一台".into(),
+            group: "分组".into(),
+            urls: vec!["https://a/1".into()],
+            logo: None,
+            epg_id: None,
+            epg_now: None,
+            password: None,
+        }];
+        ui.show(generation, Page::Live, "直播".into(), live_items(channels), "".into());
+        let _ = ui.key(7);
+        assert!(matches!(
+            ui.scene().kind,
+            crate::ui_scene::SceneKind::Live { ref channel_number_osd, .. }
+                if channel_number_osd == "0"
+        ));
+        assert!(!ui.tick_live_osd(std::time::Instant::now()));
+        assert!(ui.tick_live_osd(std::time::Instant::now() + std::time::Duration::from_secs(4)));
+        assert!(matches!(
+            ui.scene().kind,
+            crate::ui_scene::SceneKind::Live { ref channel_number_osd, .. }
+                if channel_number_osd.is_empty()
         ));
     }
 }
