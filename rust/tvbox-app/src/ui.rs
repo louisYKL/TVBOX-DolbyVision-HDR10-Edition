@@ -82,6 +82,10 @@ pub enum Action {
     Media(MediaAction),
     /// Restart a live stream with a bounded provider timeshift offset.
     LiveTimeshift(i64),
+    LiveSetting {
+        key: String,
+        value: Value,
+    },
     SelectTrack {
         kind: tvbox_player::session::TrackKind,
         index: usize,
@@ -283,6 +287,9 @@ impl Action {
                 source.capacity().saturating_add(id.capacity())
             }
             Self::Setting { key, value } => {
+                key.capacity().saturating_add(crate::footprint::json(value))
+            }
+            Self::LiveSetting { key, value } => {
                 key.capacity().saturating_add(crate::footprint::json(value))
             }
             Self::LiveTimeshift(_) => 0,
@@ -3013,7 +3020,20 @@ pub fn search_items_with_history_and_hot(values: &[String], hot: &[String]) -> V
             Action::Search(value),
         ));
     }
-    entries.extend(search_history_items(values));
+    // Keep the history panel distinct from the remote hot-word panel while
+    // preserving most-recent order.  The legacy screen does not show the same
+    // query twice when it appears in both lists.
+    for value in values {
+        let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        if value.is_empty() || !seen.insert(value.clone()) || entries.len() >= 80 {
+            continue;
+        }
+        entries.push(item(
+            value.clone(),
+            CardStyle::SearchWord,
+            Action::Search(value),
+        ));
+    }
     entries
 }
 pub fn search_history_items(values: &[String]) -> Vec<Item> {
@@ -3180,6 +3200,18 @@ pub fn category_filter_items(
 ) -> Vec<Item> {
     let selected = bounded_filters(Some(selected));
     let mut result = Vec::new();
+    if selected.as_object().is_some_and(|fields| !fields.is_empty()) {
+        result.push(item(
+            "清除筛选",
+            CardStyle::SettingCategory,
+            Action::Category {
+                source: source.to_owned(),
+                id: category.to_owned(),
+                page: 1,
+                filters: Value::Object(serde_json::Map::new()),
+            },
+        ));
+    }
     let Some(filters) = document.get("filters") else {
         return result;
     };
@@ -3753,6 +3785,21 @@ mod tests {
         assert!(matches!(&items[0].action, Action::Search(value) if value == "第一 部"));
     }
     #[test]
+    fn search_hot_words_and_history_are_deduplicated() {
+        let items = search_items_with_history_and_hot(
+            &["  热门片  ".into(), "历史片".into(), "热门片".into()],
+            &["热门片".into(), "远程热词".into()],
+        );
+        let words = items
+            .iter()
+            .filter(|item| item.card.style == CardStyle::SearchWord)
+            .map(|item| item.card.title.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(words.iter().filter(|word| **word == "热门片").count(), 1);
+        assert!(words.contains(&"远程热词"));
+        assert!(words.contains(&"历史片"));
+    }
+    #[test]
     fn category_items_carry_bounded_provider_filters() {
         let items = category_items(
             "source",
@@ -3789,6 +3836,20 @@ mod tests {
         };
         assert_eq!(*page, 1);
         assert_eq!(filters["area"], "日本");
+    }
+    #[test]
+    fn category_filter_items_expose_clear_action_for_active_filters() {
+        let items = category_filter_items(
+            "source",
+            "movie",
+            &serde_json::json!({"filters": {"area": [{"name": "日本", "value": "日本"}]}}),
+            &serde_json::json!({"area": "日本"}),
+        );
+        assert_eq!(items.first().map(|item| item.card.title.as_str()), Some("清除筛选"));
+        let Action::Category { filters, .. } = &items[0].action else {
+            panic!("clear action missing");
+        };
+        assert!(filters.as_object().is_some_and(|fields| fields.is_empty()));
     }
     #[test]
     fn remote_and_touch_select_the_same_physical_target_at_4k() {
