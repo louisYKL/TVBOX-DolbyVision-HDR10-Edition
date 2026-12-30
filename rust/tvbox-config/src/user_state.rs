@@ -720,7 +720,10 @@ fn collect_legacy(
     };
     if let Some(source) = object
         .get("active_source")
+        .or_else(|| object.get("activeSource"))
+        .or_else(|| object.get("current_source"))
         .or_else(|| object.get("currentSource"))
+        .or_else(|| object.get("source"))
         .and_then(Value::as_str)
     {
         *active_source = Some(source.to_string());
@@ -757,6 +760,18 @@ fn collect_legacy(
         ("MULTI_LINE", "multi_line"),
         ("WALLPAPER", "wallpaper"),
         ("DEBUG", "debug"),
+        // Older Hawk exports preserve the Java preference names in lower
+        // case, while some backup tools use the subscription aliases below.
+        ("api_url", "api_url"),
+        ("live_api_url", "live_api_url"),
+        ("home_api", "home_api"),
+        ("default_parse", "default_parse"),
+        ("scheme", "scheme"),
+        ("local", "local"),
+        ("clan", "clan"),
+        ("API_SCHEME", "scheme"),
+        ("API_LOCAL", "local"),
+        ("API_CLAN", "clan"),
     ];
     for (legacy, current) in FLAT_SETTINGS {
         if let Some(value) = object.get(*legacy) {
@@ -771,6 +786,14 @@ fn collect_legacy(
     for key in ["favorites", "collect", "vodCollect"] {
         if let Some(values) = object.get(key).and_then(Value::as_array) {
             favorites.extend(values.iter().map(parse_legacy_record));
+        }
+    }
+    // A few backup exporters wrap the actual preference document in a
+    // `data`, `config` or `state` object. Walk those wrappers so settings and
+    // records are imported without requiring a format-specific branch.
+    for key in ["data", "config", "state", "store"] {
+        if let Some(nested) = object.get(key) {
+            collect_legacy(nested, history, favorites, settings, active_source, report);
         }
     }
     if object.get("schema_version").is_none()
@@ -934,6 +957,34 @@ mod tests {
         assert_eq!(value.duration_ms, 9000);
         assert_eq!(value.updated_at_ms, 42);
         assert!(value.reverse_sort);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn wrapped_backup_imports_subscription_aliases_and_active_source() {
+        let directory = directory();
+        let state = UserStateStore::open(&directory).unwrap();
+        let path = directory.join("wrapped.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "data": {
+                    "activeSource": "source-a",
+                    "API_SCHEME": "https",
+                    "API_LOCAL": "local-token",
+                    "API_CLAN": "clan-token",
+                    "history": []
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let report = state.import_legacy_json(&path).unwrap();
+        assert!(report.active_source_imported);
+        assert_eq!(state.active_source().unwrap().as_deref(), Some("source-a"));
+        assert_eq!(state.setting("scheme").unwrap(), Some(Value::from("https")));
+        assert_eq!(state.setting("local").unwrap(), Some(Value::from("local-token")));
+        assert_eq!(state.setting("clan").unwrap(), Some(Value::from("clan-token")));
         std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]
