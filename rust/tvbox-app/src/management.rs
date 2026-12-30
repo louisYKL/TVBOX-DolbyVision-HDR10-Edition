@@ -761,6 +761,16 @@ fn extract_zip_stored(root: &Path, output: &Path, data: &[u8]) -> Result<(), ()>
             }
             fs::create_dir_all(&target).map_err(|_| ())?;
         } else {
+            // Every central-directory record must point at a local-file header
+            // inside the archive.  Checking the signature and keeping the
+            // payload before the central directory rejects forged offsets that
+            // could otherwise make us interpret metadata as file bytes.
+            if local_offset >= central_offset
+                || data.get(local_offset..local_offset.saturating_add(4))
+                    != Some(b"PK\x03\x04")
+            {
+                return Err(());
+            }
             let local_name_len = zip_u16(data, local_offset + 26).ok_or(())?;
             let local_extra_len = zip_u16(data, local_offset + 28).ok_or(())?;
             let payload = local_offset
