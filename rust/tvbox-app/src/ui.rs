@@ -805,6 +805,18 @@ impl UiController {
         self.busy = false;
         true
     }
+    /// Return the first playable episode for the detail page's embedded
+    /// preview. The normal episode action remains unchanged, so a preview can
+    /// be cancelled or promoted to the full player without duplicating data.
+    pub fn preview_action(&self) -> Option<Action> {
+        let model = self.current.detail.as_ref()?;
+        let group = model.groups.get(model.header.active_flag)?;
+        group
+            .episodes
+            .iter()
+            .find(|entry| entry.card.enabled)
+            .map(|entry| entry.action.clone())
+    }
     fn rebuild_detail(&mut self) {
         self.clear_press();
         let Some(model) = &self.current.detail else {

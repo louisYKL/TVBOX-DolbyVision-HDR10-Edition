@@ -538,6 +538,7 @@ struct ActivityState {
     media: Option<PlaybackSession>,
     retiring_media: Option<PlaybackSession>,
     pending_player: Option<(u64, String, serde_json::Value)>,
+    preview_requested: bool,
     video_visible: bool,
     media_status: String,
     history: Option<tvbox_config::user_state::LibraryRecord>,
@@ -652,6 +653,7 @@ impl ActivityState {
         self.controls_touched = std::time::Instant::now();
     }
     fn navigate_back(&mut self) -> bool {
+        let leaving_preview = self.ui.page() == &Page::Detail && self.video_visible;
         self.clear_active_input();
         self.cancel_pointer();
         if self.ui.page() == &Page::Player && self.controls_visible() {
@@ -667,6 +669,10 @@ impl ActivityState {
         }
         let consumed = self.ui.back();
         if consumed {
+            if leaving_preview {
+                self.media_action(MediaAction::Stop);
+                self.video_visible = false;
+            }
             if let Some(runtime) = &self.runtime {
                 runtime.cancel(self.ui.generation());
             }
@@ -1082,13 +1088,15 @@ impl ActivityState {
             .filter(|position| *position > 0)
             .map(|position| position.saturating_mul(1000).min(i64::MAX as u64) as i64);
         let is_live = source == "__live";
-        let generation = if is_live {
+        let preview = self.preview_requested;
+        self.preview_requested = false;
+        let generation = if is_live || preview {
             self.ui.generation()
         } else {
             self.ui.open(Page::Player, "", controls)
         };
         self.ui.player_status("正在打开媒体…".into());
-        if !is_live {
+        if !is_live && !preview {
             let aspect_label = match result
                 .get("play_scale")
                 .and_then(serde_json::Value::as_u64)
@@ -1699,6 +1707,9 @@ impl ActivityState {
                 previous_id,
                 next_id,
             } => {
+                if self.ui.page() == &Page::Detail {
+                    self.preview_requested = true;
+                }
                 self.request(runtime::Command::Play {
                     source,
                     flag,
@@ -1881,7 +1892,15 @@ impl ActivityState {
                 }
                 runtime::Event::Detail { generation, model } => {
                     self.active_source = Some(model.source.clone());
+                    let preview_enabled = model.header.preview_enabled;
                     changed |= self.ui.show_detail(generation, model);
+                    if preview_enabled {
+                        if let Some(action) = self.ui.preview_action() {
+                            self.preview_requested = true;
+                            self.dispatch(action);
+                            changed = true;
+                        }
+                    }
                 }
                 runtime::Event::Favorite {
                     generation,
@@ -2780,6 +2799,7 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
         media: None,
         retiring_media: None,
         pending_player: None,
+        preview_requested: false,
         video_visible: false,
         media_status: String::new(),
         history: None,
