@@ -935,11 +935,17 @@ impl ActivityState {
                 .error(generation, "该播放信息要求解析服务，不能伪装成直连视频");
             return;
         }
+        let seek_step_seconds = result
+            .get("play_time_step")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|value| (5..=600).contains(value))
+            .unwrap_or(30);
+        let seek_step_us = (seek_step_seconds as i64).saturating_mul(1_000_000);
         let mut controls: Vec<Item> = [
             ("暂停", MediaAction::Pause),
             ("继续", MediaAction::Resume),
-            ("后退 30 秒", MediaAction::SeekBy(-30_000_000)),
-            ("快进 30 秒", MediaAction::SeekBy(30_000_000)),
+            ("后退", MediaAction::SeekBy(-seek_step_us)),
+            ("快进", MediaAction::SeekBy(seek_step_us)),
             ("速度 0.5x", MediaAction::SetSpeed(500)),
             ("速度 1x", MediaAction::SetSpeed(1000)),
             ("速度 1.5x", MediaAction::SetSpeed(1500)),

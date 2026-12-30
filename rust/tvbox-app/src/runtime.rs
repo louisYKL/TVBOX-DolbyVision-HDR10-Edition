@@ -8,7 +8,8 @@ use crate::host::NetworkStorageHost;
 use crate::ui::{self, Item, Page};
 use crate::ui_scene::UiCard;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{hash_map::DefaultHasher, HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
@@ -24,7 +25,7 @@ use tvbox_compat::{
 use tvbox_config::model::Subscription;
 use tvbox_config::store::JsonStore;
 use tvbox_config::user_state::UserStateStore;
-use tvbox_network::{NetworkClient, Request, ReqwestTransport, Transport};
+use tvbox_network::{LocalResponse, NetworkClient, Request, ReqwestTransport, Transport};
 
 const COMMAND_CAPACITY: usize = 8;
 const EVENT_CAPACITY: usize = 8;
@@ -1970,6 +1971,68 @@ impl Backend {
         })
     }
 
+    fn purify_m3u8_result(
+        &self,
+        result: Value,
+        token: &CancellationToken,
+    ) -> Result<Value, String> {
+        let url = result
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or("播放结果缺少 URL")?;
+        if !url.to_ascii_lowercase().contains(".m3u8") {
+            return Ok(result);
+        }
+        let mut request = Request::builder(url)
+            .map_err(|error| error.to_string())?
+            .max_response_body_bytes(8 * 1024 * 1024)
+            .cancellation_token(network_token(token));
+        if let Some(headers) = result
+            .get("headers")
+            .or_else(|| result.get("header"))
+            .and_then(Value::as_object)
+        {
+            for (key, value) in headers {
+                if let Some(value) = value.as_str() {
+                    request = request
+                        .header(key, value)
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+        }
+        let response = NetworkClient::new(self.http.clone())
+            .execute(request.build().map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+        if !(200..=299).contains(&response.status()) {
+            return Err(format!("M3U8 清单返回 HTTP {}", response.status()));
+        }
+        let body = Arc::new(crate::play_resolver::purify_m3u8(url, response.body())?);
+        let mut hasher = DefaultHasher::new();
+        url.hash(&mut hasher);
+        body.hash(&mut hasher);
+        let source = format!("m3u8-{:#x}", hasher.finish());
+        let content = Arc::clone(&body);
+        self.proxy.register(
+            source.clone(),
+            Arc::new(move |_params, _token| {
+                Ok(LocalResponse {
+                    status: 200,
+                    reason: "M3U8",
+                    headers: vec![(
+                        "Content-Type".into(),
+                        "application/vnd.apple.mpegurl".into(),
+                    )],
+                    body: content.as_ref().clone(),
+                })
+            }),
+        )?;
+        let proxy_url = self.proxy.access().url(&source)?;
+        let mut output = result.as_object().cloned().ok_or("播放信息无效")?;
+        output.insert("url".into(), Value::String(proxy_url));
+        output.insert("parse".into(), Value::from(0));
+        Ok(Value::Object(output))
+    }
+
     fn dav(
         &self,
         token: &CancellationToken,
@@ -2583,6 +2646,15 @@ impl Backend {
                     &self.http,
                     network_token(token),
                 )?;
+                let purify = self
+                    .user
+                    .setting("m3u8_pure")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                if purify {
+                    result = self.purify_m3u8_result(result, token)?;
+                }
                 let resume = self
                     .user
                     .history(&id, &video_id)
@@ -2601,6 +2673,15 @@ impl Backend {
                         .and_then(|value| value.as_u64())
                         .filter(|value| *value < 6)
                         .map_or_else(|| Value::from(0), Value::from),
+                );
+                fields.insert(
+                    "play_time_step".into(),
+                    self.user
+                        .setting("play_time_step")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_u64())
+                        .filter(|value| (5..=600).contains(value))
+                        .map_or_else(|| Value::from(30), Value::from),
                 );
                 return Ok(Event::Player {
                     generation,
