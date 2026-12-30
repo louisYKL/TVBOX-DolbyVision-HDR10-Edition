@@ -22,6 +22,7 @@ const MAX_FILE_ENTRIES: usize = 512;
 const MAX_FILE_READ_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FILE_NAME_BYTES: usize = 255;
 const MAX_UPLOAD_BYTES: usize = 1024 * 1024;
+const MAX_CHUNKED_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_UPLOAD_FILES: usize = 8;
 pub(crate) const REMOTE_INPUT_MAX_UNITS: usize = 64 * 1024;
 // Java String.length() counts UTF-16 code units. One unit needs at most three
@@ -423,6 +424,90 @@ impl ManagementBridge {
             }
         }
         plain_response("ok")
+    }
+    fn file_upload_chunk(&self, request: &LocalRequest) -> LocalResponse {
+        let Some((root, _)) = self.file_root() else {
+            return response(503, "Service Unavailable", "file manager unavailable");
+        };
+        let Some((_, query)) = request.path.split_once('?') else {
+            return response(400, "Bad Request", "missing upload path");
+        };
+        let relative = url::form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == "path")
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or_default();
+        let Some(directory) = resolve_existing(&root, &relative) else {
+            return response(404, "Not Found", "upload folder not found");
+        };
+        let id = request.header("x-upload-id").unwrap_or("");
+        let name = request.header("x-upload-name").unwrap_or("");
+        if !directory.is_dir()
+            || !valid_file_name(name)
+            || id.is_empty()
+            || id.len() > 96
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        {
+            return response(400, "Bad Request", "invalid chunk upload identity");
+        }
+        let Ok(offset) = request
+            .header("x-upload-offset")
+            .unwrap_or("")
+            .parse::<u64>()
+        else {
+            return response(400, "Bad Request", "invalid upload offset");
+        };
+        let Ok(total) = request
+            .header("x-upload-total")
+            .unwrap_or("")
+            .parse::<u64>()
+        else {
+            return response(400, "Bad Request", "invalid upload size");
+        };
+        if total == 0
+            || total > MAX_CHUNKED_UPLOAD_BYTES
+            || offset > total
+            || request.body.len() > MAX_UPLOAD_BYTES
+            || offset.saturating_add(request.body.len() as u64) > total
+        {
+            return response(413, "Content Too Large", "invalid upload chunk");
+        }
+        let staging = directory.join(format!(".tvbox-chunk-{id}-{name}"));
+        if fs::metadata(&staging).map(|m| m.len()).unwrap_or(0) != offset {
+            return response(409, "Conflict", "upload offset does not match staged data");
+        }
+        let Ok(mut file) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&staging)
+        else {
+            return response(403, "Forbidden", "upload chunk cannot be written");
+        };
+        if file.write_all(&request.body).is_err() || file.sync_all().is_err() {
+            return response(403, "Forbidden", "upload chunk cannot be committed");
+        }
+        let next = offset + request.body.len() as u64;
+        let final_chunk = request
+            .header("x-upload-final")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if next == total && final_chunk {
+            let target = directory.join(name);
+            if target.exists() && fs::remove_file(&target).is_err() {
+                let _ = fs::remove_file(&staging);
+                return response(403, "Forbidden", "existing file cannot be replaced");
+            }
+            if fs::rename(&staging, &target).is_err() {
+                let _ = fs::remove_file(&staging);
+                return response(403, "Forbidden", "uploaded file cannot be committed");
+            }
+            return plain_response("complete");
+        }
+        if final_chunk {
+            let _ = fs::remove_file(&staging);
+            return response(400, "Bad Request", "final chunk does not complete upload");
+        }
+        plain_response(&next.to_string())
     }
     pub fn try_action(&self) -> Option<RemoteAction> {
         self.0
@@ -840,7 +925,7 @@ impl LocalHandler for ManagementBridge {
             // UTF-8 can need nine. Both envelopes fit the 1 MiB HTTP body limit;
             // decoded text below still uses the original 64K UTF-16-unit bound.
             REMOTE_INPUT_MAX_BYTES * 3 + 1024
-        } else if path == "/upload" {
+        } else if path == "/upload" || path == "/upload/chunk" {
             MAX_UPLOAD_BYTES
         } else {
             64 * 1024
@@ -850,6 +935,9 @@ impl LocalHandler for ManagementBridge {
         }
         if path == "/upload" {
             return self.file_upload(request);
+        }
+        if path == "/upload/chunk" {
+            return self.file_upload_chunk(request);
         }
         let params = if request
             .header("content-type")
