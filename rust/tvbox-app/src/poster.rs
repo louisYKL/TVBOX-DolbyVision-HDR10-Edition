@@ -281,11 +281,24 @@ fn image_codec(bytes: &[u8]) -> Option<ImageCodec> {
     if bytes.is_empty() || bytes.len() > MAX_POSTER_BYTES {
         None
     } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some(ImageCodec::Jpeg)
+        // SOI plus a marker is enough to identify the codec. BitmapFactory
+        // remains the authority for malformed JPEGs and dimensions.
+        (bytes.len() >= 4).then_some(ImageCodec::Jpeg)
     } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some(ImageCodec::Png)
+        // A PNG must at least contain the fixed IHDR chunk header and valid
+        // nonzero dimensions. This rejects HTML or truncated signatures before
+        // allocating a JNI byte array on the poster worker.
+        if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+            return None;
+        }
+        let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+        let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+        (width != 0 && height != 0).then_some(ImageCodec::Png)
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some(ImageCodec::WebP)
+        // RIFF's little-endian size excludes the first eight bytes. Accept
+        // trailing transport padding, but never a body shorter than declared.
+        let declared = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+        (declared >= 4 && declared.saturating_add(8) <= bytes.len()).then_some(ImageCodec::WebP)
     } else {
         None
     }
@@ -538,9 +551,16 @@ mod tests {
     #[test]
     fn rejects_non_image_data_and_oversized_compressed_input() {
         assert_eq!(image_codec(b"<html>"), None);
-        assert_eq!(image_codec(b"\xff\xd8\xff"), Some(ImageCodec::Jpeg));
-        assert_eq!(image_codec(b"\x89PNG\r\n\x1a\n"), Some(ImageCodec::Png));
-        assert_eq!(image_codec(b"RIFF1234WEBP"), Some(ImageCodec::WebP));
+        assert_eq!(image_codec(b"\xff\xd8\xff\xe0"), Some(ImageCodec::Jpeg));
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 1, 0, 0, 0, 1]);
+        assert_eq!(image_codec(&png), Some(ImageCodec::Png));
+        assert_eq!(image_codec(b"\x89PNG\r\n\x1a\n"), None);
+        assert_eq!(
+            image_codec(b"RIFF\x04\0\0\0WEBPxxxx"),
+            Some(ImageCodec::WebP)
+        );
+        assert_eq!(image_codec(b"RIFF\xff\xff\xff\x7fWEBPxxxx"), None);
         let mut large = vec![0u8; MAX_POSTER_BYTES + 1];
         large[..3].copy_from_slice(b"\xff\xd8\xff");
         assert_eq!(image_codec(&large), None);
