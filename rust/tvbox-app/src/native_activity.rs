@@ -2607,6 +2607,7 @@ impl ActivityState {
                 previous_id,
                 next_id,
             } => {
+                let play_index = self.ui.play_index_for_action(play_index);
                 if self.ui.page() == &Page::Detail {
                     self.preview_requested = true;
                 }

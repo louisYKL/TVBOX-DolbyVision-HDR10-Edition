@@ -642,6 +642,20 @@ impl UiController {
             _ => None,
         }
     }
+    pub fn play_index_for_action(&self, index: usize) -> usize {
+        let SceneKind::Detail(header) = &self.current.kind else {
+            return index;
+        };
+        if !header.reversed {
+            return index;
+        }
+        self.current
+            .detail
+            .as_ref()
+            .and_then(|model| model.groups.get(header.active_flag))
+            .map(|group| group.episodes.len().saturating_sub(1).saturating_sub(index))
+            .unwrap_or(index)
+    }
     fn advance(&mut self) {
         self.clear_press();
         self.generation = self
