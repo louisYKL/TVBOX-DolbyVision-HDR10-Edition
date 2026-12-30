@@ -28,6 +28,7 @@ pub mod renderer;
 pub mod runtime;
 pub mod shell;
 pub mod subtitle;
+pub mod subtitle_search;
 pub mod ui;
 pub mod ui_address_history;
 pub mod ui_form;
