@@ -2880,6 +2880,41 @@ impl Backend {
                         }
                     }
                     notice = Some("播放与脚本缓存已清理".into());
+                } else if key == "doh_url" {
+                    let url = value.as_str().ok_or("DoH 地址必须是字符串")?.trim();
+                    let parsed = url::Url::parse(url).map_err(|_| "DoH 地址无效")?;
+                    if parsed.scheme() != "https"
+                        || parsed.host_str().is_none()
+                        || parsed.username() != ""
+                        || parsed.password().is_some()
+                    {
+                        return Err("DoH 必须使用无凭据 HTTPS 地址".into());
+                    }
+                    self.user
+                        .set_setting(&key, Value::String(parsed.to_string()))
+                        .map_err(|error| error.to_string())?;
+                    notice = Some("DoH 地址已保存".into());
+                } else if key == "remote_tvbox_host" {
+                    let host = value.as_str().ok_or("远程 TVBox 地址必须是字符串")?.trim();
+                    if host.len() > 255
+                        || host.contains('/')
+                        || host.contains(' ')
+                        || host.is_empty()
+                    {
+                        return Err("远程 TVBox 地址应为 host:port".into());
+                    }
+                    self.user
+                        .set_setting(&key, Value::String(host.to_owned()))
+                        .map_err(|error| error.to_string())?;
+                    notice = Some("远程 TVBox 地址已保存".into());
+                } else if key == "play_type" || key == "live_play_type" {
+                    let kind = value.as_u64().ok_or("播放器类型无效")?;
+                    if kind > 10_000 {
+                        return Err("播放器类型超出范围".into());
+                    }
+                    self.user
+                        .set_setting(&key, Value::from(kind))
+                        .map_err(|error| error.to_string())?;
                 } else {
                     self.user
                         .set_setting(&key, value)
