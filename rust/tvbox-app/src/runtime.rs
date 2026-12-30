@@ -58,6 +58,7 @@ pub enum Command {
         source: String,
         id: String,
         page: u32,
+        filters: Value,
     },
     Detail {
         source: String,
@@ -162,9 +163,13 @@ impl Command {
                 .map_or(0, String::capacity)
                 .saturating_add(live_url.as_ref().map_or(0, String::capacity)),
             Self::Home { source } => source.capacity(),
-            Self::Catalog { source, id, .. } | Self::Detail { source, id } => {
-                source.capacity() + id.capacity()
-            }
+            Self::Catalog {
+                source,
+                id,
+                filters,
+                ..
+            } => source.capacity() + id.capacity() + crate::footprint::json(filters),
+            Self::Detail { source, id } => source.capacity() + id.capacity(),
             Self::SearchAll { keyword } => keyword.capacity(),
             Self::Search { source, keyword } => source.capacity() + keyword.capacity(),
             Self::Play {
@@ -2901,13 +2906,14 @@ impl Backend {
                 source: id,
                 id: category,
                 page: position,
+                filters,
             } => {
                 let result = self.fetch(
                     &id,
                     ApiOperation::Category {
                         id: category.clone(),
                         page: position,
-                        filters: serde_json::json!({}),
+                        filters: filters.clone(),
                     },
                     token,
                 )?;
@@ -2925,6 +2931,7 @@ impl Backend {
                                 source: id.clone(),
                                 id: category.clone(),
                                 page: position - 1,
+                                filters: filters.clone(),
                             },
                         ),
                     );
@@ -2937,6 +2944,7 @@ impl Backend {
                             source: id.clone(),
                             id: category,
                             page: position.saturating_add(1),
+                            filters,
                         },
                     ));
                 }
@@ -3065,6 +3073,16 @@ impl Backend {
                                 .map_err(|error| error.to_string())?
                                 .and_then(|value| value.as_bool())
                                 .unwrap_or(false),
+                            "play_render": self.user.setting("play_render")
+                                .map_err(|error| error.to_string())?
+                                .and_then(|value| value.as_u64())
+                                .filter(|value| *value < 3)
+                                .unwrap_or(1),
+                            "screen_display": self.user.setting("screen_display")
+                                .map_err(|error| error.to_string())?
+                                .and_then(|value| value.as_u64())
+                                .filter(|value| *value < 3)
+                                .unwrap_or(0),
                         }),
                     });
                 }
@@ -3123,6 +3141,24 @@ impl Backend {
                         .map_err(|error| error.to_string())?
                         .and_then(|value| value.as_u64())
                         .filter(|value| *value < 6)
+                        .map_or_else(|| Value::from(0), Value::from),
+                );
+                fields.insert(
+                    "play_render".into(),
+                    self.user
+                        .setting("play_render")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_u64())
+                        .filter(|value| *value < 3)
+                        .map_or_else(|| Value::from(1), Value::from),
+                );
+                fields.insert(
+                    "screen_display".into(),
+                    self.user
+                        .setting("screen_display")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_u64())
+                        .filter(|value| *value < 3)
                         .map_or_else(|| Value::from(0), Value::from),
                 );
                 fields.insert(
@@ -3534,6 +3570,20 @@ impl Backend {
                     .filter(|value| *value < 6)
                     .unwrap_or(0);
                 let play_scale_labels = ["默认", "16:9", "4:3", "填充", "原始", "裁剪"];
+                let play_render = self
+                    .user
+                    .setting("play_render")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_u64())
+                    .filter(|value| *value < 3)
+                    .unwrap_or(1);
+                let screen_display = self
+                    .user
+                    .setting("screen_display")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_u64())
+                    .filter(|value| *value < 3)
+                    .unwrap_or(0);
                 let play_type = self
                     .user
                     .setting("play_type")
@@ -3854,6 +3904,30 @@ impl Backend {
                             ui::Action::Setting {
                                 key: "play_scale".into(),
                                 value: Value::from((play_scale + 1) % 6),
+                            },
+                        ),
+                        item(
+                            "播放渲染",
+                            match play_render {
+                                0 => "兼容渲染",
+                                2 => "低延迟渲染",
+                                _ => "硬件渲染",
+                            },
+                            ui::Action::Setting {
+                                key: "play_render".into(),
+                                value: Value::from((play_render + 1) % 3),
+                            },
+                        ),
+                        item(
+                            "屏幕显示",
+                            match screen_display {
+                                1 => "全屏",
+                                2 => "沉浸式",
+                                _ => "跟随系统",
+                            },
+                            ui::Action::Setting {
+                                key: "screen_display".into(),
+                                value: Value::from((screen_display + 1) % 3),
                             },
                         ),
                         item(

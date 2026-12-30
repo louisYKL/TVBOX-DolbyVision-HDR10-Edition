@@ -1641,6 +1641,11 @@ impl ActivityState {
                     .into(),
                 speed_label: "x1".into(),
                 aspect_label: aspect_label.into(),
+                screen_display: result
+                    .get("screen_display")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+                    != 0,
                 ..Default::default()
             });
         }
@@ -2471,11 +2476,21 @@ impl ActivityState {
                 self.ui.return_home();
                 self.request(runtime::Command::Home { source });
             }
-            Action::Category { source, id, page } => {
+            Action::Category {
+                source,
+                id,
+                page,
+                filters,
+            } => {
                 if self.ui.page() != &Page::Home {
                     self.ui.open(Page::Catalog, "影视目录", Vec::new());
                 }
-                self.request(runtime::Command::Catalog { source, id, page });
+                self.request(runtime::Command::Catalog {
+                    source,
+                    id,
+                    page,
+                    filters,
+                });
             }
             Action::Detail { source, id } => {
                 self.ui.open(Page::Detail, "播放列表", Vec::new());

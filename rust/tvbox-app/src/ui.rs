@@ -136,6 +136,9 @@ pub enum Action {
         source: String,
         id: String,
         page: u32,
+        /// Provider supplied category filter values. This is kept with the
+        /// navigation action so paging does not silently discard selections.
+        filters: Value,
     },
     Detail {
         source: String,
@@ -229,9 +232,16 @@ impl Action {
                 .capacity()
                 .saturating_add(username.capacity())
                 .saturating_add(password.capacity()),
-            Self::Category { source, id, .. } | Self::Detail { source, id } => {
-                source.capacity().saturating_add(id.capacity())
-            }
+            Self::Category {
+                source,
+                id,
+                filters,
+                ..
+            } => source
+                .capacity()
+                .saturating_add(id.capacity())
+                .saturating_add(crate::footprint::json(filters)),
+            Self::Detail { source, id } => source.capacity().saturating_add(id.capacity()),
             Self::Play {
                 source,
                 flag,
@@ -2759,20 +2769,44 @@ fn search_items() -> Vec<Item> {
             .chars()
             .map(|c| item(c.to_string(), CardStyle::KeyCap, Action::Type(c))),
     );
+    // The legacy search screen always had a local fallback word panel. Keep
+    // it deterministic and offline so the keyboard remains useful when the
+    // optional remote hot word endpoint is unavailable.
+    for word in [
+        "家业",
+        "主角",
+        "低智商犯罪",
+        "苏超",
+        "书卷一梦",
+        "美人余",
+        "藏海传",
+        "长安的荔枝",
+        "庆余年",
+        "凡人修仙传",
+    ] {
+        entries.push(item(
+            word,
+            CardStyle::SearchWord,
+            Action::Search(word.into()),
+        ));
+    }
     entries
 }
 pub fn search_history_items(values: &[String]) -> Vec<Item> {
-    values
-        .iter()
-        .take(8)
-        .filter(|value| !value.is_empty())
-        .map(|value| {
-            item(
-                value.clone(),
-                CardStyle::SearchWord,
-                Action::Search(value.clone()),
-            )
-        })
+    let mut entries = Vec::with_capacity(values.len().min(8));
+    for value in values {
+        let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        if value.is_empty() || entries.iter().any(|entry: &String| entry == &value) {
+            continue;
+        }
+        entries.push(value);
+        if entries.len() == 8 {
+            break;
+        }
+    }
+    entries
+        .into_iter()
+        .map(|value| item(value.clone(), CardStyle::SearchWord, Action::Search(value)))
         .collect()
 }
 fn text(value: &Value, key: &str) -> String {
@@ -2788,6 +2822,31 @@ fn label(value: &Value, key: &str) -> String {
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 8192
+}
+/// Keep provider filter state bounded and JSON shaped. Providers sometimes
+/// return filter metadata beside a category entry. Carrying the object in the
+/// action preserves it for the subsequent category request without retaining
+/// arbitrary arrays or oversized payloads.
+fn bounded_filters(value: Option<&Value>) -> Value {
+    let Some(Value::Object(fields)) = value else {
+        return Value::Object(serde_json::Map::new());
+    };
+    if fields.len() > 64 {
+        return Value::Object(serde_json::Map::new());
+    }
+    let mut bounded = serde_json::Map::new();
+    for (key, value) in fields {
+        if key.len() > 128 || crate::footprint::json(value) > 16 * 1024 {
+            continue;
+        }
+        bounded.insert(key.clone(), value.clone());
+    }
+    let filters = Value::Object(bounded);
+    if crate::footprint::json(&filters) > 64 * 1024 {
+        Value::Object(serde_json::Map::new())
+    } else {
+        filters
+    }
 }
 fn display(value: &str) -> String {
     value.chars().take(256).collect()
@@ -2874,6 +2933,7 @@ pub fn category_items(source: &str, document: &Value) -> Vec<Item> {
                             source: source.into(),
                             id: text(category, "type_id"),
                             page: 1,
+                            filters: bounded_filters(category.get("filters")),
                         },
                     );
                     entry.card.enabled = valid_id(&text(category, "type_id"));
@@ -3325,6 +3385,20 @@ mod tests {
         ui.back();
         ui.erase_text();
         assert!(matches!(ui.commit_text(), Some(Action::Search(s)) if s == "原文"));
+    }
+    #[test]
+    fn search_history_items_are_bounded_deduplicated_and_trimmed() {
+        let values = vec![
+            "  第一   部  ".into(),
+            "第一 部".into(),
+            "".into(),
+            "第二部".into(),
+        ];
+        let items = search_history_items(&values);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].card.title, "第一 部");
+        assert_eq!(items[1].card.title, "第二部");
+        assert!(matches!(&items[0].action, Action::Search(value) if value == "第一 部"));
     }
     #[test]
     fn remote_and_touch_select_the_same_physical_target_at_4k() {
