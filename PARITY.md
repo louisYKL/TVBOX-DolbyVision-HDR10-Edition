@@ -23,19 +23,19 @@
 | 首页 `HomeActivity` / `UserFragment` | 来源入口、“我的”/分类栏、历史/直播/搜索/推送/收藏/本地/设置七个动作 | 日期、筛选、样式/多行/推荐模式、默认入口、原焦点/滚动/资源 |
 | 分类 `GridFragment` | 分类数据与海报目录基础 | 筛选项、翻页/预取/状态、原样式与布局、长列表行为 |
 | 来源选择 | 来源列表与当前来源保存/启动恢复 | 原 filterable 与排除规则、来源弹窗样式和焦点 |
-| 详情 `DetailActivity` | 元数据、简介、海报、四个动作、分线路/正倒序/分组/选集、真正收藏切换 | 内嵌预览、历史线路/集数/反序/播放器配置恢复，全部按钮/快捷搜索语义、原布局 |
+| 详情 `DetailActivity` | 元数据、简介、海报、四个动作、分线路/正倒序/分组/选集、真正收藏切换；开启预览时自动播放首个可用选集并保留详情 UI，切换选集继续在嵌入预览中播放 | 历史线路/集数/反序/播放器配置恢复，全部按钮/快捷搜索语义、原布局，实际 Surface 截图和全屏切换对照 |
 | 搜索 `SearchActivity` / `FastSearchActivity` | 原六列字母数字键盘、输入与结果共存、指定来源 | 热词/历史列、checkbox 弹窗、快速搜索、原远程输入/IME、取消/排序/刷新 |
 | 历史 `HistoryActivity` | 源+ID 的 JSON 记录、位置、海报卡；30/50/100 保留设置与记录裁剪原子更新 | 旧 SQLite 记录、线路/集数/备注/播放器配置、删除/清空/恢复与原 UI |
 | 收藏 `CollectActivity` | 源+ID 独立存储、添加/取消 | 旧库导入、清空/编辑、完整布局/排序与跳转行为 |
-| 直播 `LivePlayActivity` | 组与所有频道 URL、上下频道/左右线路、抽屉；有界 XMLTV EPG 拉取和频道节目标题显示 | 密码、频道设置、定时 OSD/号码/数字输入、加载/重试/时移/快照、原控件、时间窗口选择 |
-| 播放 `PlayActivity` / `PlayFragment` | 原生会话、基本暂停/恢复/±30s/停止、0.5/1/1.5/2x 时钟控制、比例设置回显、HUD 真实位置/暂停/时长/分辨率/HDR | 解码器实际变速、上下集、比例实际 Surface 变换、音轨/字幕完整选择、跳头尾/配置、预览与全屏切换、手势/进度条、失败恢复、原 UI |
+| 直播 `LivePlayActivity` | 组与所有频道 URL、上下频道/左右线路、抽屉；有界 XMLTV EPG 拉取和频道节目标题显示；数字输入、频道反序和连接超时设置已接入 | 密码、频道设置、定时 OSD、加载/重试/时移/快照、原控件、时间窗口选择 |
+| 播放 `PlayActivity` / `PlayFragment` | 原生会话、基本暂停/恢复/±30s/停止、0.5/1/1.5/2x PCM 变速、比例设置回显、HUD 真实位置/暂停/时长/分辨率/HDR、上一集/下一集、详情嵌入预览 | 比例实际 Surface 变换、音轨/字幕完整选择、跳头尾/配置、全屏切换、手势/进度条、失败恢复、原 UI |
 | 字幕 | SRT/VTT/ASS/PGS/TTML/SCC/STL 解析与部分呈现、外挂 URL/偏移；WebDAV 原扩展名 picker、同名侧车优先顺序和读取失败仍播放视频有回归；picker 成功回执后才替换旧字幕 | 完整 ASS 标签/特效/排版、原选择弹窗和设置、格式/设备视觉与播放对照 |
 | 推送 `PushActivity` | 本地地址/访问码展示、原 `http://<address>/push.html` QR（有界 RGBA/四模块静区/共享纹理）、“推送剪贴板内容”首项读取与 UTF-16/控制字符/字节上限、`push_agent` 原生直连播放入口、兼容 `GET /push/<url>` 与 `b64:` 路由（访问码/Origin/URL 预算） | 原页面/安全兼容的设备视觉和权限验收 |
 | “本地” `WebDavBrowserActivity` | 原专用列表、返回/设置/刷新/路径/真实空状态；六行分页及焦点恢复；目录成功后才提交有界路径栈；视频扩展名筛选、同名字幕/picker；共享 Arc 列表与显式索引绑定；认证请求禁止重定向、目录/字幕错误脱敏；原视频图标、左对齐文件名和浏览器不透明底层；TTML/SCC/STL 有界解析接入现有字幕轨道；三字段原子保存 | 原尺寸/滚动/文件大小格式与完整设备交互；联合表单/字幕层实际显示和播放验收 |
 | 设置 `ModelSettingFragment` | 原子 JSON 设置、播放比例/预览/净化/快速搜索/多线路/调试/缓存清理、备份恢复和迁移入口 | 下表全部设置及对应真实消费者/弹窗；不是新增标签就完成 |
 | 订阅 `ApiDialog` / `ApiHistoryDialog` | 双输入联合弹窗、独立明确确认、远程同时填两份草稿；Enter/输入完成只结束编辑；历史选中标记/独立删除/六行分页、选中项保护、持久化回执及父表单草稿恢复有回归；直播历史选择只保存别名、不起播、不重排 | QR/权限；原接口非空字段最终对照；旧 scheme/local/clan/加密/缓存/回退、实际视觉与交互 |
 | 远程字段输入 | 原网页五字段表单与资源；五份独立内存草稿、UTF-16 64K 上限、实际 UI 填入回执，`saved:false`；访问码只存在浏览器内存 | 浏览器/设备实际交互、原 TV 确认流程；远程填入上限与手动持久化 URL/凭据限制分开验收，不把填入称为保存 |
-| 本地 HTTP 文件管理 | 原网页资源和安全文本节点/闭包文件行；已接入有界 root-relative 列表、目录优先排序、隐藏项排除、二进制读取、目录创建标记、文件/目录删除、multipart 上传、canonical containment 和 1 MiB 请求预算 | 外部存储权限/根目录与原设备路径、ZIP 安全解压/上传大文件分块、完整原页面/设备验收 |
+| 本地 HTTP 文件管理 | 原网页资源和安全文本节点/闭包文件行；已接入有界 root-relative 列表、目录优先排序、隐藏项排除、二进制读取、目录创建标记、文件/目录删除、multipart 上传、断点分块上传、canonical containment 和 1 MiB 请求预算 | 外部存储权限/根目录与原设备路径、ZIP 安全解压、完整原页面/设备验收 |
 | 备份/恢复 `BackupDialog` | Rust 设置、历史和收藏支持有界时间戳备份、恢复最近快照 | 原 BackupDialog 视觉/重启流程、Hawk/Hawk2/key 全量打包、设备恢复验收 |
 | 旧存储迁移 | Android 启动时通过系统 SQLite 读取 `vodRecord`/`vodCollect`，生成有界 JSON 并导入；旧 JSON/Hawk 导出字段映射已接入 | Hawk/Hawk2/key 加密值、playFlag/playIndex/playNote/playerCfg/reverseSort 全字段映射、跨版本真实数据库验收 |
 | JS/Python/JAR 源 | 引擎/宿主/池/代理基础有主机测试；JAR `Spider` 基类默认返回值已与原版一致 | 原内置资产/脚本/API、真实有授权 fixtures、缓存/取消/故障、完整源运行对照 |
@@ -58,7 +58,7 @@
 
 ## 验证记录与发布门槛
 
-- 主机：2026-12-30 21:54:07 的完整 workspace **427 项通过、0 失败**，其中 tvbox-app 205 项。新增有界文件 root-relative 列表/排序/隐藏项、二进制读取、目录创建标记、文件/目录删除、multipart 上传、canonical containment 和请求预算回归；此前有界 QR payload/像素/四模块静区/共享缓存、剪贴板文本 UTF-16 边界、Push QR/clipboard `push_agent`、兼容 `GET /push/<url>`/`b64:`、TTML/SCC/STL、WebDAV 及地址历史顺序检查仍通过。上一完整检查21:29:37为423项，21:13:15为420项。
+- 主机：2026-12-31 00:38 的完整 workspace **211 项 tvbox-app 测试和其余 workspace 测试均通过，0 失败**。本轮覆盖上下集、嵌入预览状态、数字直播频道、分块上传偏移和 PCM 变速代码的编译回归。ARM32/ARM64 Rust 检查也通过。日志位于 `E:\tools\toolscache\tvbox\rust-parity-host-20261231-003803-6a7f4f1e.log` 及同目录的 `rust-parity-armeabi-v7a-20261231-003651-0d2fe5d9.log`、`rust-parity-arm64-v8a-20261231-003651-0d2fe5d9.log`。
 - Android：同一轮 ARM32/ARM64 release Rust 检查通过，日志无编译警告。**尚不证明链接、安装或 GLSL/图片实际工作。** 原 shader 文本仍须由实际 OpenGL ES 驱动编译和显示验收。
 - 定向 JS 检查：原管理页面 script.js 的 Node 语法检查通过；不等于浏览器、上传/文件操作或设备交互验收。
 - 最新日志：`E:\tools\toolscache\tvbox\rust-parity-{host,armeabi-v7a,arm64-v8a}-20261230-215407-f21bbc01.log`。测试使用 E 盘现有缓存并离线锁定依赖；QR、clipboard、GET push 和文件管理核心均已在三目标检查中验证。
