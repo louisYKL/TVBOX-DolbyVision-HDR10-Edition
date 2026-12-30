@@ -1671,6 +1671,12 @@ impl Backend {
             .user
             .setting("search_sources")
             .map_err(|error| error.to_string())?;
+        let quick_search = self
+            .user
+            .setting("fast_search")
+            .map_err(|error| error.to_string())?
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
         let ids = subscription
             .sources()
             .filter(|source| source.searchable())
@@ -1740,7 +1746,7 @@ impl Backend {
                     .fetch(
                         ApiOperation::Search {
                             keyword: keyword.clone(),
-                            quick: false,
+                            quick: quick_search,
                         },
                         network_token(token),
                     )
@@ -1772,7 +1778,7 @@ impl Backend {
                                 .fetch(
                                     ApiOperation::Search {
                                         keyword: keyword_ref.clone(),
-                                        quick: false,
+                                        quick: quick_search,
                                     },
                                     network_token(token),
                                 )
@@ -1798,7 +1804,7 @@ impl Backend {
                         .fetch(
                             ApiOperation::Search {
                                 keyword: keyword_ref.clone(),
-                                quick: false,
+                                quick: quick_search,
                             },
                             network_token(token),
                         )
@@ -1859,7 +1865,7 @@ impl Backend {
                         }
                         let method = QuickJsMethod::Search {
                             key: keyword.clone(),
-                            quick: false,
+                            quick: quick_search,
                         };
                         match self.scripts.as_mut().unwrap() {
                             Scripts::Pool(pool) => match pool.call(id, method, token.clone()) {
@@ -1886,7 +1892,7 @@ impl Backend {
                                     &subscription,
                                     ApiOperation::Search {
                                         keyword: keyword.clone(),
-                                        quick: false,
+                                        quick: quick_search,
                                     },
                                     token,
                                 ),
@@ -1899,7 +1905,7 @@ impl Backend {
                             pool.generation(),
                             JarCall::Search {
                                 keyword: keyword.clone(),
-                                quick: false,
+                                quick: quick_search,
                                 page: None,
                             },
                         ) {
@@ -1914,7 +1920,7 @@ impl Backend {
                             &subscription,
                             ApiOperation::Search {
                                 keyword: keyword.clone(),
-                                quick: false,
+                                quick: quick_search,
                             },
                             token,
                         ),
