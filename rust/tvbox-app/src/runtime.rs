@@ -3389,6 +3389,7 @@ impl Backend {
                     .user
                     .setting("m3u8_pure")
                     .map_err(|error| error.to_string())?
+                    .or_else(|| self.user.setting("m3u8_purify").ok().flatten())
                     .and_then(|value| value.as_bool())
                     .unwrap_or(false);
                 if purify {
@@ -3985,6 +3986,7 @@ impl Backend {
                     .user
                     .setting("m3u8_pure")
                     .map_err(|error| error.to_string())?
+                    .or_else(|| self.user.setting("m3u8_purify").ok().flatten())
                     .and_then(|value| value.as_bool())
                     .unwrap_or(false);
                 let fast_search = self

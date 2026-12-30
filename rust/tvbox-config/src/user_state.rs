@@ -198,8 +198,11 @@ impl UserStateStore {
                 ("play_time_step", Value::from(30)),
                 ("downmix", Value::Bool(true)),
                 ("show_preview", Value::Bool(true)),
+                // Keep the Rust spelling while retaining the legacy Java
+                // preference name as an import alias below.  Fast search was
+                // enabled by default in the original TVBox client.
                 ("m3u8_pure", Value::Bool(false)),
-                ("fast_search", Value::Bool(false)),
+                ("fast_search", Value::Bool(true)),
                 ("multi_line", Value::Bool(false)),
                 ("play_scale", Value::from(0)),
                 ("play_render", Value::from(1)),
@@ -779,8 +782,12 @@ fn collect_legacy(
         ("LIVE_PLAY_TYPE", "live_play_type"),
         ("LIVE_GROUP_INDEX", "live_group_index"),
         ("M3U8_PURE", "m3u8_pure"),
+        ("M3U8_PURIFY", "m3u8_pure"),
+        ("m3u8_purify", "m3u8_pure"),
         ("SEARCH_VIEW", "search_view"),
         ("FAST_SEARCH", "fast_search"),
+        ("FAST_SEARCH_MODE", "fast_search"),
+        ("fast_search_mode", "fast_search"),
         ("MULTI_LINE", "multi_line"),
         ("WALLPAPER", "wallpaper"),
         ("DEBUG", "debug"),

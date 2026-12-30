@@ -70,7 +70,9 @@ impl DeviceTopology {
         ) = if is_64bit {
             // Network requests are I/O bound. Keep a small bounded fanout so a
             // high core count does not create dozens of 512 KiB stacks for one search.
-            let cpu = usable.min(MAX_SUPPORTED_THREADS);
+            // Cap native workers to avoid retaining one large stack per logical
+            // core on high-end hosts while still saturating common TV SoCs.
+            let cpu = usable.min(16);
             let net = (logical_cores.saturating_mul(2)).clamp(2, 16);
             // Script engines retain their memory/process ceilings even on a
             // 128-core device; native parsing/crypto work scales in the CPU pool.
@@ -134,7 +136,7 @@ mod tests {
 
         let many = DeviceTopology::for_arch(128, true);
         assert_eq!(many.logical_cores, 128);
-        assert_eq!(many.cpu_workers, 127);
+        assert_eq!(many.cpu_workers, 16);
         assert_eq!(many.compat_workers, 3);
         assert_eq!(many.network_workers, 16);
         assert_eq!(many.quickjs_workers, 3);
@@ -155,7 +157,7 @@ mod tests {
                 assert!(limits.quickjs_workers <= 3);
                 assert!(limits.python_workers <= crate::MAX_PYTHON_WORKERS);
                 assert!(limits.worker_count <= 3);
-                assert!(topology.cpu_workers < topology.logical_cores);
+                assert!(topology.cpu_workers <= 16);
                 assert!(topology.network_workers <= MAX_SUPPORTED_THREADS);
             }
         }
