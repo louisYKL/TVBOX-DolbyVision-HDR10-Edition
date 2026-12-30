@@ -16,6 +16,7 @@ use tvbox_media::hdr::HdrDecision;
 pub enum TrackKind {
     Video,
     Audio,
+    Subtitle,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackSelection {
@@ -185,6 +186,12 @@ pub struct TrackInfo {
 }
 #[derive(Clone, Debug)]
 pub enum SessionEvent {
+    /// All container tracks discovered before decoder selection. Subtitle
+    /// tracks are surfaced here so the UI can offer the embedded subtitle
+    /// picker even though their rendering remains owned by tvbox-subtitle.
+    EmbeddedTracks {
+        tracks: Vec<TrackInfo>,
+    },
     Prepared {
         video: Option<TrackInfo>,
         audio: Option<TrackInfo>,
@@ -1263,7 +1270,9 @@ pub mod android {
         let kind = match track.kind {
             ffmpeg::TrackKind::Video => TrackKind::Video,
             ffmpeg::TrackKind::Audio => TrackKind::Audio,
-            _ => return Err(SessionError::NoTracks),
+            ffmpeg::TrackKind::Subtitle | ffmpeg::TrackKind::Other => {
+                return Err(SessionError::NoTracks)
+            }
         };
         let base_mime = track.mime.ok_or_else(|| {
             SessionError::Extractor(format!("unsupported FFmpeg codec {}", track.codec_id))
@@ -1435,6 +1444,7 @@ pub mod android {
                 let matches = match kind {
                     TrackKind::Video => track.kind == ffmpeg::TrackKind::Video,
                     TrackKind::Audio => track.kind == ffmpeg::TrackKind::Audio,
+                    TrackKind::Subtitle => track.kind == ffmpeg::TrackKind::Subtitle,
                 };
                 if !matches {
                     if matches!(choice, TrackSelection::Index(_)) {
@@ -1461,6 +1471,9 @@ pub mod android {
 
         if choice == TrackSelection::Disabled {
             return Ok(None);
+        }
+        if kind == TrackKind::Subtitle {
+            return Err(SessionError::InvalidTrack { kind, index: 0 });
         }
         let prefix = if kind == TrackKind::Video {
             "video/"
@@ -1525,6 +1538,29 @@ pub mod android {
     ) -> Result<(), SessionError> {
         if shared.should_stop() {
             return Err(SessionError::InvalidState);
+        }
+        if let DemuxBackend::Ffmpeg(demux) = &extractor {
+            let tracks = demux
+                .tracks()
+                .iter()
+                .filter_map(|track| {
+                    let kind = match track.kind {
+                        ffmpeg::TrackKind::Video => TrackKind::Video,
+                        ffmpeg::TrackKind::Audio => TrackKind::Audio,
+                        ffmpeg::TrackKind::Subtitle => TrackKind::Subtitle,
+                        ffmpeg::TrackKind::Other => return None,
+                    };
+                    Some(TrackInfo {
+                        index: track.index,
+                        kind,
+                        mime: track.mime.unwrap_or("application/octet-stream").into(),
+                        duration_us: demux.duration_us(),
+                        width: u32::try_from(track.width).ok().filter(|v| *v > 0),
+                        height: u32::try_from(track.height).ok().filter(|v| *v > 0),
+                    })
+                })
+                .collect();
+            shared.event(SessionEvent::EmbeddedTracks { tracks });
         }
         let video = select(&mut extractor, config.video, TrackKind::Video)?;
         let audio = select(&mut extractor, config.audio, TrackKind::Audio)?;
