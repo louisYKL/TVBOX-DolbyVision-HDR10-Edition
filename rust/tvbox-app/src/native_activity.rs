@@ -2400,6 +2400,9 @@ impl ActivityState {
                 self.ui.live_group(index);
                 self.request(runtime::Command::LiveGroupIndex(index));
             }
+            Action::LiveSetting { key, value } => {
+                self.request(runtime::Command::LiveSetting { key, value });
+            }
             Action::LiveChannel { channel, number } => {
                 if channel
                     .password
@@ -2490,13 +2493,6 @@ impl ActivityState {
                 if let Some(action) = self.ui.delete_address_history(index) {
                     self.dispatch(action);
                 }
-            }
-            // Live settings are persisted through the same bounded, atomic
-            // setting path as the general settings page.  Keeping this arm
-            // explicit also makes the Android-only dispatch exhaustive when
-            // live controls are enabled by the UI.
-            Action::LiveSetting { key, value } => {
-                self.request(runtime::Command::Setting { key, value });
             }
             Action::ApplyLiveHistory(value) => {
                 self.request(runtime::Command::ApplyLiveHistory(value))
@@ -3831,12 +3827,17 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
     // try both documented forms and fall back to the private directory when
     // external storage is unavailable or read-only.
     let mut file_root_set = false;
-    for raw in [activity_ref.external_data_path, activity_ref.internal_data_path] {
+    for raw in [
+        activity_ref.external_data_path,
+        activity_ref.internal_data_path,
+    ] {
         if raw.is_null() {
             continue;
         }
         let base = std::path::PathBuf::from(
-            unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned(),
+            unsafe { CStr::from_ptr(raw) }
+                .to_string_lossy()
+                .into_owned(),
         );
         for candidate in [base.clone(), base.join("files")] {
             if management.set_file_root(candidate) {

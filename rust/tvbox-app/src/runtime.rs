@@ -50,6 +50,10 @@ pub enum Command {
     },
     Live,
     LiveGroupIndex(usize),
+    LiveSetting {
+        key: String,
+        value: Value,
+    },
     LiveUrl(String),
     Sources,
     Home {
@@ -209,6 +213,9 @@ impl Command {
             }
             Self::ApplyLiveHistory(value) => value.capacity(),
             Self::LiveGroupIndex(_) => 0,
+            Self::LiveSetting { key, value } => {
+                key.capacity().saturating_add(crate::footprint::json(value))
+            }
             Self::RemoveAddressHistory {
                 value, protected, ..
             } => value.capacity().saturating_add(protected.capacity()),
@@ -242,9 +249,11 @@ impl Command {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LiveOptions {
     pub cross_group: bool,
+    pub channel_reverse: bool,
     pub group_index: usize,
     pub show_time: bool,
     pub show_net_speed: bool,
+    pub connect_timeout: u64,
     pub player_type: u64,
 }
 #[derive(Clone)]
@@ -2476,6 +2485,50 @@ impl Backend {
                     message: "直播分组已保存".into(),
                 });
             }
+            Command::LiveSetting { key, value } => {
+                match key.as_str() {
+                    "live_channel_reverse"
+                    | "live_cross_group"
+                    | "live_show_time"
+                    | "live_show_net_speed" => {
+                        if !value.is_boolean() {
+                            return Err("直播布尔设置无效".into());
+                        }
+                    }
+                    "live_connect_timeout" => {
+                        if value
+                            .as_u64()
+                            .filter(|seconds| (1..=120).contains(seconds))
+                            .is_none()
+                        {
+                            return Err("直播连接超时应为 1 到 120 秒".into());
+                        }
+                    }
+                    "live_play_type" => {
+                        if value
+                            .as_u64()
+                            .filter(|kind| matches!(kind, 0 | 10 | 11 | 12 | 13))
+                            .is_none()
+                        {
+                            return Err("直播播放器类型无效".into());
+                        }
+                    }
+                    _ => return Err("直播设置项无效".into()),
+                }
+                self.user
+                    .set_setting(&key, value)
+                    .map_err(|error| error.to_string())?;
+                let mut event = self.run(generation, Command::Live, token)?;
+                if let Event::Items { message, .. } = &mut event {
+                    let notice = "直播设置已保存";
+                    *message = if message.is_empty() {
+                        notice.into()
+                    } else {
+                        format!("{notice}\n{message}")
+                    };
+                }
+                return Ok(event);
+            }
             Command::AddressHistory { kind } => {
                 let config = self.address_history(kind)?;
                 if token.is_cancelled() {
@@ -4564,6 +4617,12 @@ impl Backend {
                         .map_err(|error| error.to_string())?
                         .and_then(|value| value.as_bool())
                         .unwrap_or(false),
+                    channel_reverse: self
+                        .user
+                        .setting("live_channel_reverse")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false),
                     group_index: self
                         .user
                         .setting("live_group_index")
@@ -4583,6 +4642,13 @@ impl Backend {
                         .map_err(|error| error.to_string())?
                         .and_then(|value| value.as_bool())
                         .unwrap_or(false),
+                    connect_timeout: self
+                        .user
+                        .setting("live_connect_timeout")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_u64())
+                        .filter(|value| (1..=120).contains(value))
+                        .unwrap_or(10),
                     player_type: self
                         .user
                         .setting("live_play_type")

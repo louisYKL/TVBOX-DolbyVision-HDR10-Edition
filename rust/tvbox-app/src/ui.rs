@@ -1788,8 +1788,11 @@ impl UiController {
             snapshot_visible: false,
             drawer_visible: true,
             cross_group: false,
+            channel_reverse: false,
             show_time: true,
             show_net_speed: false,
+            connect_timeout: 10,
+            player_type: 0,
             clock_text: String::new(),
             network_speed_text: String::new(),
         };
@@ -1799,36 +1802,118 @@ impl UiController {
     }
     fn rebuild_live(&mut self) {
         self.clear_press();
-        let Some(all) = &self.current.live else {
+        let Some(all) = self.current.live.clone() else {
             return;
         };
-        let SceneKind::Live {
-            groups,
-            active_group,
-            current_channel,
-            ..
-        } = &self.current.kind
-        else {
-            return;
+        let (groups, active_group, has_current_channel) = match &self.current.kind {
+            SceneKind::Live {
+                groups,
+                active_group,
+                current_channel,
+                ..
+            } => (groups.clone(), *active_group, !current_channel.is_empty()),
+            _ => return,
         };
         let mut entries: Vec<_> = groups
             .iter()
             .enumerate()
             .map(|(n, g)| {
                 let mut entry = item(display(g), CardStyle::LiveGroup, Action::LiveGroup(n));
-                if n == *active_group {
+                if n == active_group {
                     entry.card.badge = Some("当前分组".into());
                 }
                 entry
             })
             .collect();
-        entries.extend(all.iter().filter(|i| matches!(&i.action, Action::LiveChannel { channel, .. } if groups.get(*active_group) == Some(&channel.group))).cloned());
+        entries.extend(all.iter().filter(|i| matches!(&i.action, Action::LiveChannel { channel, .. } if groups.get(active_group) == Some(&channel.group))).cloned());
         self.current.items = entries.into();
         self.current.columns = 1;
         self.current.focus = groups.len().min(self.current.items.len().saturating_sub(1));
-        if !current_channel.is_empty() {
+        self.append_live_settings();
+        if has_current_channel {
             self.append_live_player_controls();
         }
+    }
+    fn append_live_settings(&mut self) {
+        let SceneKind::Live {
+            channel_reverse,
+            cross_group,
+            show_time,
+            show_net_speed,
+            connect_timeout,
+            player_type,
+            ..
+        } = &self.current.kind
+        else {
+            return;
+        };
+        let mut items: Vec<_> = self.current.items.iter().cloned().collect();
+        for (title, subtitle, key, value) in [
+            (
+                "直播频道反序",
+                if *channel_reverse { "开启" } else { "关闭" },
+                "live_channel_reverse",
+                Value::Bool(!*channel_reverse),
+            ),
+            (
+                "直播跨组换台",
+                if *cross_group { "开启" } else { "关闭" },
+                "live_cross_group",
+                Value::Bool(!*cross_group),
+            ),
+            (
+                "直播显示时间",
+                if *show_time { "开启" } else { "关闭" },
+                "live_show_time",
+                Value::Bool(!*show_time),
+            ),
+            (
+                "直播显示网速",
+                if *show_net_speed { "开启" } else { "关闭" },
+                "live_show_net_speed",
+                Value::Bool(!*show_net_speed),
+            ),
+        ] {
+            items.push(Item {
+                card: UiCard::glass(title, subtitle).styled(CardStyle::PlayerControl),
+                action: Action::LiveSetting {
+                    key: key.into(),
+                    value,
+                },
+            });
+        }
+        let next_timeout = if *connect_timeout >= 30 {
+            5
+        } else if *connect_timeout >= 20 {
+            30
+        } else if *connect_timeout >= 10 {
+            20
+        } else {
+            10
+        };
+        items.push(Item {
+            card: UiCard::glass("直播连接超时", format!("{connect_timeout} 秒"))
+                .styled(CardStyle::PlayerControl),
+            action: Action::LiveSetting {
+                key: "live_connect_timeout".into(),
+                value: Value::from(next_timeout),
+            },
+        });
+        let (label, next) = match *player_type {
+            10 => ("MX 播放器", 11),
+            11 => ("Reex 播放器", 12),
+            12 => ("Just Player", 13),
+            13 => ("附近 TVBox", 0),
+            _ => ("内置 Rust 播放器", 10),
+        };
+        items.push(Item {
+            card: UiCard::glass("直播播放器", label).styled(CardStyle::PlayerControl),
+            action: Action::LiveSetting {
+                key: "live_play_type".into(),
+                value: Value::from(next),
+            },
+        });
+        self.current.items = items.into();
     }
     pub fn live_group(&mut self, index: usize) {
         let SceneKind::Live {
@@ -1939,15 +2024,21 @@ impl UiController {
             groups,
             active_group,
             cross_group,
+            channel_reverse,
             show_time,
             show_net_speed,
+            connect_timeout,
+            player_type,
             ..
         } = &mut self.current.kind
         {
             *active_group = options.group_index.min(groups.len().saturating_sub(1));
             *cross_group = options.cross_group;
+            *channel_reverse = options.channel_reverse;
             *show_time = options.show_time;
             *show_net_speed = options.show_net_speed;
+            *connect_timeout = options.connect_timeout;
+            *player_type = options.player_type;
         }
         self.rebuild_live();
     }
@@ -3200,7 +3291,10 @@ pub fn category_filter_items(
 ) -> Vec<Item> {
     let selected = bounded_filters(Some(selected));
     let mut result = Vec::new();
-    if selected.as_object().is_some_and(|fields| !fields.is_empty()) {
+    if selected
+        .as_object()
+        .is_some_and(|fields| !fields.is_empty())
+    {
         result.push(item(
             "清除筛选",
             CardStyle::SettingCategory,
@@ -3845,7 +3939,10 @@ mod tests {
             &serde_json::json!({"filters": {"area": [{"name": "日本", "value": "日本"}]}}),
             &serde_json::json!({"area": "日本"}),
         );
-        assert_eq!(items.first().map(|item| item.card.title.as_str()), Some("清除筛选"));
+        assert_eq!(
+            items.first().map(|item| item.card.title.as_str()),
+            Some("清除筛选")
+        );
         let Action::Category { filters, .. } = &items[0].action else {
             panic!("clear action missing");
         };
