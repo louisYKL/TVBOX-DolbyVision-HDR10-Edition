@@ -66,7 +66,7 @@ try {
     Write-Host "Final artifacts $artifactRoot"
 
     $logPath = Join-Path $artifactRoot 'build.log'
-    "TVBox 0.3.17 pure-Rust build $($context.RunId)" | Set-Content -LiteralPath $logPath -Encoding UTF8
+    "TVBox 0.3.18 pure-Rust build $($context.RunId)" | Set-Content -LiteralPath $logPath -Encoding UTF8
 
     & $cargo fmt --all --manifest-path $manifestPath -- --check 2>&1 |
         Tee-Object -FilePath $logPath -Append
@@ -163,7 +163,7 @@ try {
 
         $unsignedApk = Join-Path $context.RunRoot "$abi-unsigned.apk"
         $alignedApk = Join-Path $context.RunRoot "$abi-aligned.apk"
-        $finalApk = Join-Path $artifactRoot "TVBox_v0.3.17_$($spec.Variant).apk"
+        $finalApk = Join-Path $artifactRoot "TVBox_v0.3.18_$($spec.Variant).apk"
         Copy-Item -LiteralPath $baseApk -Destination $unsignedApk -Force
 
         $zip = [IO.Compression.ZipFile]::Open($unsignedApk, [IO.Compression.ZipArchiveMode]::Update)
