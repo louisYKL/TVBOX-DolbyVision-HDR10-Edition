@@ -182,6 +182,10 @@ impl QuickJsHost for NetworkStorageHost {
         canonical_url: &str,
     ) -> Result<String, QuickJsHostError> {
         context.check()?;
+        if let Some(module) = tvbox_compat::resources::bundled_js_module(canonical_url) {
+            context.check()?;
+            return Ok(module.to_owned());
+        }
         let observed = context.clone();
         let cancellation =
             tvbox_network::CancellationToken::with_observer(move || observed.check().is_err());

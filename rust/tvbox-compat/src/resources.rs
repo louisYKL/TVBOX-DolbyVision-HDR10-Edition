@@ -10,6 +10,35 @@ use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+/// JavaScript helper modules shipped by the legacy TVBox client.
+///
+/// A large number of existing sources import these modules with a relative
+/// `lib/...` path.  Keeping them in the Rust compatibility crate lets the
+/// QuickJS loader resolve those imports without a Java asset manager or an
+/// unbounded filesystem search.  The caller still applies the normal source
+/// and memory quotas before evaluating the returned text.
+pub fn bundled_js_module(canonical_url: &str) -> Option<&'static str> {
+    let path = canonical_url
+        .split('?')
+        .next()
+        .unwrap_or(canonical_url)
+        .split('#')
+        .next()
+        .unwrap_or(canonical_url);
+    let name = path.rsplit('/').next()?;
+    match name {
+        "cat.js" => Some(include_str!("../assets/js/lib/cat.js")),
+        "cheerio.min.js" => Some(include_str!("../assets/js/lib/cheerio.min.js")),
+        "crypto-js.js" => Some(include_str!("../assets/js/lib/crypto-js.js")),
+        "gbk.js" => Some(include_str!("../assets/js/lib/gbk.js")),
+        "net.js" => Some(include_str!("../assets/js/lib/net.js")),
+        "similarity.js" => Some(include_str!("../assets/js/lib/similarity.js")),
+        "utils.js" => Some(include_str!("../assets/js/lib/utils.js")),
+        "模板.js" => Some(include_str!("../assets/js/lib/模板.js")),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmissionError {
     Cancelled,
@@ -197,6 +226,20 @@ impl Drop for BytePermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_legacy_javascript_modules_are_resolved_by_basename() {
+        assert!(
+            bundled_js_module("https://source.invalid/lib/cat.js?cache=1")
+                .is_some_and(|text| !text.is_empty())
+        );
+        assert!(
+            bundled_js_module("https://source.invalid/lib/crypto-js.js#v1")
+                .is_some_and(|text| !text.is_empty())
+        );
+        assert!(bundled_js_module("https://source.invalid/other.js").is_none());
+    }
+
     #[test]
     fn nested_host_permits_release_only_after_last_guard() {
         let governor = CpuGovernor::new(1);

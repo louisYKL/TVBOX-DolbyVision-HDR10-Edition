@@ -390,4 +390,3 @@ mod tests {
         assert_eq!(dropped.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
     }
 }
-
