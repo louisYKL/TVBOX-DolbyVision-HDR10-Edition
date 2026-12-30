@@ -60,10 +60,10 @@
 
 ## 验证记录与发布门槛
 
-- 主机：2026-12-31 03:55 的完整 workspace 测试套件全部通过，0 失败，其中 tvbox-app 217 项。最新一轮覆盖下混设置消费者、历史/收藏长按删除、直播多档时移窗口、频道切换遮罩、播放器 HUD 状态、首页时间、分类筛选动作、filterable/已知崩溃源来源规则和双 ABI 条件编译。日志位于 `E:\tools\toolscache\tvbox\rust-parity-host-20261231-035525-07592f6d.log`，ARM32/ARM64 日志位于同目录的 `rust-parity-armeabi-v7a-20261231-035525-07592f6d.log` 和 `rust-parity-arm64-v8a-20261231-035525-07592f6d.log`。
+- 主机：2026-12-31 04:27 的完整 workspace 测试套件全部通过，0 失败，其中 tvbox-app 217 项。最新一轮覆盖播放历史线路/选集/音轨/字幕轨恢复、搜索历史和远程热词回退、下混设置消费者、历史/收藏长按删除、直播多档时移窗口、频道切换遮罩、播放器 HUD 状态、首页时间、分类筛选动作、filterable/已知崩溃源来源规则和双 ABI 条件编译。日志位于 `E:\tools\toolscache\tvbox\rust-parity-host-20261231-042749-c87f908e.log`，ARM32/ARM64 日志位于同目录的 `rust-parity-armeabi-v7a-20261231-042749-c87f908e.log` 和 `rust-parity-arm64-v8a-20261231-042749-c87f908e.log`。
 - Android：同一轮 ARM32/ARM64 release Rust 检查通过，日志无编译警告。**尚不证明链接、安装或 GLSL/图片实际工作。** 原 shader 文本仍须由实际 OpenGL ES 驱动编译和显示验收。
 - 定向 JS 检查：原管理页面 script.js 的 Node 语法检查通过；不等于浏览器、上传/文件操作或设备交互验收。
-- 最新日志：`E:\tools\toolscache\tvbox\rust-parity-{host,armeabi-v7a,arm64-v8a}-20261230-215407-f21bbc01.log`。测试使用 E 盘现有缓存并离线锁定依赖；QR、clipboard、GET push 和文件管理核心均已在三目标检查中验证。
+- 测试使用 E 盘现有缓存并离线锁定依赖；QR、clipboard、GET push 和文件管理核心均已在三目标检查中验证。
 - 当前工作树已提升到 0.3.17 版本号，但尚未生成可发布 APK。打包/ELF/签名通过不等于旧版一致性。
 - 实际原版/Rust 截图、启动导航、播放、迁移/备份、HDR/性能：未完成验收。
 
