@@ -2081,7 +2081,7 @@ impl Backend {
         let mut source = None;
         let page;
         let title;
-        let items;
+        let mut items;
         let mut message = String::new();
         match command {
             Command::AddressHistory { kind } => {

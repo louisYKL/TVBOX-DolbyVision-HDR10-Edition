@@ -2244,6 +2244,8 @@ pub mod android {
         let mut pcm: Option<DecodedPcm> = None;
         let mut audio: Option<NativeAudio> = None;
         let mut stereo = vec![0_i16; PCM_CHUNK_FRAMES * 2];
+        // Reuse a bounded scratch buffer when applying playback speed to PCM.
+        let mut scaled_stereo = vec![0_i16; PCM_CHUNK_FRAMES * 8];
         let mut normalized = vec![0_u8; PCM_CHUNK_FRAMES * 8 * 4];
         let mut reconfiguration: Option<Selected> = None;
         let mut discard_pts = VecDeque::with_capacity(128);
@@ -2569,10 +2571,23 @@ pub mod android {
                                     ) {
                                         return Err(SessionError::InvalidPcm);
                                     }
+                                    let speed = c.clock.speed_milli.clamp(250, 4000);
+                                    let scaled_count = ((count as u64 * 1000)
+                                        .saturating_add(speed as u64 - 1)
+                                        / speed as u64)
+                                        .clamp(1, (PCM_CHUNK_FRAMES * 4) as u64)
+                                        as usize;
+                                    for output in 0..scaled_count {
+                                        let source = ((output as u64 * speed as u64) / 1000)
+                                            .min(count.saturating_sub(1) as u64)
+                                            as usize;
+                                        scaled_stereo[output * 2] = stereo[source * 2];
+                                        scaled_stereo[output * 2 + 1] = stereo[source * 2 + 1];
+                                    }
                                     let mut written = 0;
                                     let mut progress_us =
                                         shared.snapshot().clock.position(Instant::now());
-                                    while written < count && shared.current(generation) {
+                                    while written < scaled_count && shared.current(generation) {
                                         if !await_presentation(shared, generation, pts, &mut audio)?
                                         {
                                             break;
@@ -2587,7 +2602,10 @@ pub mod android {
                                         let n = audio
                                             .as_mut()
                                             .unwrap()
-                                            .write_i16(&stereo[written * 2..count * 2], 0)
+                                            .write_i16(
+                                                &scaled_stereo[written * 2..scaled_count * 2],
+                                                0,
+                                            )
                                             .map_err(SessionError::Audio)?;
                                         let position_us = live.clock.position(Instant::now());
                                         drop(live);
