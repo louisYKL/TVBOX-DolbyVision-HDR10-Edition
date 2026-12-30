@@ -6,6 +6,7 @@
 - 以 `c78a174` 的旧应用为对照，恢复首页七个入口、详情分线路/选集、搜索键盘与直播分组多线路；其他功能仍在迁移。
 - 增加页面角色和共享绘制/输入几何、有界海报缓存与 Android API 29 BitmapFactory 图片路径、焦点动画和真实播放 HUD 状态。
 - 修复详情页超过分页限制的收藏查询与收藏按钮无法取消的问题。
+- 恢复 `Spider` 基类的原版默认 ABI 语义。未覆盖的方法返回空字符串、`false` 或 `null`，不再错误抛出 `UnsupportedOperationException`。XMLTV 现在按当前时间窗口选择节目，旧 Hawk/Hawk2 偏好也会进入迁移导出。
 - 本轮完整 workspace 259 项测试通过，0 失败；ARM32/ARM64 Rust 检查通过。不等于新 APK、着色器、真机视觉/播放验收通过。
 - 详细剩余工作见 [一致性清单](PARITY.md) 和 [迁移状态](rust/MIGRATION.md)。
 
