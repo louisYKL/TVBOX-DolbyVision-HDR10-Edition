@@ -345,7 +345,7 @@ mod android {
     };
     use std::thread::{self, ThreadId};
     use tvbox_subtitle::{
-        ass::{Layout as AssLayout, Margins, StyledRun, TextStyle},
+        ass::{AssEffects, ClipRect, Layout as AssLayout, Margins, StyledRun, TextStyle},
         StringArena,
     };
 
@@ -877,6 +877,91 @@ mod android {
         video: Rect,
         scaled_border: bool,
         plain: bool,
+        opacity: f32,
+        offset: [f32; 2],
+        clip: Option<Rect>,
+        karaoke_progress: Option<f32>,
+    }
+
+    fn effect_alpha(effects: &AssEffects, elapsed: u64, duration: u64) -> f32 {
+        let mut alpha = 1.0f32;
+        if effects.fade_in_ms > 0 {
+            alpha = alpha.min((elapsed as f32 / effects.fade_in_ms as f32).clamp(0.0, 1.0));
+        }
+        if effects.fade_out_ms > 0 {
+            let remaining = duration.saturating_sub(elapsed);
+            alpha = alpha.min((remaining as f32 / effects.fade_out_ms as f32).clamp(0.0, 1.0));
+        }
+        if let Some([a1, a2, a3, t1, t2, t3, t4]) = effects.fade {
+            let transparent = if elapsed <= u64::from(t1) {
+                a1 as f32
+            } else if elapsed <= u64::from(t2) {
+                let span = u64::from(t2.saturating_sub(t1)).max(1);
+                a1 as f32
+                    + (a2 as f32 - a1 as f32)
+                        * (elapsed.saturating_sub(u64::from(t1)) as f32 / span as f32)
+            } else if elapsed <= u64::from(t3) {
+                a2 as f32
+            } else if elapsed <= u64::from(t4) {
+                let span = u64::from(t4.saturating_sub(t3)).max(1);
+                a2 as f32
+                    + (a3 as f32 - a2 as f32)
+                        * (elapsed.saturating_sub(u64::from(t3)) as f32 / span as f32)
+            } else {
+                a3 as f32
+            };
+            alpha = alpha.min((1.0 - transparent / 255.0).clamp(0.0, 1.0));
+        }
+        alpha.clamp(0.0, 1.0)
+    }
+
+    fn caption_effects(
+        effects: &AssEffects,
+        position_ms: u64,
+        start_ms: u64,
+        end_ms: u64,
+        video: Rect,
+        res_x: u32,
+        res_y: u32,
+    ) -> (f32, [f32; 2], Option<Rect>, Option<f32>) {
+        let duration = end_ms.saturating_sub(start_ms).max(1);
+        let elapsed = position_ms.saturating_sub(start_ms).min(duration);
+        let opacity = effect_alpha(effects, elapsed, duration);
+        let offset = effects.motion.map_or([0.0, 0.0], |motion| {
+            let from = motion.from;
+            let to = motion.to;
+            let start = u64::from(motion.start_ms.unwrap_or(0));
+            let end = u64::from(motion.end_ms.unwrap_or(duration as u32).max(start as u32));
+            let progress = if end == start {
+                1.0
+            } else {
+                (elapsed.saturating_sub(start) as f32 / (end - start) as f32).clamp(0.0, 1.0)
+            };
+            [
+                (from.x + (to.x - from.x) * progress) * video.w / res_x as f32,
+                (from.y + (to.y - from.y) * progress) * video.h / res_y as f32,
+            ]
+        });
+        let clip = effects.clip.map(|clip: ClipRect| {
+            let x1 = clip.x1.min(clip.x2).max(0.0) * video.w / res_x as f32 + video.x;
+            let y1 = clip.y1.min(clip.y2).max(0.0) * video.h / res_y as f32 + video.y;
+            let x2 = clip.x1.max(clip.x2).min(res_x as f32) * video.w / res_x as f32 + video.x;
+            let y2 = clip.y1.max(clip.y2).min(res_y as f32) * video.h / res_y as f32 + video.y;
+            Rect {
+                x: x1,
+                y: y1,
+                w: (x2 - x1).max(0.0),
+                h: (y2 - y1).max(0.0),
+            }
+        });
+        let karaoke_total: u64 = effects
+            .karaoke
+            .iter()
+            .map(|(_, centiseconds)| u64::from(*centiseconds) * 10)
+            .sum();
+        let karaoke_progress =
+            (karaoke_total > 0).then(|| (elapsed as f32 / karaoke_total as f32).clamp(0.0, 1.0));
+        (opacity, offset, clip, karaoke_progress)
     }
     struct DisplayState {
         handle: usize,
@@ -2517,6 +2602,10 @@ mod android {
                                 video,
                                 scaled_border: false,
                                 plain: true,
+                                opacity: 1.0,
+                                offset: [0.0, 0.0],
+                                clip: None,
+                                karaoke_progress: None,
                             },
                             &mut budget,
                         )? + 4.0;
@@ -2536,6 +2625,15 @@ mod android {
                         if !overlay.active(cue.generation, cue.start_ms, cue.end_ms) {
                             continue;
                         }
+                        let (opacity, offset, clip, karaoke_progress) = caption_effects(
+                            &cue.cue.effects,
+                            overlay.position_ms,
+                            cue.start_ms,
+                            cue.end_ms,
+                            video,
+                            res_x,
+                            res_y,
+                        );
                         self.caption(
                             fonts,
                             CaptionSpec {
@@ -2548,6 +2646,10 @@ mod android {
                                 video,
                                 scaled_border: header.scaled_border_and_shadow,
                                 plain: false,
+                                opacity,
+                                offset,
+                                clip,
+                                karaoke_progress,
                             },
                             &mut budget,
                         )?;
@@ -2878,16 +2980,22 @@ mod android {
                     1 => total_height * 0.5,
                     _ => 0.0,
                 };
-            self.scissor(spec.video);
+            let paint_clip = spec
+                .clip
+                .map_or(spec.video, |clip| spec.video.intersection(clip));
+            self.scissor(paint_clip);
             unsafe {
                 glBindTexture(TEXTURE, self.glyph_texture);
             }
             let rgba = |color: tvbox_subtitle::ass::Rgba| {
+                let karaoke = spec
+                    .karaoke_progress
+                    .map_or(1.0, |progress| 0.35 + progress * 0.65);
                 [
                     color.r as f32 / 255.0,
                     color.g as f32 / 255.0,
                     color.b as f32 / 255.0,
-                    color.a as f32 / 255.0,
+                    color.a as f32 / 255.0 * spec.opacity * karaoke,
                 ]
             };
             for record in &self.caption_glyphs {
@@ -2896,8 +3004,9 @@ mod android {
                     + self.caption_lines[..record.line]
                         .iter()
                         .map(|line| line.height)
-                        .sum::<f32>();
-                let x = anchor_x - line.width * column + record.x;
+                        .sum::<f32>()
+                    + spec.offset[1];
+                let x = anchor_x - line.width * column + record.x + spec.offset[0];
                 let glyph = &record.bitmap;
                 let rect = Rect {
                     x: x + glyph.left as f32 * record.sx,

@@ -152,9 +152,19 @@ pub struct AssEffects {
     pub rotation_y: f32,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ClipRect { pub x1: f32, pub y1: f32, pub x2: f32, pub y2: f32 }
+pub struct ClipRect {
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Motion { pub from: Point, pub to: Point, pub start_ms: Option<u32>, pub end_ms: Option<u32> }
+pub struct Motion {
+    pub from: Point,
+    pub to: Point,
+    pub start_ms: Option<u32>,
+    pub end_ms: Option<u32>,
+}
 
 /// These features were not rendered by the legacy C++/TextView ASS engine.
 /// Their presence is reported per cue and per track; the fallback is explicit.
@@ -1170,15 +1180,27 @@ fn move_start(value: &str) -> Result<Point, AssError> {
     Ok(Point { x, y })
 }
 fn effect_fields(value: &str, count: usize) -> Result<Vec<u32>, AssError> {
-    let inner = value.strip_prefix('(').and_then(|v| v.strip_suffix(')'))
+    let inner = value
+        .strip_prefix('(')
+        .and_then(|v| v.strip_suffix(')'))
         .ok_or(AssError::InvalidOverride)?;
     let fields: Vec<_> = inner.split(',').map(str::trim).collect();
-    if fields.len() != count { return Err(AssError::InvalidOverride); }
-    fields.into_iter().map(|v| uint(v).map_err(|_| AssError::InvalidOverride)).collect()
+    if fields.len() != count {
+        return Err(AssError::InvalidOverride);
+    }
+    fields
+        .into_iter()
+        .map(|v| uint(v).map_err(|_| AssError::InvalidOverride))
+        .collect()
 }
 fn clip_rect(value: &str) -> Result<ClipRect, AssError> {
     let fields = effect_fields(value, 4)?;
-    Ok(ClipRect { x1: fields[0] as f32, y1: fields[1] as f32, x2: fields[2] as f32, y2: fields[3] as f32 })
+    Ok(ClipRect {
+        x1: fields[0] as f32,
+        y1: fields[1] as f32,
+        x2: fields[2] as f32,
+        y2: fields[3] as f32,
+    })
 }
 #[allow(clippy::too_many_arguments)]
 fn apply_tag(
@@ -1365,25 +1387,51 @@ fn apply_tag(
             // frame-aware renderer can use the same parsed coordinates to
             // interpolate toward the end point without reparsing subtitle text.
             let from = move_start(value)?;
-            let inner = value.strip_prefix('(').and_then(|v| v.strip_suffix(')')).ok_or(AssError::InvalidOverride)?;
+            let inner = value
+                .strip_prefix('(')
+                .and_then(|v| v.strip_suffix(')'))
+                .ok_or(AssError::InvalidOverride)?;
             let fields: Vec<_> = inner.split(',').map(str::trim).collect();
-            let to = Point { x: number(fields[2]).map_err(|_| AssError::InvalidOverride)?, y: number(fields[3]).map_err(|_| AssError::InvalidOverride)? };
+            let to = Point {
+                x: number(fields[2]).map_err(|_| AssError::InvalidOverride)?,
+                y: number(fields[3]).map_err(|_| AssError::InvalidOverride)?,
+            };
             let (start_ms, end_ms) = if fields.len() == 6 {
-                (Some(uint(fields[4]).map_err(|_| AssError::InvalidOverride)?), Some(uint(fields[5]).map_err(|_| AssError::InvalidOverride)?))
-            } else { (None, None) };
+                (
+                    Some(uint(fields[4]).map_err(|_| AssError::InvalidOverride)?),
+                    Some(uint(fields[5]).map_err(|_| AssError::InvalidOverride)?),
+                )
+            } else {
+                (None, None)
+            };
             layout.position = Some(from);
-            effects.motion = Some(Motion { from, to, start_ms, end_ms });
+            effects.motion = Some(Motion {
+                from,
+                to,
+                start_ms,
+                end_ms,
+            });
             unsupported.insert(UnsupportedFeature::Motion);
         }
         "t" => unsupported.insert(UnsupportedFeature::Transform),
         "k" | "K" | "kf" | "ko" | "kt" => {
             let duration = uint(value).map_err(|_| AssError::InvalidOverride)?;
-            effects.karaoke.push((match tag { "K" => 1, "kf" => 2, "ko" => 3, "kt" => 4, _ => 0 }, duration));
+            effects.karaoke.push((
+                match tag {
+                    "K" => 1,
+                    "kf" => 2,
+                    "ko" => 3,
+                    "kt" => 4,
+                    _ => 0,
+                },
+                duration,
+            ));
             unsupported.insert(UnsupportedFeature::Karaoke)
         }
         "fad" => {
             let fields = effect_fields(value, 2)?;
-            effects.fade_in_ms = fields[0]; effects.fade_out_ms = fields[1];
+            effects.fade_in_ms = fields[0];
+            effects.fade_out_ms = fields[1];
             unsupported.insert(UnsupportedFeature::Fade)
         }
         "fade" => {
@@ -1392,12 +1440,17 @@ fn apply_tag(
             unsupported.insert(UnsupportedFeature::Fade)
         }
         "clip" | "iclip" => {
-            effects.clip = Some(clip_rect(value)?); effects.inverse_clip = tag == "iclip";
+            effects.clip = Some(clip_rect(value)?);
+            effects.inverse_clip = tag == "iclip";
             unsupported.insert(UnsupportedFeature::Clip)
         }
         "frx" | "fry" => {
             let angle = n(value)?;
-            if tag == "frx" { effects.rotation_x = angle; } else { effects.rotation_y = angle; }
+            if tag == "frx" {
+                effects.rotation_x = angle;
+            } else {
+                effects.rotation_y = angle;
+            }
             unsupported.insert(UnsupportedFeature::Rotation3d)
         }
         "blur" | "be" => {

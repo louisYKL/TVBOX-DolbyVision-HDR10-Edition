@@ -3,7 +3,7 @@ resolver = "2"
 members = ["tvbox-*"]
 
 [workspace.package]
-version = "0.3.18"
+version = "0.3.19"
 edition = "2021"
 publish = false
 

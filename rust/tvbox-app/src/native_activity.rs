@@ -1069,6 +1069,7 @@ impl ActivityState {
             crate::ui::InputKind::WebDavUser => Some(RemoteInputTarget::WebDavUsername),
             crate::ui::InputKind::WebDavPassword => Some(RemoteInputTarget::WebDavPassword),
             crate::ui::InputKind::SubtitleUrl
+            | crate::ui::InputKind::SubtitleSearch
             | crate::ui::InputKind::Search
             | crate::ui::InputKind::LivePassword => None,
         }
@@ -1605,6 +1606,14 @@ impl ActivityState {
                         .unwrap_or(Action::Edit(crate::ui::InputKind::SubtitleUrl))
                 } else {
                     Action::Edit(crate::ui::InputKind::SubtitleUrl)
+                },
+            },
+            Item {
+                card: UiCard::glass("搜索字幕", "按影片标题搜索 Assrt")
+                    .styled(crate::ui_scene::CardStyle::PlayerControl),
+                action: Action::EditText {
+                    kind: crate::ui::InputKind::SubtitleSearch,
+                    text: play_title.to_owned(),
                 },
             },
             Item {
@@ -2450,6 +2459,12 @@ impl ActivityState {
                 url,
                 headers: serde_json::json!({}),
             }),
+            Action::SubtitleSearch(query) => {
+                self.request(runtime::Command::SubtitleSearch { query, page: 1 })
+            }
+            Action::SubtitleSearchDetail(url) => {
+                self.request(runtime::Command::SubtitleSearchDetail { url })
+            }
             Action::SubtitleOffset(delta) => {
                 self.subtitle_offset = self.subtitle_offset.saturating_add(delta);
             }

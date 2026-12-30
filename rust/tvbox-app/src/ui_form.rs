@@ -43,6 +43,7 @@ pub(crate) fn input_max_length(kind: InputKind) -> usize {
     match kind {
         InputKind::Search => 512,
         InputKind::SubtitleUrl => 8192,
+        InputKind::SubtitleSearch => 512,
         _ => crate::management::REMOTE_INPUT_MAX_UNITS,
     }
 }

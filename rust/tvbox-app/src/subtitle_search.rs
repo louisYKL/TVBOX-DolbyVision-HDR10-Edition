@@ -82,9 +82,23 @@ pub fn parse_search_html(html: &str, page: u32) -> Result<SubtitleSearchPage, Su
     let pages_selector = Selector::parse(".pagelinkcard a").unwrap();
     let total_pages = document
         .select(&pages_selector)
-        .filter_map(|item| item.text().collect::<String>().split_once('/').map(|(_, total)| total.trim().to_owned()))
-        .find_map(|total| total.parse::<u32>().ok().filter(|value| (1..=10_000).contains(value)));
-    Ok(SubtitleSearchPage { items, page, total_pages })
+        .filter_map(|item| {
+            item.text()
+                .collect::<String>()
+                .split_once('/')
+                .map(|(_, total)| total.trim().to_owned())
+        })
+        .find_map(|total| {
+            total
+                .parse::<u32>()
+                .ok()
+                .filter(|value| (1..=10_000).contains(value))
+        });
+    Ok(SubtitleSearchPage {
+        items,
+        page,
+        total_pages,
+    })
 }
 
 pub fn parse_detail_html(html: &str) -> Result<Vec<SubtitleSearchItem>, SubtitleSearchError> {
@@ -129,11 +143,18 @@ pub fn parse_detail_html(html: &str) -> Result<Vec<SubtitleSearchItem>, Subtitle
         return Err(SubtitleSearchError::InvalidLink);
     };
     let lower = url.to_ascii_lowercase();
-    if ![".srt", ".ass", ".ssa", ".scc", ".ttml", ".vtt"].iter().any(|ext| lower.ends_with(ext)) {
+    if ![".srt", ".ass", ".ssa", ".scc", ".ttml", ".vtt"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
         return Ok(result);
     }
     let name = url.rsplit('/').next().unwrap_or("subtitle");
-    result.push(SubtitleSearchItem { name: name.to_owned(), url, is_zip: false });
+    result.push(SubtitleSearchItem {
+        name: name.to_owned(),
+        url,
+        is_zip: false,
+    });
     Ok(result)
 }
 
@@ -165,8 +186,18 @@ fn parse_onthefly(value: &str) -> Option<(String, String, String)> {
     let mut parts = rest.splitn(3, "\",");
     let id = parts.next()?.to_owned();
     let token = parts.next()?.trim_matches('"').to_owned();
-    let name = parts.next()?.trim_end_matches(')').trim_matches('"').to_owned();
-    if id.is_empty() || token.is_empty() || name.is_empty() || id.len() > 32 || token.len() > 128 || name.len() > 512 {
+    let name = parts
+        .next()?
+        .trim_end_matches(')')
+        .trim_matches('"')
+        .to_owned();
+    if id.is_empty()
+        || token.is_empty()
+        || name.is_empty()
+        || id.len() > 32
+        || token.len() > 128
+        || name.len() > 512
+    {
         return None;
     }
     Some((id, token, name))
@@ -178,7 +209,10 @@ mod tests {
 
     #[test]
     fn builds_bounded_search_url() {
-        assert_eq!(search_url("A B", 2).unwrap(), "https://secure.assrt.net/sub/?searchword=A+B&sort=rank&page=2&no_redir=1");
+        assert_eq!(
+            search_url("A B", 2).unwrap(),
+            "https://secure.assrt.net/sub/?searchword=A+B&sort=rank&page=2&no_redir=1"
+        );
         assert_eq!(search_url("", 1), Err(SubtitleSearchError::EmptyQuery));
     }
 
@@ -190,11 +224,17 @@ mod tests {
         assert_eq!(page.total_pages, Some(3));
         let detail = r#"<div id='detail-filelist'><a class='waves-effect' onclick='onthefly("1","abc","movie.srt")'><span id='filelist-name'>movie.srt</span></a></div>"#;
         let files = parse_detail_html(detail).unwrap();
-        assert_eq!(files[0].url, "https://secure.assrt.net/download/1/-/abc/movie.srt");
+        assert_eq!(
+            files[0].url,
+            "https://secure.assrt.net/download/1/-/abc/movie.srt"
+        );
     }
 
     #[test]
     fn rejects_cross_origin_redirects() {
-        assert_eq!(redirect_location("https://evil.example/x"), Err(SubtitleSearchError::InvalidLink));
+        assert_eq!(
+            redirect_location("https://evil.example/x"),
+            Err(SubtitleSearchError::InvalidLink)
+        );
     }
 }

@@ -48,6 +48,13 @@ pub enum Command {
         url: String,
         headers: Value,
     },
+    SubtitleSearch {
+        query: String,
+        page: u32,
+    },
+    SubtitleSearchDetail {
+        url: String,
+    },
     Live,
     LiveGroupIndex(usize),
     LiveSetting {
@@ -165,6 +172,8 @@ impl Command {
         std::mem::size_of::<Self>().saturating_add(match self {
             Self::ToggleSearchSource(source) => source.capacity(),
             Self::Subtitle { url, headers } => url.capacity() + crate::footprint::json(headers),
+            Self::SubtitleSearch { query, .. } => query.capacity(),
+            Self::SubtitleSearchDetail { url } => url.capacity(),
             Self::Subscription { url } | Self::LiveUrl(url) => url.capacity(),
             Self::Configure {
                 subscription_url,
@@ -2783,6 +2792,101 @@ impl Backend {
                     format,
                 )?);
                 return Ok(Event::Subtitle { generation, track });
+            }
+            Command::SubtitleSearch { query, page } => {
+                let url = crate::subtitle_search::search_url(&query, page)
+                    .map_err(|error| format!("字幕搜索地址无效: {error:?}"))?;
+                let request = Request::builder(&url)
+                    .map_err(|error| error.to_string())?
+                    .max_response_body_bytes(crate::subtitle_search::MAX_HTML_BYTES)
+                    .cancellation_token(network_token(token))
+                    .redirect_policy(tvbox_network::RedirectPolicy {
+                        max_redirects: 4,
+                        allow_cross_origin: false,
+                        preserve_method: false,
+                    })
+                    .build()
+                    .map_err(|error| error.to_string())?;
+                let response = NetworkClient::new(self.http.clone())
+                    .execute(request)
+                    .map_err(|error| error.to_string())?;
+                if !(200..=299).contains(&response.status()) {
+                    return Err(format!("字幕搜索返回 HTTP {}", response.status()));
+                }
+                let html = std::str::from_utf8(response.body())
+                    .map_err(|_| "字幕搜索响应不是 UTF-8".to_owned())?;
+                let page_data = crate::subtitle_search::parse_search_html(html, page)
+                    .map_err(|error| format!("字幕搜索解析失败: {error:?}"))?;
+                let items = page_data
+                    .items
+                    .into_iter()
+                    .map(|entry| Item {
+                        card: UiCard::glass(entry.name, "点击打开字幕文件列表")
+                            .styled(crate::ui_scene::CardStyle::PlayerControl),
+                        action: if entry.is_zip {
+                            ui::Action::SubtitleSearchDetail(entry.url)
+                        } else {
+                            ui::Action::SubtitleUrl(entry.url)
+                        },
+                    })
+                    .collect();
+                return Ok(Event::Items {
+                    generation,
+                    page: Page::Description,
+                    source: None,
+                    title: format!("字幕搜索 第{}页", page_data.page),
+                    items,
+                    message: page_data
+                        .total_pages
+                        .map_or_else(String::new, |total| format!("共 {total} 页")),
+                    wallpaper: None,
+                    live_options: None,
+                });
+            }
+            Command::SubtitleSearchDetail { url } => {
+                let parsed = url::Url::parse(&url).map_err(|_| "字幕详情地址无效".to_owned())?;
+                if parsed.scheme() != "https" || parsed.host_str() != Some("assrt.net") {
+                    return Err("字幕详情地址来源不受信任".into());
+                }
+                let request = Request::builder(&url)
+                    .map_err(|error| error.to_string())?
+                    .max_response_body_bytes(crate::subtitle_search::MAX_HTML_BYTES)
+                    .cancellation_token(network_token(token))
+                    .redirect_policy(tvbox_network::RedirectPolicy {
+                        max_redirects: 4,
+                        allow_cross_origin: false,
+                        preserve_method: false,
+                    })
+                    .build()
+                    .map_err(|error| error.to_string())?;
+                let response = NetworkClient::new(self.http.clone())
+                    .execute(request)
+                    .map_err(|error| error.to_string())?;
+                if !(200..=299).contains(&response.status()) {
+                    return Err(format!("字幕详情返回 HTTP {}", response.status()));
+                }
+                let html = std::str::from_utf8(response.body())
+                    .map_err(|_| "字幕详情响应不是 UTF-8".to_owned())?;
+                let entries = crate::subtitle_search::parse_detail_html(html)
+                    .map_err(|error| format!("字幕详情解析失败: {error:?}"))?;
+                let items = entries
+                    .into_iter()
+                    .map(|entry| Item {
+                        card: UiCard::glass(entry.name, "点击加载字幕")
+                            .styled(crate::ui_scene::CardStyle::PlayerControl),
+                        action: ui::Action::SubtitleUrl(entry.url),
+                    })
+                    .collect();
+                return Ok(Event::Items {
+                    generation,
+                    page: Page::Description,
+                    source: None,
+                    title: "选择字幕文件".into(),
+                    items,
+                    message: String::new(),
+                    wallpaper: None,
+                    live_options: None,
+                });
             }
             Command::Configure {
                 subscription_url,

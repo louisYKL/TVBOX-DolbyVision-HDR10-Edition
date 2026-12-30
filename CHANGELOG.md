@@ -1,4 +1,14 @@
 # Changelog
+## 0.3.19
+
+- 恢复旧版 JS 兼容资源 `cat.js`、`cheerio`、`crypto-js`、`gbk`、`net`、`similarity`、`utils` 和模板模块，QuickJS 通过 Rust 宿主按来源预算加载这些模块。
+- 补齐 Hawk/SharedPreferences 旧设置别名，恢复快速搜索默认值、M3U8 净化、字幕、直播和搜索源配置导入。
+- 海报解码在 JNI 分配前拒绝截断 PNG/WebP，详情和海报卡片缺图时使用有界视频占位图。
+- Python 兼容层支持受限 Basic Auth 和显式代理端口，ASS `\\move` 保留经过校验的起始坐标。
+- 播放页接入 Assrt 字幕搜索、详情文件列表和安全下载，ASS `fad`/`fade`/`move`/karaoke/矩形 clip 的有界时间和几何参数进入 GPU 字幕绘制路径。
+- 64 位网络线程上限为 16，ARM32 网络线程上限为 8，渲染线程栈按 ABI 采用有界大小。
+- 双 ABI APK 使用版本号 `0.3.19` / `versionCode 30019`。设备安装、真实媒体、画面对照、HDR 和性能记录按要求留给维护者下载 APK 后验证。
+
 ## 0.3.18
 
 - 发布最终 Rust 重构交付版本，补齐 Python/Pyramid 有界 XPath/JSONPath、常用 requests 兼容、`isVideoFormat` 以及 RTMPS、RTSPS、SRT、UDP、TCP、RTP 直播路由。

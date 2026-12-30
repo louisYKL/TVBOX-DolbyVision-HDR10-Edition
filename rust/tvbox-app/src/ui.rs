@@ -37,6 +37,7 @@ pub enum Page {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InputKind {
     SubtitleUrl,
+    SubtitleSearch,
     Subscription,
     LiveUrl,
     LivePassword,
@@ -77,6 +78,8 @@ pub enum Action {
         number: usize,
     },
     SubtitleUrl(String),
+    SubtitleSearch(String),
+    SubtitleSearchDetail(String),
     SubtitleOffset(i64),
     SubtitleOff,
     Media(MediaAction),
@@ -217,6 +220,8 @@ impl Action {
             | Self::BrowseDav(v)
             | Self::OpenDavSubtitles(v)
             | Self::SubtitleUrl(v)
+            | Self::SubtitleSearch(v)
+            | Self::SubtitleSearchDetail(v)
             | Self::Description(v)
             | Self::ToggleSearchSource(v) => v.capacity(),
             Self::DavMedia { url, title } => url.capacity().saturating_add(title.capacity()),
@@ -1618,6 +1623,7 @@ impl UiController {
         }
         let title = match kind {
             InputKind::SubtitleUrl => "字幕 URL",
+            InputKind::SubtitleSearch => "搜索字幕",
             InputKind::Subscription => "订阅 URL",
             InputKind::LiveUrl => "直播 URL",
             InputKind::LivePassword => "直播密码",
@@ -1753,6 +1759,7 @@ impl UiController {
         let editor = self.editor.take()?;
         let action = match editor.kind {
             InputKind::SubtitleUrl => Action::SubtitleUrl(editor.text),
+            InputKind::SubtitleSearch => Action::SubtitleSearch(editor.text),
             InputKind::Subscription => Action::Subscription(editor.text),
             InputKind::LiveUrl => Action::LiveUrl(editor.text),
             InputKind::LivePassword => Action::LivePassword(editor.text),
