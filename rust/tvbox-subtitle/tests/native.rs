@@ -116,13 +116,19 @@ fn ass_drawing_static_position_and_complex_fallbacks_are_explicit() {
     for feature in [
         UnsupportedFeature::VectorDrawing,
         UnsupportedFeature::Transform,
+    ] {
+        assert!(dto.cue.unsupported.contains(feature));
+        assert!(track.unsupported().contains(feature));
+    }
+    for feature in [
         UnsupportedFeature::Motion,
         UnsupportedFeature::Karaoke,
         UnsupportedFeature::Fade,
         UnsupportedFeature::Clip,
+        UnsupportedFeature::Blur,
     ] {
-        assert!(dto.cue.unsupported.contains(feature));
-        assert!(track.unsupported().contains(feature));
+        assert!(!dto.cue.unsupported.contains(feature));
+        assert!(!track.unsupported().contains(feature));
     }
     assert_eq!(
         parse_ass_track(&ass("{\\p1}m 0 0 l 1 1")).unwrap_err(),

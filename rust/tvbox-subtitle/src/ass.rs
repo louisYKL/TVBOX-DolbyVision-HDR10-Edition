@@ -1411,7 +1411,6 @@ fn apply_tag(
                 start_ms,
                 end_ms,
             });
-            unsupported.insert(UnsupportedFeature::Motion);
         }
         "t" => unsupported.insert(UnsupportedFeature::Transform),
         "k" | "K" | "kf" | "ko" | "kt" => {
@@ -1426,23 +1425,19 @@ fn apply_tag(
                 },
                 duration,
             ));
-            unsupported.insert(UnsupportedFeature::Karaoke)
         }
         "fad" => {
             let fields = effect_fields(value, 2)?;
             effects.fade_in_ms = fields[0];
             effects.fade_out_ms = fields[1];
-            unsupported.insert(UnsupportedFeature::Fade)
         }
         "fade" => {
             let fields = effect_fields(value, 7)?;
             effects.fade = Some(fields.try_into().map_err(|_| AssError::InvalidOverride)?);
-            unsupported.insert(UnsupportedFeature::Fade)
         }
         "clip" | "iclip" => {
             effects.clip = Some(clip_rect(value)?);
             effects.inverse_clip = tag == "iclip";
-            unsupported.insert(UnsupportedFeature::Clip)
         }
         "frx" | "fry" => {
             let angle = n(value)?;
@@ -1455,7 +1450,6 @@ fn apply_tag(
         }
         "blur" | "be" => {
             effects.blur = positive_n(value)?;
-            unsupported.insert(UnsupportedFeature::Blur)
         }
         "pbo" => unsupported.insert(UnsupportedFeature::VectorDrawing),
         _ => unsupported.insert(UnsupportedFeature::UnknownOverride),
