@@ -3033,8 +3033,8 @@ pub fn category_filter_items(
                 .get(&key)
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let active = current == next.get(&key).and_then(Value::as_str).unwrap_or_default()
-                && !current.is_empty();
+            let next_value = next.get(&key).and_then(Value::as_str).unwrap_or_default();
+            let active = current == next_value;
             let mut entry = item(
                 format!("{name} · {label}"),
                 CardStyle::SettingCategory,
