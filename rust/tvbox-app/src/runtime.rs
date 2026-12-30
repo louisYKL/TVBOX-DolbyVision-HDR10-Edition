@@ -3485,6 +3485,40 @@ impl Backend {
                     })
                     .unwrap_or(0)
                     != 0;
+                let mut result = result;
+                if parse_requested
+                    && result
+                        .get("playUrl")
+                        .and_then(|value| value.as_str())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .is_none()
+                {
+                    let default_parse = self
+                        .user
+                        .setting("default_parse")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_str().map(str::to_owned))
+                        .filter(|value| !value.trim().is_empty());
+                    if let Some(name) = default_parse {
+                        if parsers
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|entries| {
+                                entries.iter().any(|parser| {
+                                    parser.get("name").and_then(serde_json::Value::as_str)
+                                        == Some(name.as_str())
+                                })
+                            })
+                        {
+                            if let Some(object) = result.as_object_mut() {
+                                object.insert(
+                                    "playUrl".into(),
+                                    serde_json::Value::String(format!("parse:{name}")),
+                                );
+                            }
+                        }
+                    }
+                }
                 let mut result = if parse_webview || parse_requested {
                     crate::play_resolver::resolve(
                         result,
