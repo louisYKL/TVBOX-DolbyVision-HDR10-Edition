@@ -1771,9 +1771,17 @@ mod android {
                         primary,
                         &mut budget,
                     )?;
+                    let playback_badges = format!(
+                        "{} {}  {}  {} {}",
+                        hud.hdr_badge,
+                        hud.resolution_badge,
+                        hud.speed_label,
+                        hud.aspect_label,
+                        hud.subtitle_label
+                    );
                     self.text(
                         fonts,
-                        &format!("{} {}", hud.hdr_badge, hud.resolution_badge),
+                        playback_badges.trim(),
                         self.design_rect(910.0, 16.0, 350.0, 44.0, s),
                         20.0 * s,
                         primary,
