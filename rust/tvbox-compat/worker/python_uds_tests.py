@@ -248,6 +248,20 @@ class Spider(Base):
         with self.assertRaises(w.UnsupportedSdk):
             w._get("https://fixture.invalid", stream="yes")
 
+    def test_requests_basic_auth_is_encoded_in_host_headers(self):
+        code = '''from base.spider import Spider as Base
+import requests
+class Spider(Base):
+    def init(self, extend): pass
+    def homeContent(self, filter):
+        return requests.get("https://fixture.invalid", auth=("user", "pass")).status_code
+'''
+        output = run([configure(source(code=code)), call("init", []), call("home", [False])],
+                     ["http"], lambda message: {"status": 200, "headers": {},
+                                                "body_base64": ""})
+        host = next(message for message in output if message["kind"] == "host")
+        self.assertEqual(host["payload"]["headers"]["Authorization"], "Basic dXNlcjpwYXNz")
+
 
 if __name__ == "__main__":
     unittest.main()

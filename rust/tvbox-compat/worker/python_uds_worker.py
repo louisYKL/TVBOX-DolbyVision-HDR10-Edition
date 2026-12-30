@@ -313,17 +313,25 @@ class _HeaderMap(dict):
 
 
 def _http(method, url, params=None, data=None, json=None, headers=None, cookies=None,
-          timeout=15, verify=True, stream=False, allow_redirects=True, **unknown):
+          timeout=15, verify=True, stream=False, allow_redirects=True, auth=None, **unknown):
     if unknown or type(stream) is not bool or type(url) is not str:
         raise UnsupportedSdk("HTTP extra requests options are not implemented")
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 60:
         raise UnsupportedSdk("HTTP timeout must be scalar in (0,60], also capped by Rust deadline")
     if type(verify) is not bool or type(allow_redirects) is not bool:
         raise UnsupportedSdk("HTTP certificate path/non-boolean redirect option is unsupported")
+    headers = dict(headers or {})
+    if auth is not None:
+        if type(auth) not in (tuple, list) or len(auth) != 2 or any(type(value) is not str for value in auth):
+            raise UnsupportedSdk("HTTP auth must be a username/password pair")
+        if any(value.encode("utf-8").find(b"\x00") >= 0 for value in auth):
+            raise UnsupportedSdk("HTTP auth contains a NUL byte")
+        token = base64.b64encode((auth[0] + ":" + auth[1]).encode("utf-8")).decode("ascii")
+        headers.setdefault("Authorization", "Basic " + token)
     if isinstance(data, bytes):
         data = {"body_base64": base64.b64encode(data).decode("ascii")}
     return Response(_rpc("http", {"method": method, "url": url, "params": params, "data": data,
-                                   "json": json, "headers": headers or {}, "cookies": cookies or {},
+                                   "json": json, "headers": headers, "cookies": cookies or {},
                                    "timeout": timeout, "verify": verify, "allow_redirects": allow_redirects}))
 
 
@@ -625,7 +633,11 @@ def _install_sdk():
         def getUrl(self, local=True):
             return Spider.getProxyUrl(self, local)
         def getPort(self):
-            raise UnsupportedSdk("localProxy TCP port is unsupported; use Rust host cache/proxy")
+            value = self.getUrl(True)
+            marker = value.rsplit(":", 1)[-1].split("/", 1)[0]
+            if marker.isdigit() and 0 < int(marker) <= 65535:
+                return int(marker)
+            raise UnsupportedSdk("proxy URL does not expose a TCP port")
     base.localProxy = module("base.localProxy", Proxy=Proxy)
     module("requests", get=_get, post=_post, head=_head, put=_put, delete=_delete,
            options=_options, patch=_patch,
