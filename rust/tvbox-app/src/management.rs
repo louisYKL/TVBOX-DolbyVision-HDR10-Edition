@@ -1897,6 +1897,49 @@ mod tests {
     }
 
     #[test]
+    fn file_manager_supports_resumable_chunk_upload_with_atomic_finalization() {
+        let (bridge, _) = bridge();
+        let root = std::env::temp_dir().join(format!(
+            "tvbox-file-chunk-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("inbox")).unwrap();
+        assert!(bridge.set_file_root(&root));
+        let (_, code) = bridge.credentials();
+        let request = |offset: u64, body: &[u8], final_chunk: bool| {
+            bridge.handle(&LocalRequest {
+                method: "POST".into(),
+                path: "/upload/chunk?path=inbox".into(),
+                headers: vec![
+                    ("X-TVBox-Code".into(), code.clone()),
+                    ("X-Upload-Id".into(), "fixture-1".into()),
+                    ("X-Upload-Name".into(), "clip.bin".into()),
+                    ("X-Upload-Offset".into(), offset.to_string()),
+                    ("X-Upload-Total".into(), "11".into()),
+                    (
+                        "X-Upload-Final".into(),
+                        if final_chunk { "1" } else { "0" }.into(),
+                    ),
+                ],
+                body: body.to_vec(),
+            })
+        };
+        assert_eq!(request(0, b"hello ", false).body, b"6");
+        assert_eq!(request(0, b"wrong", false).status, 409);
+        assert_eq!(request(6, b"world", true).body, b"complete");
+        assert_eq!(
+            fs::read(root.join("inbox/clip.bin")).unwrap(),
+            b"hello world"
+        );
+        assert!(!root.join("inbox/.tvbox-chunk-fixture-1-clip.bin").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn original_resource_get_aliases_serve_exact_assets_with_security_headers_without_auth() {
         let (bridge, wakes) = bridge();
         let mut assets = [
