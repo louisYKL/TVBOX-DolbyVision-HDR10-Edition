@@ -208,7 +208,9 @@ impl UserStateStore {
                 ("subtitle_time_delay", Value::from(0)),
                 ("remote_tvbox_host", Value::String(String::new())),
                 ("wallpaper", Value::String(String::new())),
-                ("screen_display", Value::from(0)),
+                // Android's legacy screen display setting stores View.GONE or
+                // View.VISIBLE, with GONE as the original default.
+                ("screen_display", Value::from(8)),
                 ("DEFAULT_LOAD_LIVE", Value::Bool(false)),
                 ("debug", Value::Bool(false)),
             ];

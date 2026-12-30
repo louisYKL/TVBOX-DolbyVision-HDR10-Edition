@@ -1779,6 +1779,14 @@ impl UiController {
         }
         false
     }
+    pub fn home_clock(&mut self, clock: String) -> bool {
+        if let SceneKind::Home { clock_text, .. } = &mut self.current.kind {
+            let changed = *clock_text != clock;
+            *clock_text = clock;
+            return changed;
+        }
+        false
+    }
     /// Commit digits entered from a remote or numeric TV keypad.
     pub fn commit_live_number(&mut self) -> Option<Action> {
         let number = match &self.current.kind {
@@ -2943,6 +2951,134 @@ pub fn category_items(source: &str, document: &Value) -> Vec<Item> {
         })
         .unwrap_or_default()
 }
+
+/// Render provider supplied category filters as bounded actions. TVBox
+/// sources use both the common `{key: [{name, value: [...] }]}` shape and a
+/// direct array of filter objects, so accept both without retaining arbitrary
+/// provider payloads in the UI scene.
+pub fn category_filter_items(
+    source: &str,
+    category: &str,
+    document: &Value,
+    selected: &Value,
+) -> Vec<Item> {
+    let selected = bounded_filters(Some(selected));
+    let mut result = Vec::new();
+    let Some(filters) = document.get("filters") else {
+        return result;
+    };
+    let mut groups = Vec::new();
+    let mut push_group = |key_hint: &str, value: &Value| {
+        if let Some(array) = value.as_array() {
+            for entry in array.iter().take(32) {
+                let Some(object) = entry.as_object() else {
+                    continue;
+                };
+                let key = object
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(key_hint);
+                let name = object
+                    .get("name")
+                    .or_else(|| object.get("label"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(key);
+                if let Some(options) =
+                    parse_filter_options(object.get("value").or_else(|| object.get("values")))
+                {
+                    groups.push((key.to_owned(), name.to_owned(), options));
+                }
+            }
+        } else if let Some(object) = value.as_object() {
+            let key = object
+                .get("key")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(key_hint);
+            let name = object
+                .get("name")
+                .or_else(|| object.get("label"))
+                .and_then(Value::as_str)
+                .unwrap_or(key);
+            if let Some(options) =
+                parse_filter_options(object.get("value").or_else(|| object.get("values")))
+            {
+                groups.push((key.to_owned(), name.to_owned(), options));
+            }
+        }
+    };
+    match filters {
+        Value::Array(array) => {
+            for value in array.iter().take(32) {
+                push_group("filter", value);
+            }
+        }
+        Value::Object(object) => {
+            for (key, value) in object.iter().take(32) {
+                push_group(key, value);
+            }
+        }
+        _ => return result,
+    }
+    for (key, name, options) in groups.into_iter().take(32) {
+        for (label, value) in options.into_iter().take(32) {
+            let mut next = selected.clone();
+            if value.is_empty() {
+                next.as_object_mut().map(|fields| fields.remove(&key));
+            } else if let Some(fields) = next.as_object_mut() {
+                fields.insert(key.clone(), Value::String(value));
+            }
+            let current = selected
+                .get(&key)
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let active = current == next.get(&key).and_then(Value::as_str).unwrap_or_default()
+                && !current.is_empty();
+            let mut entry = item(
+                format!("{name} · {label}"),
+                CardStyle::SettingCategory,
+                Action::Category {
+                    source: source.to_owned(),
+                    id: category.to_owned(),
+                    page: 1,
+                    filters: bounded_filters(Some(&next)),
+                },
+            );
+            entry.card.subtitle = if active { "已选择" } else { "点击筛选" }.into();
+            entry.card.badge = active.then(|| "✓".into());
+            result.push(entry);
+        }
+    }
+    result
+}
+
+fn parse_filter_options(value: Option<&Value>) -> Option<Vec<(String, String)>> {
+    let array = value?.as_array()?;
+    let mut options = Vec::new();
+    for option in array.iter().take(64) {
+        let (label, value) = if let Some(object) = option.as_object() {
+            let label = object
+                .get("n")
+                .or_else(|| object.get("name"))
+                .or_else(|| object.get("label"))
+                .and_then(Value::as_str)?;
+            let value = object
+                .get("v")
+                .or_else(|| object.get("value"))
+                .and_then(Value::as_str)
+                .unwrap_or(label);
+            (label, value)
+        } else {
+            let text = option.as_str()?;
+            (text, text)
+        };
+        if label.len() <= 128 && value.len() <= 512 {
+            options.push((label.to_owned(), value.to_owned()));
+        }
+    }
+    (!options.is_empty()).then_some(options)
+}
 /// Kept for callers that need a flattened action list; the real detail screen
 /// uses DetailModel so line selection does not mix all episodes together.
 pub fn episode_items(source: &str, document: &Value) -> Vec<Item> {
@@ -3413,6 +3549,30 @@ mod tests {
         };
         assert_eq!(filters["area"], "全部");
         assert_eq!(filters["year"], "2025");
+    }
+    #[test]
+    fn category_filter_items_build_selected_category_actions() {
+        let items = category_filter_items(
+            "source",
+            "movie",
+            &serde_json::json!({
+                "filters": {
+                    "area": [{
+                        "key": "area",
+                        "name": "地区",
+                        "value": [{"n": "全部", "v": ""}, {"n": "日本", "v": "日本"}]
+                    }]
+                }
+            }),
+            &serde_json::json!({}),
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].card.title, "地区 · 日本");
+        let Action::Category { filters, page, .. } = &items[1].action else {
+            panic!("filter action missing");
+        };
+        assert_eq!(*page, 1);
+        assert_eq!(filters["area"], "日本");
     }
     #[test]
     fn remote_and_touch_select_the_same_physical_target_at_4k() {

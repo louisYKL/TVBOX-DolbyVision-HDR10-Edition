@@ -1833,36 +1833,38 @@ mod android {
                         [0.0, 0.0, 0.0, 0.9],
                         0.0,
                     );
-                    let track = self.design_rect(150.0, 603.0, 980.0, 3.0, s);
-                    self.rectangle(track, [0.7, 0.75, 0.8, 0.46]);
-                    let fraction = if hud.duration_ms == 0 {
-                        0.0
-                    } else {
-                        (hud.position_ms as f64 / hud.duration_ms as f64).clamp(0.0, 1.0) as f32
-                    };
-                    self.rectangle(
-                        Rect {
-                            w: track.w * fraction,
-                            ..track
-                        },
-                        primary,
-                    );
-                    self.text(
-                        fonts,
-                        &format_time(hud.position_ms),
-                        self.design_rect(40.0, 586.0, 100.0, 32.0, s),
-                        20.0 * s,
-                        primary,
-                        &mut budget,
-                    )?;
-                    self.text(
-                        fonts,
-                        &format_time(hud.duration_ms),
-                        self.design_rect(1140.0, 586.0, 100.0, 32.0, s),
-                        20.0 * s,
-                        primary,
-                        &mut budget,
-                    )?;
+                    if hud.screen_display {
+                        let track = self.design_rect(150.0, 603.0, 980.0, 3.0, s);
+                        self.rectangle(track, [0.7, 0.75, 0.8, 0.46]);
+                        let fraction = if hud.duration_ms == 0 {
+                            0.0
+                        } else {
+                            (hud.position_ms as f64 / hud.duration_ms as f64).clamp(0.0, 1.0) as f32
+                        };
+                        self.rectangle(
+                            Rect {
+                                w: track.w * fraction,
+                                ..track
+                            },
+                            primary,
+                        );
+                        self.text(
+                            fonts,
+                            &format_time(hud.position_ms),
+                            self.design_rect(40.0, 586.0, 100.0, 32.0, s),
+                            20.0 * s,
+                            primary,
+                            &mut budget,
+                        )?;
+                        self.text(
+                            fonts,
+                            &format_time(hud.duration_ms),
+                            self.design_rect(1140.0, 586.0, 100.0, 32.0, s),
+                            20.0 * s,
+                            primary,
+                            &mut budget,
+                        )?;
+                    }
                     if hud.paused {
                         self.glass(
                             self.design_rect(480.0, 240.0, 320.0, 240.0, s),

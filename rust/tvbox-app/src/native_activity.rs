@@ -1644,8 +1644,8 @@ impl ActivityState {
                 screen_display: result
                     .get("screen_display")
                     .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0)
-                    != 0,
+                    .unwrap_or(8)
+                    == 0,
                 ..Default::default()
             });
         }
@@ -2793,20 +2793,20 @@ impl ActivityState {
                 }
             }
         }
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs() % 86_400)
+            .unwrap_or(0);
+        let clock = format!(
+            "{:02}:{:02}:{:02}",
+            seconds / 3_600,
+            (seconds / 60) % 60,
+            seconds % 60
+        );
         if self.ui.page() == &Page::Live {
-            let seconds = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_secs() % 86_400)
-                .unwrap_or(0);
-            changed |= self.ui.live_clock(
-                format!(
-                    "{:02}:{:02}:{:02}",
-                    seconds / 3_600,
-                    (seconds / 60) % 60,
-                    seconds % 60
-                ),
-                self.live_network_speed.clone(),
-            );
+            changed |= self.ui.live_clock(clock, self.live_network_speed.clone());
+        } else if self.ui.page() == &Page::Home {
+            changed |= self.ui.home_clock(clock);
         }
         changed |= self.sync_remote_input();
         changed

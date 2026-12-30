@@ -1234,13 +1234,18 @@ impl Backend {
             ui::Action::AddressHistory(ui::InputKind::Subscription),
         ));
         if let Some(subscription) = &self.subscription {
-            items.extend(subscription.sources().map(|source| {
-                item(
-                    source.name(),
-                    format!("类型 {}", source.kind()),
-                    ui::Action::LoadHome(source.key().into()),
-                )
-            }));
+            items.extend(
+                subscription
+                    .sources()
+                    .filter(|source| source.selectable())
+                    .map(|source| {
+                        item(
+                            source.name(),
+                            format!("类型 {}", source.kind()),
+                            ui::Action::LoadHome(source.key().into()),
+                        )
+                    }),
+            );
         }
         Ok(items)
     }
@@ -2449,12 +2454,14 @@ impl Backend {
                     .filter(|id| {
                         self.subscription
                             .as_ref()
-                            .is_some_and(|s| s.source(id).is_some())
+                            .is_some_and(|s| s.source(id).is_some_and(|source| source.selectable()))
                     })
                     .or_else(|| {
-                        self.subscription
-                            .as_ref()
-                            .and_then(|s| s.sources().next().map(|s| s.key().to_owned()))
+                        self.subscription.as_ref().and_then(|s| {
+                            s.sources()
+                                .find(|source| source.selectable())
+                                .map(|source| source.key().to_owned())
+                        })
                     });
                 if let Some(source) = selected {
                     return self.run(generation, Command::Home { source }, token);
@@ -2919,8 +2926,10 @@ impl Backend {
                 )?;
                 page = Page::Catalog;
                 title = format!("影视目录 · 第 {position} 页");
-                items = ui::catalog_items(&id, &result);
-                let has_results = !items.is_empty();
+                let catalog = ui::catalog_items(&id, &result);
+                let has_results = !catalog.is_empty();
+                items = ui::category_filter_items(&id, &category, &result, &filters);
+                items.extend(catalog);
                 if position > 1 {
                     items.insert(
                         0,
@@ -3081,8 +3090,8 @@ impl Backend {
                             "screen_display": self.user.setting("screen_display")
                                 .map_err(|error| error.to_string())?
                                 .and_then(|value| value.as_u64())
-                                .filter(|value| *value < 3)
-                                .unwrap_or(0),
+                                .filter(|value| matches!(*value, 0 | 8))
+                                .unwrap_or(8),
                         }),
                     });
                 }
@@ -3158,8 +3167,8 @@ impl Backend {
                         .setting("screen_display")
                         .map_err(|error| error.to_string())?
                         .and_then(|value| value.as_u64())
-                        .filter(|value| *value < 3)
-                        .map_or_else(|| Value::from(0), Value::from),
+                        .filter(|value| matches!(*value, 0 | 8))
+                        .map_or_else(|| Value::from(8), Value::from),
                 );
                 fields.insert(
                     "play_time_step".into(),
@@ -3475,6 +3484,22 @@ impl Backend {
                         .set_setting(&key, Value::String(host.to_owned()))
                         .map_err(|error| error.to_string())?;
                     notice = Some("远程 TVBox 地址已保存".into());
+                } else if key == "play_render" {
+                    let render = value.as_u64().ok_or("播放渲染设置无效")?;
+                    if render != 1 {
+                        return Err("当前原生播放器只支持硬件渲染".into());
+                    }
+                    self.user
+                        .set_setting(&key, Value::from(render))
+                        .map_err(|error| error.to_string())?;
+                } else if key == "screen_display" {
+                    let display = value.as_u64().ok_or("屏幕显示设置无效")?;
+                    if !matches!(display, 0 | 8) {
+                        return Err("屏幕显示设置无效".into());
+                    }
+                    self.user
+                        .set_setting(&key, Value::from(display))
+                        .map_err(|error| error.to_string())?;
                 } else if key == "play_type" || key == "live_play_type" {
                     let kind = value.as_u64().ok_or("播放器类型无效")?;
                     if (key == "play_type" || key == "live_play_type")
@@ -3582,8 +3607,8 @@ impl Backend {
                     .setting("screen_display")
                     .map_err(|error| error.to_string())?
                     .and_then(|value| value.as_u64())
-                    .filter(|value| *value < 3)
-                    .unwrap_or(0);
+                    .filter(|value| matches!(*value, 0 | 8))
+                    .unwrap_or(8);
                 let play_type = self
                     .user
                     .setting("play_type")
@@ -3908,26 +3933,22 @@ impl Backend {
                         ),
                         item(
                             "播放渲染",
-                            match play_render {
-                                0 => "兼容渲染",
-                                2 => "低延迟渲染",
-                                _ => "硬件渲染",
-                            },
+                            if play_render == 1 { "硬件渲染" } else { "兼容渲染" },
                             ui::Action::Setting {
                                 key: "play_render".into(),
-                                value: Value::from((play_render + 1) % 3),
+                                // The legacy selector exposes one supported
+                                // producer mode. Keep older values readable,
+                                // but never advertise a mode the backend does
+                                // not implement.
+                                value: Value::from(1),
                             },
                         ),
                         item(
                             "屏幕显示",
-                            match screen_display {
-                                1 => "全屏",
-                                2 => "沉浸式",
-                                _ => "跟随系统",
-                            },
+                            if screen_display == 0 { "开启" } else { "关闭" },
                             ui::Action::Setting {
                                 key: "screen_display".into(),
-                                value: Value::from((screen_display + 1) % 3),
+                                value: Value::from(if screen_display == 0 { 8 } else { 0 }),
                             },
                         ),
                         item(

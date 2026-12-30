@@ -77,6 +77,21 @@ impl<'a> SourceRef<'a> {
     pub fn searchable(self) -> bool {
         self.fields.get("searchable").and_then(integer).unwrap_or(1) != 0
     }
+    /// Match the legacy source switch rule. Python sources are always
+    /// selectable because their endpoint supplies its own category model.
+    pub fn filterable(self) -> bool {
+        self.key().starts_with("py_")
+            || self.fields.get("filterable").and_then(integer).unwrap_or(1) == 1
+    }
+    pub fn selectable(self) -> bool {
+        self.filterable()
+            && !(self.kind() == 3
+                && self
+                    .api()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .contains("csp_allliveguard"))
+    }
 }
 
 impl Subscription {
@@ -253,5 +268,31 @@ mod tests {
         assert_eq!(subscription.sources().len(), 0);
         assert_eq!(subscription.issues()[0].problem, SiteProblem::NotArray);
         assert!(subscription.live_config().is_some());
+    }
+    #[test]
+    fn source_filterable_honors_legacy_flag_and_python_exception() {
+        let subscription = Subscription::parse(
+            "https://example.invalid/a.json",
+            br#"{"sites":[
+                {"key":"hidden","api":"https://example.invalid/a","filterable":0},
+                {"key":"py_demo","api":"https://example.invalid/b","type":3,"filterable":0},
+                {"key":"default","api":"https://example.invalid/c"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(!subscription.source("hidden").unwrap().filterable());
+        assert!(subscription.source("py_demo").unwrap().filterable());
+        assert!(subscription.source("default").unwrap().filterable());
+    }
+    #[test]
+    fn known_crash_python_source_is_not_selectable() {
+        let subscription = Subscription::parse(
+            "https://example.invalid/a.json",
+            br#"{"sites":[{"key":"bad","api":"csp_allliveguard","type":3}]}"#,
+        )
+        .unwrap();
+        let source = subscription.source("bad").unwrap();
+        assert!(source.filterable());
+        assert!(!source.selectable());
     }
 }

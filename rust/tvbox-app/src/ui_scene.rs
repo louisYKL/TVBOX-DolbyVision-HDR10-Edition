@@ -105,6 +105,8 @@ pub struct PlayerHud {
     pub aspect_label: String,
     pub subtitle_label: String,
     pub paused: bool,
+    /// Whether the legacy screen display OSD is visible.
+    pub screen_display: bool,
 }
 #[derive(Clone, Debug)]
 pub struct FormField {
