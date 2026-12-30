@@ -1548,10 +1548,13 @@ impl ActivityState {
         // selected render mode. Older records may contain either camelCase or
         // snake_case JSON, so update an object in place and preserve malformed
         // values verbatim for migration diagnostics.
-        let player_cfg = result
+        let inherited_player_cfg = result
             .get("playerCfg")
             .or_else(|| result.get("player_cfg"))
             .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| self.history.as_ref().map(|record| record.player_cfg.clone()));
+        let player_cfg = inherited_player_cfg
             .map(|value| {
                 let render = result
                     .get("play_render")
@@ -1560,6 +1563,24 @@ impl ActivityState {
                 match serde_json::from_str::<serde_json::Value>(value) {
                     Ok(serde_json::Value::Object(mut object)) => {
                         object.insert("pr".into(), serde_json::Value::from(render));
+                        if let Some(scale) = result
+                            .get("play_scale")
+                            .and_then(serde_json::Value::as_u64)
+                        {
+                            object.insert("sc".into(), serde_json::Value::from(scale));
+                        }
+                        if let Some(track) = result
+                            .get("audio_track")
+                            .and_then(serde_json::Value::as_u64)
+                        {
+                            object.insert("at".into(), serde_json::Value::from(track));
+                        }
+                        if let Some(track) = result
+                            .get("subtitle_track")
+                            .and_then(serde_json::Value::as_u64)
+                        {
+                            object.insert("st".into(), serde_json::Value::from(track));
+                        }
                         serde_json::Value::Object(object).to_string()
                     }
                     _ => value.to_owned(),
@@ -1570,7 +1591,27 @@ impl ActivityState {
                     .get("play_render")
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(1);
-                serde_json::json!({"pr": render}).to_string()
+                let mut object = serde_json::Map::new();
+                object.insert("pr".into(), serde_json::Value::from(render));
+                if let Some(scale) = result
+                    .get("play_scale")
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    object.insert("sc".into(), serde_json::Value::from(scale));
+                }
+                if let Some(track) = result
+                    .get("audio_track")
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    object.insert("at".into(), serde_json::Value::from(track));
+                }
+                if let Some(track) = result
+                    .get("subtitle_track")
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    object.insert("st".into(), serde_json::Value::from(track));
+                }
+                serde_json::Value::Object(object).to_string()
             });
         self.history = if !source.starts_with("__") {
             result

@@ -2865,7 +2865,18 @@ fn search_items() -> Vec<Item> {
     entries
 }
 pub fn search_items_with_history(values: &[String]) -> Vec<Item> {
+    search_items_with_history_and_hot(values, &[])
+}
+pub fn search_items_with_history_and_hot(values: &[String], hot: &[String]) -> Vec<Item> {
     let mut entries = search_items();
+    let mut seen = std::collections::HashSet::new();
+    for value in hot {
+        let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        if value.is_empty() || !seen.insert(value.clone()) || entries.len() >= 72 {
+            continue;
+        }
+        entries.push(item(value.clone(), CardStyle::SearchWord, Action::Search(value)));
+    }
     entries.extend(search_history_items(values));
     entries
 }

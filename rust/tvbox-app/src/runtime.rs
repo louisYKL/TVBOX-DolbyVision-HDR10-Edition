@@ -845,6 +845,7 @@ struct Backend {
     jar_artifacts: HashMap<String, JarArtifact>,
     proxy: crate::proxy::ProxyBridge,
     m3u8_source: Option<String>,
+    hot_words: Option<(std::time::Instant, Vec<String>)>,
 }
 impl Backend {
     fn wallpaper_url(&self) -> Result<Option<String>, String> {
@@ -912,6 +913,7 @@ impl Backend {
             jar_artifacts: HashMap::new(),
             proxy,
             m3u8_source: None,
+            hot_words: None,
         };
         if let Some(stored) = backend
             .configuration
@@ -2065,6 +2067,50 @@ impl Backend {
         })
     }
 
+    /// Refresh the legacy Douban hot word rail with a small, cancellable
+    /// request. A provider outage simply leaves the deterministic local words
+    /// visible on the search screen.
+    fn remote_hot_words(&mut self, token: &CancellationToken) -> Result<Vec<String>, String> {
+        if let Some((updated, words)) = &self.hot_words {
+            if updated.elapsed() < std::time::Duration::from_secs(600) {
+                return Ok(words.clone());
+            }
+        }
+        let transport = self
+            .http
+            .with_maximum_timeout(std::time::Duration::from_secs(4))
+            .map_err(|error| error.to_string())?;
+        let request = Request::builder(
+            "https://movie.douban.com/j/search_subjects?type=tv&tag=%E7%83%AD%E9%97%A8&sort=recommend&page_limit=20&page_start=0",
+        )
+        .map_err(|error| error.to_string())?
+        .header("accept", "application/json")
+        .map_err(|error| error.to_string())?
+        .max_response_body_bytes(256 * 1024)
+        .cancellation_token(network_token(token))
+        .build()
+        .map_err(|error| error.to_string())?;
+        let response = NetworkClient::new(transport)
+            .execute(request)
+            .map_err(|error| error.to_string())?;
+        if !(200..=299).contains(&response.status()) {
+            return Err(format!("hot words returned HTTP {}", response.status()));
+        }
+        let document: Value = serde_json::from_slice(response.body()).map_err(|error| error.to_string())?;
+        let words: Vec<String> = document
+            .get("subjects")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|subject| subject.get("title").and_then(Value::as_str))
+            .map(|value| value.chars().take(128).collect::<String>())
+            .filter(|value| !value.trim().is_empty())
+            .take(20)
+            .collect();
+        self.hot_words = Some((std::time::Instant::now(), words.clone()));
+        Ok(words)
+    }
+
     fn purify_m3u8_result(
         &mut self,
         result: Value,
@@ -3030,12 +3076,32 @@ impl Backend {
                     .into_iter()
                     .filter_map(|value| value.as_str().map(str::to_owned))
                     .collect::<Vec<_>>();
+                let hot = match self.remote_hot_words(token) {
+                    Ok(words) if !words.is_empty() => {
+                        let _ = self.user.set_setting(
+                            "search_hot_words",
+                            Value::Array(words.iter().cloned().map(Value::String).collect()),
+                        );
+                        words
+                    }
+                    _ => self
+                        .user
+                        .setting("search_hot_words")
+                        .ok()
+                        .flatten()
+                        .and_then(|value| value.as_array().cloned())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|value| value.as_str().map(str::to_owned))
+                        .take(20)
+                        .collect(),
+                };
                 return Ok(Event::Items {
                     generation,
                     page: Page::Search,
                     source: None,
                     title: "搜索".into(),
-                    items: ui::search_items_with_history(&history),
+                    items: ui::search_items_with_history_and_hot(&history, &hot),
                     message: String::new(),
                     wallpaper: self.wallpaper_url()?,
                     live_options: None,
@@ -3192,6 +3258,22 @@ impl Backend {
                 fields.insert("flag".into(), Value::String(playback_flag));
                 fields.insert("play_index".into(), Value::from(play_index));
                 fields.insert("resume_ms".into(), Value::from(resume));
+                if let Some(track) = history_player_cfg
+                    .as_ref()
+                    .and_then(|value| value.get("at"))
+                    .and_then(Value::as_u64)
+                {
+                    fields.entry("audio_track").or_insert(Value::from(track));
+                }
+                if let Some(track) = history_player_cfg
+                    .as_ref()
+                    .and_then(|value| value.get("st"))
+                    .and_then(Value::as_u64)
+                {
+                    fields
+                        .entry("subtitle_track")
+                        .or_insert(Value::from(track));
+                }
                 fields.insert(
                     "previous_id".into(),
                     previous_id.map_or(Value::Null, Value::String),
