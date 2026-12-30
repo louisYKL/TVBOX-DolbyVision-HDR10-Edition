@@ -3401,6 +3401,20 @@ mod tests {
         assert!(matches!(&items[0].action, Action::Search(value) if value == "第一 部"));
     }
     #[test]
+    fn category_items_carry_bounded_provider_filters() {
+        let items = category_items(
+            "source",
+            &serde_json::json!({
+                "class": [{"type_id": "movie", "type_name": "电影", "filters": {"area": "全部", "year": "2025"}}]
+            }),
+        );
+        let Action::Category { filters, .. } = &items[0].action else {
+            panic!("category action missing");
+        };
+        assert_eq!(filters["area"], "全部");
+        assert_eq!(filters["year"], "2025");
+    }
+    #[test]
     fn remote_and_touch_select_the_same_physical_target_at_4k() {
         let mut ui = UiController::new();
         let scene = ui.scene();
