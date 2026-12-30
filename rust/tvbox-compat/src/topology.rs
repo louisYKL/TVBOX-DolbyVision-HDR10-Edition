@@ -68,9 +68,10 @@ impl DeviceTopology {
             python_workers,
             local_server_workers,
         ) = if is_64bit {
-            // 64-bit: scale all the way up to 128 threads cleanly.
+            // Network requests are I/O bound. Keep a small bounded fanout so a
+            // high core count does not create dozens of 512 KiB stacks for one search.
             let cpu = usable.min(MAX_SUPPORTED_THREADS);
-            let net = (logical_cores.saturating_mul(2)).clamp(2, MAX_SUPPORTED_THREADS);
+            let net = (logical_cores.saturating_mul(2)).clamp(2, 16);
             // Script engines retain their memory/process ceilings even on a
             // 128-core device; native parsing/crypto work scales in the CPU pool.
             let compat = usable.min(3);
@@ -82,7 +83,8 @@ impl DeviceTopology {
             // 32-bit (armeabi-v7a): protect 3–4 GiB VA space and ~160 MiB RSS target,
             // while still utilizing all cores of 4/8/16+ core ARMv7 hardware.
             let cpu = usable.min(16);
-            let net = (logical_cores.saturating_mul(2)).clamp(2, 32);
+            // ARM32 has a tighter virtual address budget and uses fewer I/O workers.
+            let net = (logical_cores.saturating_mul(2)).clamp(2, 8);
             let compat = usable.min(3);
             // Keep QuickJS <= 3 (<= 48 MiB) and Python <= 2 on 32-bit.
             let qjs = usable.min(3);
@@ -134,14 +136,14 @@ mod tests {
         assert_eq!(many.logical_cores, 128);
         assert_eq!(many.cpu_workers, 127);
         assert_eq!(many.compat_workers, 3);
-        assert_eq!(many.network_workers, 128);
+        assert_eq!(many.network_workers, 16);
         assert_eq!(many.quickjs_workers, 3);
         assert_eq!(many.python_workers, 2);
         assert_eq!(many.worker_stack_bytes, STACK_SIZE_64BIT);
 
         let over = DeviceTopology::for_arch(256, true);
         assert_eq!(over.logical_cores, MAX_SUPPORTED_THREADS);
-        assert_eq!(over.network_workers, MAX_SUPPORTED_THREADS);
+        assert_eq!(over.network_workers, 16);
     }
 
     #[test]
@@ -163,7 +165,7 @@ mod tests {
     fn stays_memory_safe_on_32bit_across_all_core_counts() {
         let octa32 = DeviceTopology::for_arch(8, false);
         assert_eq!(octa32.cpu_workers, 7);
-        assert_eq!(octa32.network_workers, 16);
+        assert_eq!(octa32.network_workers, 8);
         assert_eq!(octa32.quickjs_workers, 3);
         assert_eq!(octa32.python_workers, 2);
         assert_eq!(octa32.worker_stack_bytes, STACK_SIZE_32BIT);
@@ -171,7 +173,7 @@ mod tests {
         let many32 = DeviceTopology::for_arch(128, false);
         assert_eq!(many32.logical_cores, 128);
         assert_eq!(many32.cpu_workers, 16);
-        assert_eq!(many32.network_workers, 32);
+        assert_eq!(many32.network_workers, 8);
         assert_eq!(many32.quickjs_workers, 3);
         assert_eq!(many32.python_workers, 2);
     }
