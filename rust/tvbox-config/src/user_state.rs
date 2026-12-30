@@ -1042,7 +1042,7 @@ mod tests {
                 .history("legacy-source", "v1")
                 .unwrap()
                 .unwrap()
-                .position_ms,
+                .play_index,
             77
         );
         std::fs::remove_dir_all(directory).unwrap();

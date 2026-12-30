@@ -6,6 +6,70 @@ use serde_json::Value;
 use std::collections::HashSet;
 use tvbox_network::{CancellationToken, NetworkClient, RedirectPolicy, Request, ReqwestTransport};
 
+/// Normalize a bounded HLS playlist before it reaches the native decoder.
+/// Relative media and key URLs are resolved against the effective playlist
+/// URL. Ad cue blocks are removed only when they carry an explicit cue or ad
+/// marker, so ordinary discontinuities remain valid HLS.
+pub fn purify_m3u8(base_url: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+    const MAX_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
+    if body.len() > MAX_PLAYLIST_BYTES {
+        return Err("M3U8 清单超过大小限制".into());
+    }
+    let text = std::str::from_utf8(body).map_err(|_| "M3U8 清单不是 UTF-8")?;
+    if !text.trim_start_matches('\u{feff}').starts_with("#EXTM3U") {
+        return Err("M3U8 清单缺少 EXTM3U 标记".into());
+    }
+    let base = url::Url::parse(base_url).map_err(|_| "M3U8 基准 URL 无效")?;
+    let mut output = String::with_capacity(body.len().min(MAX_PLAYLIST_BYTES));
+    let mut skip_ad = false;
+    for line in text.lines().take(131_072) {
+        let trimmed = line.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("#EXT-X-CUE-OUT")
+            || upper.starts_with("#EXT-X-AD")
+            || (upper.starts_with("#EXT-X-DATERANGE") && upper.contains("CLASS=\"AD"))
+        {
+            skip_ad = true;
+            continue;
+        }
+        if upper.starts_with("#EXT-X-CUE-IN") {
+            skip_ad = false;
+            continue;
+        }
+        if skip_ad {
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut normalized = line.to_owned();
+        if trimmed.starts_with('#') {
+            for (attribute, quote) in [("URI=\"", '"'), ("URI='", '\'')] {
+                if let Some(start) = normalized.find(attribute) {
+                    let value_start = start + attribute.len();
+                    if let Some(end_rel) = normalized[value_start..].find(quote) {
+                        let end = value_start + end_rel;
+                        if let Ok(url) = base.join(&normalized[value_start..end]) {
+                            normalized.replace_range(value_start..end, url.as_str());
+                        }
+                    }
+                }
+            }
+        } else if let Ok(url) = base.join(trimmed) {
+            normalized = url.to_string();
+        }
+        output.push_str(&normalized);
+        output.push('\n');
+        if output.len() > MAX_PLAYLIST_BYTES {
+            return Err("净化后的 M3U8 清单超过大小限制".into());
+        }
+    }
+    if output.is_empty() {
+        return Err("M3U8 清单为空".into());
+    }
+    Ok(output.into_bytes())
+}
+
 pub fn resolve(
     mut result: Value,
     parsers: Option<&Value>,
@@ -223,7 +287,7 @@ fn is_media_url(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_parser_response;
+    use super::{decode_parser_response, purify_m3u8};
 
     #[test]
     fn parser_response_accepts_json_string_and_html_video() {
@@ -238,5 +302,25 @@ mod tests {
             .unwrap()["url"],
             "https://media.example/movie.mp4"
         );
+    }
+
+    #[test]
+    fn m3u8_purifier_resolves_segments_and_removes_explicit_ad_cues() {
+        let body = br#"#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-CUE-OUT:10
+#EXTINF:5,
+ad.ts
+#EXT-X-CUE-IN
+#EXTINF:5,
+episode/001.ts
+#EXT-X-KEY:METHOD=AES-128,URI="keys/key.bin"
+"#;
+        let output =
+            String::from_utf8(purify_m3u8("https://media.example/live/index.m3u8", body).unwrap())
+                .unwrap();
+        assert!(!output.contains("ad.ts"));
+        assert!(output.contains("https://media.example/live/episode/001.ts"));
+        assert!(output.contains("https://media.example/live/keys/key.bin"));
     }
 }
