@@ -214,6 +214,15 @@ class Spider(Base):
         with self.assertRaises(w.ProtocolError): w.Response({"status": 200, "headers": {}, "body_base64": "bad!"})
         with self.assertRaises(w.UnsupportedSdk): w.DomNode("x").getparent()
 
+    def test_response_headers_and_bounded_content_iteration_match_requests(self):
+        response = w.Response({"status": 200, "headers": {"Content-Type": "text/plain"},
+                               "body_base64": base64.b64encode(b"abcdef").decode("ascii")})
+        self.assertEqual(response.headers["content-type"], "text/plain")
+        self.assertEqual(response.headers.get("CONTENT-TYPE"), "text/plain")
+        self.assertEqual(list(response.iter_content(2)), [b"ab", b"cd", b"ef"])
+        self.assertTrue(response)
+        response.close()
+
 
 if __name__ == "__main__":
     unittest.main()

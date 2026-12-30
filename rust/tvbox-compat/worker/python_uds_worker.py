@@ -165,9 +165,12 @@ class Response:
             raise ProtocolError("HTTP host must return status/headers/body_base64")
         self.status_code = data["status"]
         self.status = self.status_code
-        self.headers = data.get("headers")
-        if type(self.headers) is not dict or not all(type(k) is str and type(v) is str for k, v in self.headers.items()):
+        headers = data.get("headers")
+        if type(headers) is not dict or not all(type(k) is str and type(v) is str for k, v in headers.items()):
             raise ProtocolError("invalid HTTP headers")
+        # requests exposes a case insensitive mapping.  Keep the wire payload
+        # bounded while accepting the mixed casing used by existing spiders.
+        self.headers = _HeaderMap(headers)
         body = data.get("body_base64")
         if type(body) is not str:
             raise ProtocolError("missing HTTP body_base64")
@@ -201,12 +204,27 @@ class Response:
         for line in self.content.splitlines():
             yield line.decode(self.encoding, errors="replace") if decode_unicode else line
 
+    def iter_content(self, chunk_size=1, decode_unicode=False):
+        if type(chunk_size) is not int or chunk_size <= 0:
+            raise UnsupportedSdk("requests.Response.iter_content chunk_size must be positive")
+        if type(decode_unicode) is not bool:
+            raise UnsupportedSdk("requests.Response.iter_content decode_unicode must be boolean")
+        for offset in range(0, len(self.content), chunk_size):
+            chunk = self.content[offset:offset + chunk_size]
+            yield chunk.decode(self.encoding, errors="replace") if decode_unicode else chunk
+
     def json(self):
         return _decode(self.content)
 
     def raise_for_status(self):
         if self.status_code >= 400:
             raise RuntimeError("HTTP status " + str(self.status_code))
+
+    def __bool__(self):
+        return self.ok
+
+    def close(self):
+        return None
 
     def __getattr__(self, name):
         raise UnsupportedSdk("requests.Response." + name + " is not implemented")
@@ -219,6 +237,33 @@ _STATUS_REASONS = {
     404: "Not Found", 408: "Request Timeout", 429: "Too Many Requests",
     500: "Internal Server Error", 502: "Bad Gateway", 503: "Service Unavailable",
 }
+
+
+class _HeaderMap(dict):
+    """Small case insensitive header map compatible with requests access."""
+    @staticmethod
+    def _key(key):
+        return key.casefold() if type(key) is str else key
+
+    def __getitem__(self, key):
+        wanted = self._key(key)
+        for actual, value in dict.items(self):
+            if self._key(actual) == wanted:
+                return value
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def __contains__(self, key):
+        try:
+            self[key]
+            return True
+        except KeyError:
+            return False
 
 
 def _http(method, url, params=None, data=None, json=None, headers=None, cookies=None,
