@@ -69,6 +69,9 @@ impl PacketBudget {
 pub struct SessionConfig {
     pub video: TrackSelection,
     pub audio: TrackSelection,
+    /// Optional FFmpeg container subtitle stream. NDK extractor subtitles
+    /// remain unavailable because MediaExtractor does not expose decoded text.
+    pub subtitle: TrackSelection,
     pub audio_mode: AudioMode,
     pub video_budget: PacketBudget,
     pub audio_budget: PacketBudget,
@@ -84,6 +87,7 @@ impl Default for SessionConfig {
         Self {
             video: TrackSelection::Auto,
             audio: TrackSelection::Auto,
+            subtitle: TrackSelection::Disabled,
             audio_mode: AudioMode::PcmStereo,
             video_budget: PacketBudget {
                 bytes: 8 * 1024 * 1024,
@@ -173,6 +177,7 @@ pub enum SessionError {
     AudioDrainTimeout,
     AudioWriteTimeout,
     WindowDataspace,
+    WindowGeometry(i32),
     Allocation,
 }
 #[derive(Clone, Debug)]
@@ -191,6 +196,15 @@ pub enum SessionEvent {
     /// picker even though their rendering remains owned by tvbox-subtitle.
     EmbeddedTracks {
         tracks: Vec<TrackInfo>,
+    },
+    /// A bounded text subtitle packet from the selected FFmpeg subtitle
+    /// stream. The app converts these packets into its shared subtitle track.
+    EmbeddedSubtitle {
+        generation: u64,
+        track: usize,
+        pts_us: i64,
+        duration_us: i64,
+        text: String,
     },
     Prepared {
         video: Option<TrackInfo>,
@@ -589,6 +603,12 @@ pub mod android {
     extern "C" {
         fn ANativeWindow_acquire(window: *mut c_void);
         fn ANativeWindow_release(window: *mut c_void);
+        fn ANativeWindow_setBuffersGeometry(
+            window: *mut c_void,
+            width: i32,
+            height: i32,
+            format: i32,
+        ) -> i32;
     }
     struct WindowReference(NonNull<c_void>);
     unsafe impl Send for WindowReference {}
@@ -668,6 +688,32 @@ pub mod android {
         /// reference was released, with no future session calls into that window.
         pub fn is_released(&self) -> bool {
             self.life.released.load(Ordering::Acquire)
+        }
+        /// Request producer buffer dimensions without changing the UI child
+        /// surface. The consumer remains full size and SurfaceFlinger applies
+        /// the codec scaling policy. Drivers may reject a live resize.
+        pub fn set_buffers_geometry(&self, width: u32, height: u32) -> Result<(), SessionError> {
+            if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+                return Err(SessionError::InvalidConfig);
+            }
+            let width = i32::try_from(width).map_err(|_| SessionError::InvalidConfig)?;
+            let height = i32::try_from(height).map_err(|_| SessionError::InvalidConfig)?;
+            let storage = lock(&self.life.gate);
+            if self.is_revoked() {
+                return Err(SessionError::VideoWindowRevoked);
+            }
+            let reference = storage
+                .reference
+                .as_ref()
+                .ok_or(SessionError::VideoWindowRevoked)?;
+            let status = unsafe {
+                ANativeWindow_setBuffersGeometry(reference.0.as_ptr(), width, height, 0)
+            };
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(SessionError::WindowGeometry(status))
+            }
         }
         /// For a background lifecycle waiter, not the UI thread. Polls atomics
         /// only; timeout=false never means the consumer can safely be destroyed.
@@ -1530,6 +1576,83 @@ pub mod android {
         Ok(None)
     }
 
+    fn select_embedded_subtitle(
+        extractor: &DemuxBackend,
+        choice: TrackSelection,
+    ) -> Result<Option<TrackInfo>, SessionError> {
+        if choice == TrackSelection::Disabled {
+            return Ok(None);
+        }
+        let DemuxBackend::Ffmpeg(demux) = extractor else {
+            if let TrackSelection::Index(index) = choice {
+                return Err(SessionError::InvalidTrack {
+                    kind: TrackKind::Subtitle,
+                    index,
+                });
+            }
+            return Ok(None);
+        };
+        for track in demux.tracks() {
+            if !matches!(track.kind, ffmpeg::TrackKind::Subtitle)
+                || matches!(choice, TrackSelection::Index(index) if index != track.index)
+            {
+                continue;
+            }
+            return Ok(Some(TrackInfo {
+                index: track.index,
+                kind: TrackKind::Subtitle,
+                mime: track.mime.unwrap_or("text/plain").into(),
+                duration_us: demux.duration_us(),
+                width: None,
+                height: None,
+            }));
+        }
+        if let TrackSelection::Index(index) = choice {
+            Err(SessionError::InvalidTrack {
+                kind: TrackKind::Subtitle,
+                index,
+            })
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn embedded_subtitle_text(bytes: &[u8], mime: &str) -> Option<String> {
+        if bytes.is_empty() || bytes.len() > 16 * 1024 || mime.contains("pgs") {
+            return None;
+        }
+        let mut text = String::from_utf8_lossy(bytes).into_owned();
+        if text.starts_with("Dialogue:") {
+            // ASS packets contain nine comma-delimited style fields before
+            // the dialogue text. Keep commas in the actual subtitle body.
+            let mut commas = 0;
+            let mut split = None;
+            for (index, byte) in text.bytes().enumerate() {
+                if byte == b',' {
+                    commas += 1;
+                    if commas == 9 {
+                        split = Some(index + 1);
+                        break;
+                    }
+                }
+            }
+            text = split.and_then(|at| text.get(at..)).unwrap_or("").into();
+        }
+        let text: String = text
+            .chars()
+            .filter(|character| !matches!(character, '\0' | '\r'))
+            .collect();
+        let text = text.trim_matches(['\n', ' ', '\t']).trim();
+        if text.is_empty()
+            || text
+                .chars()
+                .any(|character| character.is_control() && character != '\n' && character != '\t')
+        {
+            return None;
+        }
+        Some(text.chars().take(4096).collect())
+    }
+
     fn demux(
         mut extractor: DemuxBackend,
         window: Option<VideoWindow>,
@@ -1564,6 +1687,7 @@ pub mod android {
         }
         let video = select(&mut extractor, config.video, TrackKind::Video)?;
         let audio = select(&mut extractor, config.audio, TrackKind::Audio)?;
+        let subtitle = select_embedded_subtitle(&extractor, config.subtitle)?;
         if video.is_none() && audio.is_none() {
             return Err(SessionError::NoTracks);
         }
@@ -1572,11 +1696,13 @@ pub mod android {
         }
         let video_info = video.as_ref().map(|s| s.info.clone());
         let audio_info = audio.as_ref().map(|s| s.info.clone());
+        let subtitle_info = subtitle.clone();
         let mut ffmpeg_configs = Vec::new();
         if let DemuxBackend::Ffmpeg(demux) = &mut extractor {
             let indices: Vec<_> = video_info
                 .iter()
                 .chain(audio_info.iter())
+                .chain(subtitle_info.iter())
                 .map(|v| v.index)
                 .collect();
             demux.select_tracks(&indices).map_err(ffmpeg_error)?;
@@ -1584,7 +1710,9 @@ pub mod android {
                 demux
                     .tracks()
                     .iter()
-                    .filter(|t| indices.contains(&t.index))
+                    .filter(|t| {
+                        indices.contains(&t.index) && !matches!(t.kind, ffmpeg::TrackKind::Subtitle)
+                    })
                     .cloned(),
             );
         }
@@ -1765,6 +1893,11 @@ pub mod android {
                         Some(TrackKind::Video)
                     } else if audio_info.as_ref().is_some_and(|t| t.index == info.track) {
                         Some(TrackKind::Audio)
+                    } else if subtitle_info
+                        .as_ref()
+                        .is_some_and(|t| t.index == info.track)
+                    {
+                        Some(TrackKind::Subtitle)
                     } else {
                         None
                     };
@@ -1777,6 +1910,26 @@ pub mod android {
                         source_queue.recycle(ffmpeg_pending.take().unwrap().1);
                         continue;
                     };
+                    if kind == TrackKind::Subtitle {
+                        let (_, storage, packet) = ffmpeg_pending.take().unwrap();
+                        let pts_us = packet.pts_us.or(packet.dts_us).unwrap_or(0);
+                        let mime = subtitle_info
+                            .as_ref()
+                            .filter(|track| track.index == packet.track)
+                            .map(|track| track.mime.as_str())
+                            .unwrap_or("text/plain");
+                        if let Some(text) = embedded_subtitle_text(&storage[..packet.size], mime) {
+                            shared.event(SessionEvent::EmbeddedSubtitle {
+                                generation,
+                                track: packet.track,
+                                pts_us,
+                                duration_us: packet.duration_us.max(1_000),
+                                text,
+                            });
+                        }
+                        source_queue.recycle(storage);
+                        continue;
+                    }
                     let queue = if kind == TrackKind::Video {
                         video_queue.as_ref().unwrap()
                     } else {

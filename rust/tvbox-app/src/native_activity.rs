@@ -17,6 +17,15 @@ use crate::{shell, ui::UiController, ui_scene::UiScene};
 use std::ffi::CStr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
+
+fn format_srt_time(milliseconds: i64) -> String {
+    let milliseconds = milliseconds.max(0) as u64;
+    let hours = milliseconds / 3_600_000;
+    let minutes = (milliseconds / 60_000) % 60;
+    let seconds = (milliseconds / 1_000) % 60;
+    let millis = milliseconds % 1_000;
+    format!("{hours:02}:{minutes:02}:{seconds:02},{millis:03}")
+}
 use tvbox_player::session::{
     android::{PlaybackSession, VideoWindow},
     SessionCommand, SessionConfig, SessionEvent, TrackSelection,
@@ -541,6 +550,9 @@ struct ActivityState {
     media: Option<PlaybackSession>,
     retiring_media: Option<PlaybackSession>,
     pending_player: Option<(u64, String, serde_json::Value)>,
+    current_play: Option<(String, serde_json::Value)>,
+    embedded_srt: String,
+    embedded_subtitle_enabled: bool,
     live_fallbacks: Vec<String>,
     live_base: Option<(u64, String, serde_json::Value)>,
     preview_requested: bool,
@@ -556,6 +568,8 @@ struct ActivityState {
     subtitle_offset: i64,
     source_serial: u64,
     subtitle_serial: u64,
+    aspect_mode: tvbox_player::aspect::AspectMode,
+    video_size: Option<(u32, u32)>,
     controls_touched: std::time::Instant,
     controls_hidden: bool,
     painted_controls: std::cell::Cell<bool>,
@@ -580,6 +594,23 @@ impl ActivityState {
             snapshot.surface_height.max(0) as u32,
         )
         .with_content(self.content_rect)
+    }
+    fn measured_video_rect(&self) -> Option<UiRect> {
+        let (source_width, source_height) = self.video_size?;
+        let snapshot = self.shell.snapshot();
+        let rect = tvbox_player::aspect::measure(
+            snapshot.surface_width.max(0) as u32,
+            snapshot.surface_height.max(0) as u32,
+            source_width,
+            source_height,
+            self.aspect_mode,
+        );
+        (!rect.is_empty()).then_some(UiRect {
+            x: rect.x as f32,
+            y: rect.y as f32,
+            w: rect.width as f32,
+            h: rect.height as f32,
+        })
     }
     fn remote_input_target(
         kind: crate::ui::InputKind,
@@ -955,6 +986,38 @@ impl ActivityState {
                 .error(generation, "该播放信息要求解析服务，不能伪装成直连视频");
             return;
         }
+        let play_type = result
+            .get("play_type")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if play_type == 13 {
+            let host = result
+                .get("remote_tvbox_host")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if host.is_empty() {
+                self.ui.error(generation, "附近 TVBox 尚未配置");
+                return;
+            }
+            let headers = result
+                .get("header")
+                .or_else(|| result.get("headers"))
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let Some(url) = result.get("url").and_then(serde_json::Value::as_str) else {
+                self.ui.error(generation, "远程推送缺少媒体地址");
+                return;
+            };
+            self.request(runtime::Command::RemotePush {
+                host,
+                url: url.to_owned(),
+                headers,
+            });
+            self.ui.player_status("正在推送到附近 TVBox…".into());
+            return;
+        }
+        self.current_play = Some((source.clone(), result.clone()));
         let seek_step_seconds = result
             .get("play_time_step")
             .and_then(serde_json::Value::as_u64)
@@ -1040,6 +1103,20 @@ impl ActivityState {
                 action: Action::SubtitleOff,
             },
         ]);
+        if source == "__live" {
+            controls.extend([
+                Item {
+                    card: UiCard::glass("直播回退 30 秒", "需要流媒体提供时移窗口")
+                        .styled(crate::ui_scene::CardStyle::PlayerControl),
+                    action: Action::LiveTimeshift(-30),
+                },
+                Item {
+                    card: UiCard::glass("直播前进 30 秒", "需要流媒体提供时移窗口")
+                        .styled(crate::ui_scene::CardStyle::PlayerControl),
+                    action: Action::LiveTimeshift(30),
+                },
+            ]);
+        }
         self.cancel_pointer();
         self.show_controls();
         self.source_serial = self.source_serial.wrapping_add(1).max(1);
@@ -1156,6 +1233,10 @@ impl ActivityState {
             });
         }
         self.video_visible = false;
+        self.video_size = None;
+        self.embedded_srt.clear();
+        self.embedded_subtitle_enabled = true;
+        self.subtitle = None;
         self.media_duration_us = None;
         self.subtitle_font_scale = result
             .get("subtitle_text_size")
@@ -1167,6 +1248,12 @@ impl ActivityState {
             .and_then(serde_json::Value::as_i64)
             .map(|delay| delay.clamp(-120_000, 120_000))
             .unwrap_or(0);
+        self.aspect_mode = tvbox_player::aspect::AspectMode::from_index(
+            result
+                .get("play_scale")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        );
         if let Some(media) = self.media.take() {
             let _ = media.revoke_video_window();
             self.retiring_media = Some(media);
@@ -1239,10 +1326,17 @@ impl ActivityState {
             .and_then(|index| usize::try_from(index).ok())
             .map(TrackSelection::Index)
             .unwrap_or(TrackSelection::Auto);
+        let subtitle_track = result
+            .get("subtitle_track")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|index| usize::try_from(index).ok())
+            .map(TrackSelection::Index)
+            .unwrap_or(TrackSelection::Disabled);
         let config = SessionConfig {
             autoplay: true,
             video: video_track,
             audio: audio_track,
+            subtitle: subtitle_track,
             video_scaling_mode,
             ..SessionConfig::default()
         };
@@ -1391,6 +1485,39 @@ impl ActivityState {
             self.ui.player_speed(speed_milli);
         }
     }
+    fn select_track(&mut self, kind: tvbox_player::session::TrackKind, index: usize) {
+        if !matches!(
+            kind,
+            tvbox_player::session::TrackKind::Audio | tvbox_player::session::TrackKind::Subtitle
+        ) {
+            return;
+        }
+        let Some((source, mut result)) = self.current_play.clone() else {
+            self.ui.player_status("当前播放没有可切换的轨道".into());
+            return;
+        };
+        let key = match kind {
+            tvbox_player::session::TrackKind::Audio => "audio_track",
+            tvbox_player::session::TrackKind::Subtitle => "subtitle_track",
+            _ => return,
+        };
+        // Track changes reopen the demuxer. Carry the current playback clock
+        // into the replacement session so selecting a track never jumps back
+        // to the beginning of a long program.
+        if let Some(position_us) = self
+            .media
+            .as_ref()
+            .and_then(|media| media.snapshot().ok())
+            .map(|snapshot| snapshot.position_us.max(0))
+        {
+            result["resume_ms"] = serde_json::Value::from((position_us / 1_000) as u64);
+        }
+        result[key] = serde_json::Value::from(index as u64);
+        // Reopening the same source applies the new decoder selection on the
+        // demux worker. The old session is revoked before the replacement is
+        // opened, so no two audio/video producers overlap.
+        self.prepare_player(self.ui.generation(), source, result);
+    }
     fn poll_media(&mut self) -> bool {
         self.open_pending_player();
         let draw_hud =
@@ -1426,6 +1553,31 @@ impl ActivityState {
                 }
                 match event {
                     SessionEvent::Prepared { video, audio } => {
+                        self.video_size = video
+                            .as_ref()
+                            .and_then(|track| track.width.zip(track.height));
+                        // Keep the primary UI surface full size. The producer
+                        // geometry hint is applied only after the codec knows
+                        // the source dimensions, and failures are tolerated on
+                        // devices that disallow a live buffer resize.
+                        if let Some((source_width, source_height)) = self.video_size {
+                            if let Some(control) = media.video_window_control() {
+                                let (width, height) = match self.aspect_mode {
+                                    tvbox_player::aspect::AspectMode::Original => {
+                                        (source_width, source_height)
+                                    }
+                                    tvbox_player::aspect::AspectMode::Fill => {
+                                        let snapshot = self.shell.snapshot();
+                                        (
+                                            snapshot.surface_width.max(1) as u32,
+                                            snapshot.surface_height.max(1) as u32,
+                                        )
+                                    }
+                                    _ => (source_width, source_height),
+                                };
+                                let _ = control.set_buffers_geometry(width, height);
+                            }
+                        }
                         let duration_ms = video
                             .as_ref()
                             .and_then(|track| track.duration_us)
@@ -1451,6 +1603,45 @@ impl ActivityState {
                             let _ = media.command(SessionCommand::Seek { position_us });
                         }
                         changed = true;
+                    }
+                    SessionEvent::EmbeddedTracks { tracks } => {
+                        changed |= self.ui.append_player_tracks(self.ui.generation(), &tracks);
+                    }
+                    SessionEvent::EmbeddedSubtitle {
+                        generation,
+                        track: _,
+                        pts_us,
+                        duration_us,
+                        text,
+                    } => {
+                        if generation != self.ui.generation() || !self.embedded_subtitle_enabled {
+                            continue;
+                        }
+                        let start = pts_us.max(0) / 1000;
+                        let end = start.saturating_add(duration_us.max(1_000) / 1000);
+                        let number = self.embedded_srt.matches("\n\n").count() + 1;
+                        if self
+                            .embedded_srt
+                            .len()
+                            .saturating_add(text.len())
+                            .saturating_add(64)
+                            <= 1024 * 1024
+                            && number <= 4096
+                        {
+                            self.embedded_srt.push_str(&format!(
+                                "{number}\n{} --> {}\n{text}\n\n",
+                                format_srt_time(start),
+                                format_srt_time(end),
+                            ));
+                            if let Ok(track) = crate::subtitle::Track::load(
+                                self.embedded_srt.as_bytes(),
+                                crate::subtitle::Format::Srt,
+                            ) {
+                                self.subtitle = Some(crate::subtitle::SubtitleHandle::new(track));
+                                self.subtitle_serial = self.subtitle_serial.wrapping_add(1).max(1);
+                                changed = true;
+                            }
+                        }
                     }
                     SessionEvent::StateChanged { state, .. } => {
                         self.media_status = format!("{state:?}");
@@ -1511,7 +1702,10 @@ impl ActivityState {
         self.cancel_pointer();
         self.save_history(true);
         self.pending_player = None;
+        self.current_play = None;
         self.video_visible = false;
+        self.video_size = None;
+        self.embedded_srt.clear();
         self.timer(false);
         for media in [&self.media, &self.retiring_media].into_iter().flatten() {
             let _ = media.revoke_video_window();
@@ -1584,16 +1778,7 @@ impl ActivityState {
                 self.request(runtime::Command::ToggleSearchSource(source))
             }
             Action::RemoteSearch => {
-                let (address, code) = self.management.credentials();
-                let address = address
-                    .map(|a| format!("http://{a}"))
-                    .unwrap_or_else(|| "本地管理不可用".into());
-                self.ui.description(
-                    "远程搜索",
-                    format!(
-                        "在同一局域网打开 {address}\n访问码: {code}\n在管理页面输入搜索词并提交。"
-                    ),
-                );
+                self.request(runtime::Command::RemoteDiscover);
             }
             Action::LiveGroup(index) => self.ui.live_group(index),
             Action::LiveChannel { channel, number } => {
@@ -1626,10 +1811,36 @@ impl ActivityState {
             }
             Action::SubtitleOff => {
                 self.ui.subtitle_label("关闭");
+                self.embedded_subtitle_enabled = false;
                 self.subtitle = None;
                 self.subtitle_serial = self.subtitle_serial.wrapping_add(1).max(1);
             }
             Action::Media(action) => self.media_action(action),
+            Action::LiveTimeshift(offset_seconds) => {
+                let Some((source, mut result)) = self.current_play.clone() else {
+                    self.ui.player_status("当前没有可时移的直播流".into());
+                    return;
+                };
+                if source != "__live" {
+                    self.ui.player_status("当前媒体不是直播流".into());
+                    return;
+                }
+                let Some(url) = result.get("url").and_then(serde_json::Value::as_str) else {
+                    self.ui.player_status("直播地址不可用，无法时移".into());
+                    return;
+                };
+                match crate::live::with_timeshift(url, offset_seconds) {
+                    Ok(url) => {
+                        result["url"] = serde_json::Value::String(url);
+                        result.remove("fallback_urls");
+                        self.prepare_player(self.ui.generation(), source, result);
+                        self.ui
+                            .player_status(format!("直播时移 {offset_seconds:+} 秒"));
+                    }
+                    Err(_) => self.ui.player_status("直播时移范围无效".into()),
+                }
+            }
+            Action::SelectTrack { kind, index } => self.select_track(kind, index),
             Action::Edit(kind) => self.open_input(kind),
             Action::EditText { kind, text } => self.open_input_with_text(kind, text),
             Action::LoadForm {
@@ -2002,6 +2213,7 @@ impl ActivityState {
                     label,
                 } => {
                     if self.ui.complete_webdav_subtitle(generation) {
+                        self.embedded_subtitle_enabled = false;
                         self.subtitle = Some(track);
                         self.subtitle_serial = self.subtitle_serial.wrapping_add(1).max(1);
                         self.ui.subtitle_label(&label);
@@ -2055,6 +2267,7 @@ impl ActivityState {
                     changed |= self.ui.favorite_changed(generation, &source, &id, added);
                 }
                 runtime::Event::Subtitle { track, .. } => {
+                    self.embedded_subtitle_enabled = false;
                     self.subtitle = Some(track);
                     self.subtitle_serial = self.subtitle_serial.wrapping_add(1).max(1);
                     changed = true;
@@ -2967,6 +3180,9 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
         media: None,
         retiring_media: None,
         pending_player: None,
+        current_play: None,
+        embedded_srt: String::new(),
+        embedded_subtitle_enabled: true,
         live_fallbacks: Vec::new(),
         live_base: None,
         preview_requested: false,
@@ -2982,6 +3198,8 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
         subtitle_offset: 0,
         source_serial: 0,
         subtitle_serial: 0,
+        aspect_mode: tvbox_player::aspect::AspectMode::Default,
+        video_size: None,
         controls_touched: std::time::Instant::now(),
         controls_hidden: false,
         painted_controls: std::cell::Cell::new(true),
