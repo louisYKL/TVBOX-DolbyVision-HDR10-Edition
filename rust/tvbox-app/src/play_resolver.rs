@@ -3,6 +3,131 @@
 //! separate compatibility inputs, never approximated by guessing media URLs.
 
 use serde_json::Value;
+use std::fmt;
+
+pub const MAX_SPECIAL_PLAYBACK_URL_BYTES: usize = 8 * 1024 * 1024;
+
+/// Schemes accepted by the native playback dispatcher.  Download protocols
+/// that require the removed vendor Thunder SDK remain classified explicitly so
+/// callers can show a useful error instead of treating them as HTTP URLs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlaybackScheme {
+    Http,
+    Https,
+    Ftp,
+    Data,
+    Rtsp,
+    Rtsps,
+    Rtmp,
+    Rtmps,
+    Srt,
+    Udp,
+    Tcp,
+    Rtp,
+    Magnet,
+    Thunder,
+    Torrent,
+    Ed2k,
+    Unsupported,
+}
+
+impl fmt::Display for PlaybackScheme {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Http => "http",
+            Self::Https => "https",
+            Self::Ftp => "ftp",
+            Self::Data => "data",
+            Self::Rtsp => "rtsp",
+            Self::Rtsps => "rtsps",
+            Self::Rtmp => "rtmp",
+            Self::Rtmps => "rtmps",
+            Self::Srt => "srt",
+            Self::Udp => "udp",
+            Self::Tcp => "tcp",
+            Self::Rtp => "rtp",
+            Self::Magnet => "magnet",
+            Self::Thunder => "thunder",
+            Self::Torrent => "torrent",
+            Self::Ed2k => "ed2k",
+            Self::Unsupported => "unsupported",
+        })
+    }
+}
+
+pub fn classify_playback_url(value: &str) -> PlaybackScheme {
+    if value.is_empty() || value.len() > MAX_SPECIAL_PLAYBACK_URL_BYTES {
+        return PlaybackScheme::Unsupported;
+    }
+    let lower = value.to_ascii_lowercase();
+    if lower.starts_with("data:") {
+        return PlaybackScheme::Data;
+    }
+    let scheme = lower
+        .split_once("://")
+        .or_else(|| lower.split_once(':'))
+        .map(|(scheme, _)| scheme)
+        .unwrap_or("");
+    match scheme {
+        "http" => PlaybackScheme::Http,
+        "https" => PlaybackScheme::Https,
+        "ftp" => PlaybackScheme::Ftp,
+        "rtsp" => PlaybackScheme::Rtsp,
+        "rtsps" => PlaybackScheme::Rtsps,
+        "rtmp" => PlaybackScheme::Rtmp,
+        "rtmps" => PlaybackScheme::Rtmps,
+        "srt" => PlaybackScheme::Srt,
+        "udp" => PlaybackScheme::Udp,
+        "tcp" => PlaybackScheme::Tcp,
+        "rtp" => PlaybackScheme::Rtp,
+        "magnet" => PlaybackScheme::Magnet,
+        "thunder" | "thunderx" => PlaybackScheme::Thunder,
+        "ed2k" => PlaybackScheme::Ed2k,
+        _ if lower.ends_with(".torrent") || lower.contains(".torrent?") => PlaybackScheme::Torrent,
+        _ => PlaybackScheme::Unsupported,
+    }
+}
+
+pub fn validate_special_playback_url(value: &str) -> Result<PlaybackScheme, &'static str> {
+    let scheme = classify_playback_url(value);
+    match scheme {
+        PlaybackScheme::Http
+        | PlaybackScheme::Https
+        | PlaybackScheme::Rtsp
+        | PlaybackScheme::Rtsps
+        | PlaybackScheme::Rtmp
+        | PlaybackScheme::Rtmps
+        | PlaybackScheme::Srt
+        | PlaybackScheme::Udp
+        | PlaybackScheme::Tcp
+        | PlaybackScheme::Rtp => Ok(scheme),
+        PlaybackScheme::Ftp => {
+            let parsed = url::Url::parse(value).map_err(|_| "invalid ftp URL")?;
+            if parsed.host_str().is_none() || parsed.fragment().is_some() {
+                return Err("ftp URL must contain a host and no fragment");
+            }
+            Ok(scheme)
+        }
+        PlaybackScheme::Data => {
+            let (_, payload) = value.split_once(',').ok_or("data URL has no payload")?;
+            if payload.is_empty() || payload.len() > MAX_SPECIAL_PLAYBACK_URL_BYTES {
+                return Err("data URL payload is empty or oversized");
+            }
+            if value[..value.find(',').unwrap_or(0)]
+                .bytes()
+                .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+            {
+                return Err("data URL metadata contains whitespace");
+            }
+            Ok(scheme)
+        }
+        PlaybackScheme::Magnet
+        | PlaybackScheme::Thunder
+        | PlaybackScheme::Torrent
+        | PlaybackScheme::Ed2k => Err("download scheme requires the Thunder SDK"),
+        PlaybackScheme::Unsupported => Err("unsupported playback scheme"),
+    }
+}
 use std::collections::HashSet;
 use tvbox_network::{CancellationToken, NetworkClient, RedirectPolicy, Request, ReqwestTransport};
 
@@ -99,12 +224,32 @@ pub fn resolve(
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
     {
-        endpoints.push((endpoint.to_string(), Value::Null));
+        if let Some(name) = endpoint.strip_prefix("parse:") {
+            if let Some(parser) = parsers.and_then(Value::as_array).and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|parser| parser.get("name").and_then(Value::as_str) == Some(name))
+            }) {
+                if let Some(url) = parser.get("url").and_then(Value::as_str) {
+                    endpoints.push((
+                        url.to_owned(),
+                        parser
+                            .get("ext")
+                            .and_then(|ext| ext.get("header"))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    ));
+                }
+            }
+        } else {
+            let endpoint = endpoint.strip_prefix("json:").unwrap_or(endpoint);
+            endpoints.push((endpoint.to_string(), Value::Null));
+        }
     }
     if let Some(parsers) = parsers.and_then(Value::as_array) {
         for parser in parsers.iter().take(128) {
             let kind = parser.get("type").and_then(Value::as_i64).unwrap_or(0);
-            if kind != 1 {
+            if !matches!(kind, 0 | 1 | 2 | 4) {
                 continue;
             }
             if let Some(flags) = parser
@@ -170,7 +315,7 @@ pub fn resolve(
             if !(200..=299).contains(&response.status()) {
                 return Err(format!("解析返回 HTTP {}", response.status()));
             }
-            let decoded = decode_parser_response(response.body())?;
+            let decoded = decode_parser_response(response.body(), &target)?;
             let decoded = decoded
                 .get("data")
                 .filter(|value| value.is_object())
@@ -211,7 +356,7 @@ pub fn resolve(
 /// fallback for parser endpoints that return a player page. The fallback only
 /// returns explicit media attributes or absolute URLs with a media extension,
 /// which avoids treating arbitrary page links as playable streams.
-fn decode_parser_response(body: &[u8]) -> Result<Value, String> {
+fn decode_parser_response(body: &[u8], base_url: &str) -> Result<Value, String> {
     if let Ok(value) = serde_json::from_slice::<Value>(body) {
         if let Some(url) = value.as_str().filter(|url| !url.is_empty()) {
             return Ok(serde_json::json!({ "url": url }));
@@ -235,8 +380,10 @@ fn decode_parser_response(body: &[u8]) -> Result<Value, String> {
     ] {
         let selector = scraper::Selector::parse(selector).map_err(|_| "解析选择器无效")?;
         for element in document.select(&selector) {
-            if let Some(url) = element.value().attr(attr).filter(|url| is_media_url(url)) {
-                return Ok(serde_json::json!({ "url": url }));
+            if let Some(value) = element.value().attr(attr) {
+                if let Some(url) = resolve_media_url(value, base_url) {
+                    return Ok(serde_json::json!({ "url": url }));
+                }
             }
         }
     }
@@ -260,48 +407,110 @@ fn decode_parser_response(body: &[u8]) -> Result<Value, String> {
             })
             .unwrap_or(tail.len());
         let candidate = tail[..end].trim_end_matches([';', ',', ')']);
-        if is_media_url(candidate) {
-            return Ok(serde_json::json!({ "url": candidate }));
+        if let Some(url) = resolve_media_url(candidate, base_url) {
+            return Ok(serde_json::json!({ "url": url }));
         }
         offset = begin.saturating_add(end.max(1));
     }
     Err("解析 HTML 未找到媒体 URL".into())
 }
 
-fn is_media_url(value: &str) -> bool {
-    let Ok(url) = url::Url::parse(value) else {
-        return false;
+fn resolve_media_url(value: &str, base_url: &str) -> Option<String> {
+    let url = match url::Url::parse(value) {
+        Ok(url) => url,
+        Err(_) => url::Url::parse(base_url).ok()?.join(value).ok()?,
     };
-    if !matches!(url.scheme(), "http" | "https") {
-        return false;
+    if !matches!(url.scheme(), "http" | "https") || url.username() != "" || url.password().is_some()
+    {
+        return None;
     }
+    let value = url.as_str();
     let lower = value.to_ascii_lowercase();
-    [
+    let media = [
         ".m3u8", ".mp4", ".mkv", ".webm", ".mov", ".flv", ".ts", ".mpd", ".m4s",
     ]
     .iter()
     .any(|suffix| lower.contains(suffix))
         || value.contains("stream")
-        || value.contains("playurl")
+        || value.contains("playurl");
+    media.then(|| value.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_parser_response, purify_m3u8};
+    use super::{
+        classify_playback_url, decode_parser_response, purify_m3u8, validate_special_playback_url,
+        PlaybackScheme,
+    };
+
+    #[test]
+    fn special_playback_schemes_are_classified_without_faking_download_support() {
+        assert_eq!(
+            classify_playback_url("ftp://media.example/movie.mkv"),
+            PlaybackScheme::Ftp
+        );
+        assert_eq!(
+            classify_playback_url("data:video/mp4;base64,AAAA"),
+            PlaybackScheme::Data
+        );
+        assert_eq!(
+            classify_playback_url("magnet:?xt=urn:btih:abc"),
+            PlaybackScheme::Magnet
+        );
+        assert_eq!(
+            classify_playback_url("https://media.example/movie.mp4"),
+            PlaybackScheme::Https
+        );
+        assert!(validate_special_playback_url("ftp://media.example/movie.mkv").is_ok());
+        assert_eq!(
+            validate_special_playback_url("magnet:?xt=urn:btih:abc"),
+            Err("download scheme requires the Thunder SDK")
+        );
+    }
+
+    #[test]
+    fn special_playback_validation_rejects_unsafe_data_and_ftp_urls() {
+        assert!(validate_special_playback_url("data:video/mp4,hello world").is_ok());
+        assert!(validate_special_playback_url("data:video/mp4;base64,").is_err());
+        assert!(validate_special_playback_url("ftp:///missing-host").is_err());
+        assert!(validate_special_playback_url("ftp://media.example/movie#fragment").is_err());
+    }
 
     #[test]
     fn parser_response_accepts_json_string_and_html_video() {
         assert_eq!(
-            decode_parser_response(br#""https://media.example/a.m3u8""#).unwrap()["url"],
+            decode_parser_response(
+                br#""https://media.example/a.m3u8""#,
+                "https://parser.example/"
+            )
+            .unwrap()["url"],
             "https://media.example/a.m3u8"
         );
         assert_eq!(
             decode_parser_response(
-                br#"<html><video src="https://media.example/movie.mp4"></video></html>"#
+                br#"<html><video src="https://media.example/movie.mp4"></video></html>"#,
+                "https://parser.example/"
             )
             .unwrap()["url"],
             "https://media.example/movie.mp4"
         );
+    }
+
+    #[test]
+    fn parser_response_resolves_safe_relative_media_urls() {
+        assert_eq!(
+            decode_parser_response(
+                br#"<html><source src="./media/movie.m3u8"></html>"#,
+                "https://parser.example/player/page",
+            )
+            .unwrap()["url"],
+            "https://parser.example/player/media/movie.m3u8"
+        );
+        assert!(decode_parser_response(
+            br#"<html><video src="javascript:alert(1)"></video></html>"#,
+            "https://parser.example/player",
+        )
+        .is_err());
     }
 
     #[test]

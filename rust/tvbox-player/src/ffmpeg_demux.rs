@@ -219,13 +219,21 @@ impl Demux {
         if uri.len() > 8192 || uri.as_bytes().contains(&0) {
             return Err(DemuxError::Invalid("URL length or NUL"));
         }
-        let rtsp = uri.starts_with("rtsp://");
-        if uri.starts_with("rtsps:") {
+        let scheme = uri
+            .split_once(':')
+            .map(|(value, _)| value.to_ascii_lowercase())
+            .unwrap_or_default();
+        let rtsp = scheme == "rtsp";
+        let direct_protocol = matches!(
+            scheme.as_str(),
+            "rtsp" | "rtsps" | "rtmp" | "rtmps" | "srt" | "udp" | "tcp" | "rtp" | "ftp" | "data"
+        );
+        if scheme == "rtsps" {
             return Err(DemuxError::Unsupported(
                 "RTSPS needs a TLS-capable RTSP transport",
             ));
         }
-        let root_origin = if rtsp {
+        let root_origin = if direct_protocol {
             String::new()
         } else {
             url_origin(uri)?
@@ -264,11 +272,13 @@ impl Demux {
         unsafe {
             let context = &mut *result.format;
             context.opaque = (&mut *result.broker as *mut Broker).cast();
-            context.io_open = Some(open_io);
+            context.io_open = (!direct_protocol).then_some(open_io);
             context.io_close2 = Some(close_io);
             context.interrupt_callback.callback = Some(interrupted);
             context.interrupt_callback.opaque = context.opaque;
-            context.flags |= ffi::AVFMT_FLAG_CUSTOM_IO as i32;
+            if !direct_protocol {
+                context.flags |= ffi::AVFMT_FLAG_CUSTOM_IO as i32;
+            }
             context.probesize = 1024 * 1024;
             context.max_analyze_duration = 2_000_000;
             context.max_streams = MAX_TRACKS as i32;
@@ -280,7 +290,7 @@ impl Demux {
             options.set(b"rtsp_transport\0", "tcp")?;
             options.set(b"timeout\0", "10000000")?;
             // Native RTSP control/RTP sockets do not pass through custom io_open.
-        } else {
+        } else if !direct_protocol {
             options.set(b"http_persistent\0", "0")?;
             options.set(b"http_multiple\0", "0")?;
         }

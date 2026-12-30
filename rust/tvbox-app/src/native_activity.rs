@@ -10,6 +10,7 @@ use crate::ui::{Item, MediaAction};
 use crate::ui_layout::{UiRect, UiViewport};
 use crate::ui_scene::UiCard;
 use crate::{
+    play_resolver::{classify_playback_url, validate_special_playback_url},
     runtime,
     ui::{Action, Page},
 };
@@ -1867,6 +1868,16 @@ impl ActivityState {
             self.ui.error(generation, "播放信息缺少 URL");
             return;
         };
+        if let Err(error) = validate_special_playback_url(url) {
+            self.ui.error(
+                generation,
+                format!("{} 播放暂不可用: {error}", classify_playback_url(url)),
+            );
+            if source == "__live" {
+                self.retry_live(generation);
+            }
+            return;
+        }
         let parsed = match url::Url::parse(url) {
             Ok(parsed) => parsed,
             Err(_) => {
@@ -1961,7 +1972,19 @@ impl ActivityState {
         // bundled FFmpeg SDK.
         let use_ffmpeg = matches!(
             demux.as_deref(),
-            Some("hls" | "dash" | "mpegts" | "rtsp" | "rtmp" | "srt" | "udp" | "tcp" | "rtp")
+            Some(
+                "hls"
+                    | "dash"
+                    | "mpegts"
+                    | "rtsp"
+                    | "rtmp"
+                    | "srt"
+                    | "udp"
+                    | "tcp"
+                    | "rtp"
+                    | "ftp"
+                    | "data"
+            )
         ) || path.ends_with(".m3u8")
             || path.ends_with(".mpd");
         let opened = match parsed.scheme() {
@@ -1982,7 +2005,8 @@ impl ActivityState {
                     config,
                 )
             }
-            "rtsp" | "rtsps" | "rtmp" | "rtmps" | "srt" | "udp" | "tcp" | "rtp" => {
+            "rtsp" | "rtsps" | "rtmp" | "rtmps" | "srt" | "udp" | "tcp" | "rtp" | "ftp"
+            | "data" => {
                 PlaybackSession::open_ffmpeg(url.to_string(), headers, Some(window), config)
             }
             "file" => match parsed.to_file_path() {
