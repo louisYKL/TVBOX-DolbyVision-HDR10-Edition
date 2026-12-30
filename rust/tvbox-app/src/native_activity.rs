@@ -1985,6 +1985,23 @@ impl ActivityState {
             self.ui.player_status(format!("播放命令失败: {error:?}"));
         } else if let MediaAction::SetSpeed(speed_milli) = action {
             self.ui.player_speed(speed_milli);
+            let mut save_speed = false;
+            {
+                if let Some(record) = &mut self.history {
+                    let mut config = serde_json::from_str::<serde_json::Value>(&record.player_cfg)
+                        .ok()
+                        .filter(|value| value.is_object())
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    if let Some(object) = config.as_object_mut() {
+                        object.insert("sp".into(), serde_json::Value::from(speed_milli));
+                        record.player_cfg = config.to_string();
+                        save_speed = true;
+                    }
+                }
+            }
+            if save_speed {
+                self.save_history(true);
+            }
         }
     }
     fn select_track(&mut self, kind: tvbox_player::session::TrackKind, index: usize) {
@@ -2094,6 +2111,17 @@ impl ActivityState {
                         }
                         if let Some(position_us) = self.resume_position_us.take() {
                             let _ = media.command(SessionCommand::Seek { position_us });
+                        }
+                        if let Some(speed) = self
+                            .current_play
+                            .as_ref()
+                            .and_then(|(_, result)| result.get("speed_milli"))
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|speed| u32::try_from(speed).ok())
+                            .filter(|speed| (250..=4000).contains(speed))
+                        {
+                            let _ = media.command(SessionCommand::SetSpeed(speed));
+                            self.ui.player_speed(speed);
                         }
                         changed = true;
                     }

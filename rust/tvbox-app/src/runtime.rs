@@ -3274,6 +3274,14 @@ impl Backend {
                 {
                     fields.entry("subtitle_track").or_insert(Value::from(track));
                 }
+                if let Some(speed) = history_player_cfg
+                    .as_ref()
+                    .and_then(|value| value.get("sp"))
+                    .and_then(Value::as_u64)
+                    .filter(|value| (250..=4000).contains(value))
+                {
+                    fields.entry("speed_milli").or_insert(Value::from(speed));
+                }
                 fields.insert(
                     "previous_id".into(),
                     previous_id.map_or(Value::Null, Value::String),
