@@ -1691,27 +1691,35 @@ impl UiController {
     }
 
     fn append_live_player_controls(&mut self) {
-        if self.current.items.iter().any(|item| {
-            matches!(
-                &item.action,
-                Action::LiveTimeshift(-30) | Action::LiveTimeshift(30)
-            )
-        }) {
+        if self
+            .current
+            .items
+            .iter()
+            .any(|item| matches!(&item.action, Action::LiveTimeshift(_)))
+        {
             return;
         }
         let mut items: Vec<_> = self.current.items.iter().cloned().collect();
-        items.extend([
-            Item {
-                card: UiCard::glass("直播回退 30 秒", "需要流媒体提供时移窗口")
+        // Keep the common ±30 second remote shortcuts while exposing the
+        // complete bounded provider window used by the legacy live drawer.
+        // Values are relative to the live edge and are capped by
+        // `MAX_TIMESHIFT_SECONDS` when converted into the provider URL.
+        for (offset, title) in [
+            (-3_600_i64, "回退 1 小时"),
+            (-1_800, "回退 30 分钟"),
+            (-300, "回退 5 分钟"),
+            (-30, "回退 30 秒"),
+            (30, "前进 30 秒"),
+            (300, "前进 5 分钟"),
+            (1_800, "前进 30 分钟"),
+            (3_600, "前进 1 小时"),
+        ] {
+            items.push(Item {
+                card: UiCard::glass(title, "需要流媒体提供时移窗口")
                     .styled(CardStyle::PlayerControl),
-                action: Action::LiveTimeshift(-30),
-            },
-            Item {
-                card: UiCard::glass("直播前进 30 秒", "需要流媒体提供时移窗口")
-                    .styled(CardStyle::PlayerControl),
-                action: Action::LiveTimeshift(30),
-            },
-        ]);
+                action: Action::LiveTimeshift(offset),
+            });
+        }
         self.current.items = items.into();
     }
     pub fn live_options(&mut self, options: crate::runtime::LiveOptions) {
