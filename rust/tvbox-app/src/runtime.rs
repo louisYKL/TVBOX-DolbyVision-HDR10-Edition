@@ -206,6 +206,12 @@ impl Command {
         })
     }
 }
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LiveOptions {
+    pub cross_group: bool,
+    pub show_time: bool,
+    pub show_net_speed: bool,
+}
 #[derive(Clone)]
 pub enum Event {
     WebDav {
@@ -268,6 +274,7 @@ pub enum Event {
         title: String,
         items: Vec<Item>,
         message: String,
+        live_options: Option<LiveOptions>,
     },
     Player {
         generation: u64,
@@ -1987,6 +1994,7 @@ impl Backend {
             } else {
                 format!("部分来源不可用: {}", errors.join("; "))
             },
+            live_options: None,
         })
     }
 
@@ -2435,6 +2443,7 @@ impl Backend {
                                 logo: None,
                                 epg_id: None,
                                 epg_now: None,
+                                password: None,
                             })
                         }
                         Err(error) => return Err(error.to_string()),
@@ -2515,6 +2524,7 @@ impl Backend {
                         title: "订阅与来源".into(),
                         items: self.sources()?,
                         message: "订阅地址已清除，历史与收藏未删除".into(),
+                        live_options: None,
                     });
                 }
                 self.remember_history("api_history", &url, 30)?;
@@ -3494,11 +3504,35 @@ impl Backend {
         }
         Ok(Event::Items {
             generation,
-            page,
+            page: page.clone(),
             source,
             title,
             items,
             message,
+            live_options: if page == Page::Live {
+                Some(LiveOptions {
+                    cross_group: self
+                        .user
+                        .setting("live_cross_group")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false),
+                    show_time: self
+                        .user
+                        .setting("live_show_time")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(true),
+                    show_net_speed: self
+                        .user
+                        .setting("live_show_net_speed")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false),
+                })
+            } else {
+                None
+            },
         })
     }
 }

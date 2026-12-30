@@ -1684,6 +1684,10 @@ mod android {
                     channel_number_osd,
                     current_channel,
                     drawer_visible,
+                    show_time,
+                    show_net_speed,
+                    clock_text,
+                    network_speed_text,
                     ..
                 } => {
                     if *drawer_visible {
@@ -1719,6 +1723,26 @@ mod android {
                         primary,
                         &mut budget,
                     )?;
+                    if *show_time {
+                        self.text(
+                            fonts,
+                            clock_text,
+                            self.design_rect(930.0, 42.0, 130.0, 30.0, s),
+                            18.0 * s,
+                            secondary,
+                            &mut budget,
+                        )?;
+                    }
+                    if *show_net_speed && !network_speed_text.is_empty() {
+                        self.text(
+                            fonts,
+                            network_speed_text,
+                            self.design_rect(930.0, 78.0, 220.0, 30.0, s),
+                            16.0 * s,
+                            secondary,
+                            &mut budget,
+                        )?;
+                    }
                 }
                 SceneKind::Player(hud) => {
                     self.gradient(

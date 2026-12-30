@@ -18,6 +18,7 @@ pub struct Channel {
     pub logo: Option<String>,
     pub epg_id: Option<String>,
     pub epg_now: Option<String>,
+    pub password: Option<String>,
 }
 /// A bounded XMLTV programme entry. Timestamps retain the source text so the
 /// caller can apply the device timezone and clock policy at display time.
@@ -241,6 +242,7 @@ fn m3u(text: &str, base: Option<&Url>) -> Result<Vec<Channel>, LiveError> {
                 logo: None,
                 epg_id: None,
                 epg_now: None,
+                password: None,
             };
             for (key, value) in attrs(&info[..split]) {
                 match key.as_str() {
@@ -313,6 +315,7 @@ fn txt(text: &str, base: Option<&Url>) -> Result<Vec<Channel>, LiveError> {
                 logo: None,
                 epg_id: None,
                 epg_now: None,
+            password: None,
             },
         )?;
     }
@@ -367,6 +370,12 @@ pub fn inline_json(value: &Value, base: Option<&Url>) -> Result<Vec<Channel>, Li
                         .and_then(Value::as_str)
                         .map(str::to_string),
                     epg_now: None,
+                password: group
+                    .get("password")
+                    .or_else(|| group.get("pwd"))
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty() && value.len() <= 128)
+                    .map(str::to_owned),
                 },
             )?;
         }

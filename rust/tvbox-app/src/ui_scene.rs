@@ -204,6 +204,11 @@ pub enum SceneKind {
         channel_number_osd: String,
         current_channel: String,
         drawer_visible: bool,
+        cross_group: bool,
+        show_time: bool,
+        show_net_speed: bool,
+        clock_text: String,
+        network_speed_text: String,
     },
     Player(Box<PlayerHud>),
     Dialog {
@@ -265,10 +270,14 @@ impl SceneKind {
                 groups,
                 channel_number_osd,
                 current_channel,
+                clock_text,
+                network_speed_text,
                 ..
             } => strings_bytes(groups)
                 .saturating_add(channel_number_osd.len())
-                .saturating_add(current_channel.len()),
+                .saturating_add(current_channel.len())
+                .saturating_add(clock_text.len())
+                .saturating_add(network_speed_text.len()),
             Self::Player(h) => [
                 &h.episode_title,
                 &h.hdr_badge,

@@ -39,6 +39,7 @@ pub enum InputKind {
     SubtitleUrl,
     Subscription,
     LiveUrl,
+    LivePassword,
     Search,
     WebDavBase,
     WebDavUser,
@@ -113,6 +114,7 @@ pub enum Action {
     Commit,
     Subscription(String),
     LiveUrl(String),
+    LivePassword(String),
     WebDavSetting {
         field: String,
         value: String,
@@ -177,6 +179,7 @@ impl Action {
         std::mem::size_of::<Self>().saturating_add(match self {
             Self::Subscription(v)
             | Self::LiveUrl(v)
+            | Self::LivePassword(v)
             | Self::Search(v)
             | Self::LoadHome(v)
             | Self::BrowseDav(v)
@@ -1414,6 +1417,7 @@ impl UiController {
             InputKind::SubtitleUrl => "字幕 URL",
             InputKind::Subscription => "订阅 URL",
             InputKind::LiveUrl => "直播 URL",
+            InputKind::LivePassword => "直播密码",
             InputKind::WebDavBase => "WebDAV URL",
             InputKind::WebDavUser => "WebDAV 用户名",
             InputKind::WebDavPassword => "WebDAV 密码",
@@ -1472,7 +1476,10 @@ impl UiController {
             *keyword = editor.text.clone();
             return;
         }
-        self.current.message = if matches!(editor.kind, InputKind::WebDavPassword) {
+        self.current.message = if matches!(
+            editor.kind,
+            InputKind::WebDavPassword | InputKind::LivePassword
+        ) {
             "•".repeat(editor.text.chars().take(160).count())
         } else {
             editor
@@ -1545,6 +1552,7 @@ impl UiController {
             InputKind::SubtitleUrl => Action::SubtitleUrl(editor.text),
             InputKind::Subscription => Action::Subscription(editor.text),
             InputKind::LiveUrl => Action::LiveUrl(editor.text),
+            InputKind::LivePassword => Action::LivePassword(editor.text),
             InputKind::Search => Action::Search(editor.text),
             kind => Action::WebDavSetting {
                 field: match kind {
@@ -1575,6 +1583,11 @@ impl UiController {
             channel_number_osd: String::new(),
             current_channel: String::new(),
             drawer_visible: true,
+            cross_group: false,
+            show_time: true,
+            show_net_speed: false,
+            clock_text: String::new(),
+            network_speed_text: String::new(),
         };
         self.current.live = Some(entries.into());
         self.rebuild_live();
@@ -1631,6 +1644,7 @@ impl UiController {
             channel_number_osd,
             current_channel,
             drawer_visible,
+            ..
         } = &mut self.current.kind
         else {
             return;
@@ -1643,6 +1657,33 @@ impl UiController {
         }
         self.current.live_index = number.saturating_sub(1);
         self.current.live_line = 0;
+    }
+    pub fn live_options(&mut self, options: crate::runtime::LiveOptions) {
+        if let SceneKind::Live {
+            cross_group,
+            show_time,
+            show_net_speed,
+            ..
+        } = &mut self.current.kind
+        {
+            *cross_group = options.cross_group;
+            *show_time = options.show_time;
+            *show_net_speed = options.show_net_speed;
+        }
+    }
+    pub fn live_clock(&mut self, clock: String, network_speed: String) -> bool {
+        if let SceneKind::Live {
+            clock_text,
+            network_speed_text,
+            ..
+        } = &mut self.current.kind
+        {
+            let changed = *clock_text != clock || *network_speed_text != network_speed;
+            *clock_text = clock;
+            *network_speed_text = network_speed;
+            return changed;
+        }
+        false
     }
     /// Commit digits entered from a remote or numeric TV keypad.
     pub fn commit_live_number(&mut self) -> Option<Action> {
@@ -1667,8 +1708,33 @@ impl UiController {
         if all.is_empty() {
             return None;
         }
-        let index =
-            (self.current.live_index as isize + delta).rem_euclid(all.len() as isize) as usize;
+        let cross_group = match &self.current.kind {
+            SceneKind::Live { cross_group, .. } => *cross_group,
+            _ => true,
+        };
+        let indices = if cross_group {
+            (0..all.len()).collect::<Vec<_>>()
+        } else {
+            let group = match all.get(self.current.live_index)?.action {
+                Action::LiveChannel { ref channel, .. } => channel.group.as_str(),
+                _ => return None,
+            };
+            all.iter()
+                .enumerate()
+                .filter_map(|(index, item)| match &item.action {
+                    Action::LiveChannel { channel, .. } if channel.group == group => Some(index),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        if indices.is_empty() {
+            return None;
+        }
+        let current = indices
+            .iter()
+            .position(|index| *index == self.current.live_index)
+            .unwrap_or(0);
+        let index = indices[(current as isize + delta).rem_euclid(indices.len() as isize) as usize];
         Some(all[index].action.clone())
     }
     fn next_live_line(&mut self, delta: isize) -> Option<Action> {
@@ -3365,6 +3431,7 @@ mod tests {
                 logo: None,
                 epg_id: None,
                 epg_now: None,
+            password: None,
             },
             crate::live::Channel {
                 name: "二台".into(),
@@ -3373,6 +3440,7 @@ mod tests {
                 logo: None,
                 epg_id: None,
                 epg_now: None,
+            password: None,
             },
         ];
         let entries = live_items(channels);

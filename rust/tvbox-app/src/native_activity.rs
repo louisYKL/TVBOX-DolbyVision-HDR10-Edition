@@ -539,6 +539,7 @@ struct ActivityState {
     retiring_media: Option<PlaybackSession>,
     pending_player: Option<(u64, String, serde_json::Value)>,
     preview_requested: bool,
+    pending_live_channel: Option<(Arc<crate::live::Channel>, usize)>,
     video_visible: bool,
     media_status: String,
     history: Option<tvbox_config::user_state::LibraryRecord>,
@@ -583,7 +584,9 @@ impl ActivityState {
             crate::ui::InputKind::WebDavBase => Some(RemoteInputTarget::WebDavUrl),
             crate::ui::InputKind::WebDavUser => Some(RemoteInputTarget::WebDavUsername),
             crate::ui::InputKind::WebDavPassword => Some(RemoteInputTarget::WebDavPassword),
-            crate::ui::InputKind::SubtitleUrl | crate::ui::InputKind::Search => None,
+            crate::ui::InputKind::SubtitleUrl
+            | crate::ui::InputKind::Search
+            | crate::ui::InputKind::LivePassword => None,
         }
     }
     fn clear_active_input(&self) {
@@ -1492,6 +1495,11 @@ impl ActivityState {
             }
             Action::LiveGroup(index) => self.ui.live_group(index),
             Action::LiveChannel { channel, number } => {
+                if channel.password.as_deref().is_some_and(|password| !password.is_empty()) {
+                    self.pending_live_channel = Some((channel, number));
+                    self.open_input(crate::ui::InputKind::LivePassword);
+                    return;
+                }
                 self.ui.select_live_channel(&channel, number);
                 if let Some(url) = channel.urls.first() {
                     self.prepare_player(
@@ -1615,6 +1623,28 @@ impl ActivityState {
                 self.clear_active_input();
                 self.ui.open(Page::Live, "直播频道", Vec::new());
                 self.request(runtime::Command::LiveUrl(url));
+            }
+            Action::LivePassword(password) => {
+                let Some((channel, number)) = self.pending_live_channel.take() else {
+                    return;
+                };
+                if channel.password.as_deref() != Some(password.trim()) {
+                    self.ui.error(self.ui.generation(), "直播密码错误");
+                    return;
+                }
+                self.ui.select_live_channel(&channel, number);
+                if let Some(url) = channel.urls.first() {
+                    self.prepare_player(
+                        self.ui.generation(),
+                        "__live".into(),
+                        serde_json::json!({
+                            "url": url,
+                            "parse": 0,
+                            "title": channel.name,
+                            "channel_number": number,
+                        }),
+                    );
+                }
             }
             Action::WebDavSetting { field, value } => {
                 self.request(runtime::Command::WebDavSetting { field, value })
@@ -1932,6 +1962,7 @@ impl ActivityState {
                     title,
                     items,
                     message,
+                    live_options,
                 } => {
                     if let Some(source) = source {
                         self.active_source = Some(source);
@@ -1947,7 +1978,12 @@ impl ActivityState {
                     } else {
                         message
                     };
-                    changed |= self.ui.show(generation, page, title, items, message);
+                    changed |= self.ui.show(generation, page.clone(), title, items, message);
+                    if page == Page::Live {
+                        if let Some(options) = live_options {
+                            self.ui.live_options(options);
+                        }
+                    }
                 }
                 runtime::Event::Error {
                     generation,
@@ -1962,6 +1998,21 @@ impl ActivityState {
                     changed = true;
                 }
             }
+        }
+        if self.ui.page() == &Page::Live {
+            let seconds = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs() % 86_400)
+                .unwrap_or(0);
+            changed |= self.ui.live_clock(
+                format!(
+                    "{:02}:{:02}:{:02}",
+                    seconds / 3_600,
+                    (seconds / 60) % 60,
+                    seconds % 60
+                ),
+                String::new(),
+            );
         }
         changed |= self.sync_remote_input();
         changed
@@ -2806,6 +2857,7 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
         retiring_media: None,
         pending_player: None,
         preview_requested: false,
+        pending_live_channel: None,
         video_visible: false,
         media_status: String::new(),
         history: None,
