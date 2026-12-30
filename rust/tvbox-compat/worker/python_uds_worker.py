@@ -344,14 +344,49 @@ class Spider:
         return []
 
     def init(self, extend=""):
-        raise UnsupportedSdk("crawler must implement init")
+        # Match the Java Spider base class.  Concrete sources may override
+        # this hook, while a source that only implements a subset of the
+        # crawler API still receives safe legacy defaults.
+        self.extend = extend
 
-    def _unsupported(self, *args, **kwargs):
-        raise UnsupportedSdk("crawler method is not implemented")
+    def homeContent(self, filter=False):
+        return ""
 
-    homeContent = homeVideoContent = categoryContent = detailContent = searchContent = _unsupported
-    playerContent = liveContent = localProxy = isVideoFormat = manualVideoCheck = action = _unsupported
-    destroy = getName = _unsupported
+    def homeVideoContent(self):
+        return ""
+
+    def categoryContent(self, tid, pg, filter=False, extend=None):
+        return ""
+
+    def detailContent(self, ids):
+        return ""
+
+    def searchContent(self, key, quick=False):
+        return ""
+
+    def playerContent(self, flag, id, vipFlags=None):
+        return ""
+
+    def liveContent(self, url):
+        return ""
+
+    def localProxy(self, param):
+        return None
+
+    def isVideoFormat(self, url):
+        return False
+
+    def manualVideoCheck(self):
+        return False
+
+    def action(self, action):
+        return None
+
+    def destroy(self):
+        return None
+
+    def getName(self):
+        return ""
 
     def loadModule(self, name, fileName=None):
         if fileName is not None:

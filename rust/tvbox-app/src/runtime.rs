@@ -3142,6 +3142,7 @@ impl Backend {
                         title,
                         poster,
                         position_ms: 0,
+                        play_index: 0,
                         duration_ms: 0,
                         updated_at_ms,
                         play_flag: String::new(),
