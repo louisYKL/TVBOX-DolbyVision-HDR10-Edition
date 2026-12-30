@@ -102,7 +102,10 @@ try {
             EnvSuffix = 'armv7_linux_androideabi'
             ClangTarget = 'armv7a-linux-androideabi29'
             Variant = 'arm32'
-            ExtraRustFlags = '-C target-feature=+neon'
+            # armv7a Android API 29 already guarantees NEON.  Passing
+            # `-C target-feature=+neon` emits an unstable rustc warning and
+            # may become a hard error on a future stable toolchain.
+            ExtraRustFlags = ''
         }
         'arm64-v8a' = @{
             Target = 'aarch64-linux-android'
