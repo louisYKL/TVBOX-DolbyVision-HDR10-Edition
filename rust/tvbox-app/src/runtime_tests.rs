@@ -41,6 +41,7 @@ fn record(id: &str) -> LibraryRecord {
         title: "fixture title".into(),
         poster: String::new(),
         position_ms: 100,
+        play_index: 0,
         duration_ms: 90_000,
         updated_at_ms: 123,
         play_flag: String::new(),

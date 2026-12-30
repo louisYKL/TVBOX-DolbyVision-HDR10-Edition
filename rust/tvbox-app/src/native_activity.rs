@@ -1008,6 +1008,11 @@ impl ActivityState {
                         .into(),
                     poster: String::new(),
                     position_ms: 0,
+                    play_index: result
+                        .get("playIndex")
+                        .or_else(|| result.get("play_index"))
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
                     duration_ms: 0,
                     updated_at_ms: 0,
                     play_flag: result

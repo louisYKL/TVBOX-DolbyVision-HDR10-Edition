@@ -29,6 +29,8 @@ pub struct LibraryRecord {
     pub title: String,
     pub poster: String,
     pub position_ms: u64,
+    /// Legacy selected episode index (`playIndex`).
+    pub play_index: u64,
     pub duration_ms: u64,
     pub updated_at_ms: u64,
     /// Legacy selected playback line (Room `playFlag`).
@@ -62,6 +64,7 @@ impl LibraryRecord {
             ("title", Value::String(self.title)),
             ("poster", Value::String(self.poster)),
             ("position_ms", Value::from(self.position_ms)),
+            ("play_index", Value::from(self.play_index)),
             ("duration_ms", Value::from(self.duration_ms)),
             ("updated_at_ms", Value::from(self.updated_at_ms)),
             ("play_flag", Value::String(self.play_flag)),
@@ -100,6 +103,7 @@ impl LibraryRecord {
             title: string("title")?,
             poster: string("poster")?,
             position_ms: integer("position_ms")?,
+            play_index: value.get("play_index").and_then(Value::as_u64).unwrap_or(0),
             duration_ms: integer("duration_ms")?,
             updated_at_ms: integer("updated_at_ms")?,
             play_flag: optional_string("play_flag"),
@@ -797,7 +801,8 @@ fn parse_legacy_record(value: &Value) -> Result<LibraryRecord, StoreError> {
         id: text(&["id", "vod_id", "vodId"]),
         title: text(&["title", "name", "vod_name"]),
         poster: text(&["poster", "pic", "vod_pic"]),
-        position_ms: number(&["position_ms", "playIndex", "play_index"]),
+        position_ms: number(&["position_ms"]),
+        play_index: number(&["play_index", "playIndex"]),
         duration_ms: number(&["duration_ms", "duration"]),
         updated_at_ms: number(&["updated_at_ms", "updateTime", "updatedAt"]),
         play_flag: optional_text(&["play_flag", "playFlag"]),
@@ -833,6 +838,7 @@ mod tests {
             title: "fixture".into(),
             poster: "".into(),
             position_ms: position,
+            play_index: 0,
             duration_ms: 90_000,
             updated_at_ms: 123,
             play_flag: String::new(),
@@ -866,7 +872,8 @@ mod tests {
         .unwrap();
         state.import_legacy_json(&path).unwrap();
         let value = state.history("source", "item").unwrap().unwrap();
-        assert_eq!(value.position_ms, 1234);
+        assert_eq!(value.position_ms, 0);
+        assert_eq!(value.play_index, 1234);
         assert_eq!(value.duration_ms, 0);
         assert_eq!(value.play_flag, "线路二");
         assert_eq!(value.play_note, "备注");
