@@ -385,6 +385,12 @@ pub struct Runtime {
     proxy: crate::proxy::ProxyBridge,
 }
 impl Runtime {
+    /// Share the bounded proxy registry with the local management server. The
+    /// returned handle carries the same per-process capability and does not
+    /// duplicate a listener or worker pool.
+    pub fn proxy_bridge(&self) -> crate::proxy::ProxyBridge {
+        self.proxy.clone()
+    }
     pub fn new(directory: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<Self> {
         Self::with_jar_platform(directory, wake, None)
     }

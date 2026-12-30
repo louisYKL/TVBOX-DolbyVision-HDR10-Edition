@@ -2706,6 +2706,9 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
     } else {
         None
     };
+    if let Some(runtime) = runtime.as_ref() {
+        management.set_proxy(runtime.proxy_bridge());
+    }
     let mut ui = UiController::new();
     if runtime.is_none() {
         ui.error(ui.generation(), "原生应用存储或服务初始化失败");
