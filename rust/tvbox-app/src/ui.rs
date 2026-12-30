@@ -135,6 +135,8 @@ pub enum Action {
         id: String,
         video_id: String,
         title: Arc<str>,
+        previous_id: Option<String>,
+        next_id: Option<String>,
     },
     BrowseDav(String),
     SelectDavEntry(usize),
@@ -218,12 +220,16 @@ impl Action {
                 id,
                 video_id,
                 title,
+                previous_id,
+                next_id,
             } => source
                 .capacity()
                 .saturating_add(flag.capacity())
                 .saturating_add(id.capacity())
                 .saturating_add(video_id.capacity())
-                .saturating_add(title.len()),
+                .saturating_add(title.len())
+                .saturating_add(previous_id.as_ref().map_or(0, String::capacity))
+                .saturating_add(next_id.as_ref().map_or(0, String::capacity)),
             Self::Favorite {
                 source,
                 id,
@@ -372,10 +378,41 @@ impl DetailModel {
                         id: url.into(),
                         video_id: id.clone(),
                         title: Arc::from(title.as_str()),
+                        previous_id: None,
+                        next_id: None,
                     },
                 );
                 entry.card.enabled = valid_id(url);
                 episodes.push(entry);
+            }
+            for index in 0..episodes.len() {
+                let previous_id =
+                    index
+                        .checked_sub(1)
+                        .and_then(|i| episodes.get(i))
+                        .and_then(|e| {
+                            if let Action::Play { id, .. } = &e.action {
+                                Some(id.clone())
+                            } else {
+                                None
+                            }
+                        });
+                let next_id = episodes.get(index + 1).and_then(|e| {
+                    if let Action::Play { id, .. } = &e.action {
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Action::Play {
+                    previous_id: previous,
+                    next_id: next,
+                    ..
+                } = &mut episodes[index].action
+                {
+                    *previous = previous_id;
+                    *next = next_id;
+                }
             }
             groups.push(PlayGroup {
                 flag,
@@ -1638,6 +1675,8 @@ impl UiController {
             id: channel.urls[self.current.live_line].clone(),
             video_id: channel.name.clone(),
             title: Arc::from(channel.name.as_str()),
+            previous_id: None,
+            next_id: None,
         })
     }
     pub fn player_status(&mut self, message: String) {
@@ -1789,6 +1828,9 @@ impl UiController {
                     channel_number_osd, ..
                 } = &mut self.current.kind
                 {
+                    if channel_number_osd.len() <= 1 {
+                        channel_number_osd.clear();
+                    }
                     if channel_number_osd.len() < 3 {
                         channel_number_osd.push_str(&(code - 7).to_string());
                     }
