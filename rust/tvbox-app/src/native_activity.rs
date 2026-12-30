@@ -653,7 +653,10 @@ impl ActivityState {
         self.controls_touched = std::time::Instant::now();
     }
     fn navigate_back(&mut self) -> bool {
-        let leaving_preview = self.ui.page() == &Page::Detail && self.video_visible;
+        let leaving_preview = self.ui.page() == &Page::Detail
+            && (self.video_visible
+                || self.preview_requested
+                || self.pending_player.is_some());
         self.clear_active_input();
         self.cancel_pointer();
         if self.ui.page() == &Page::Player && self.controls_visible() {
@@ -670,8 +673,11 @@ impl ActivityState {
         let consumed = self.ui.back();
         if consumed {
             if leaving_preview {
+                self.preview_requested = false;
+                self.pending_player = None;
                 self.media_action(MediaAction::Stop);
                 self.video_visible = false;
+                self.timer(false);
             }
             if let Some(runtime) = &self.runtime {
                 runtime.cancel(self.ui.generation());
