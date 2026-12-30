@@ -636,6 +636,12 @@ impl UiController {
     pub fn editing(&self) -> bool {
         self.editor.is_some() || self.current.form.as_ref().is_some_and(|form| form.editing)
     }
+    pub fn search_keyword(&self) -> Option<&str> {
+        match &self.current.kind {
+            SceneKind::Search { keyword, .. } => Some(keyword.as_str()),
+            _ => None,
+        }
+    }
     fn advance(&mut self) {
         self.clear_press();
         self.generation = self
@@ -2837,6 +2843,7 @@ fn search_items() -> Vec<Item> {
         ),
         item("搜索", CardStyle::SearchAction, Action::Commit),
         item("清空", CardStyle::SearchAction, Action::Clear),
+        item("刷新", CardStyle::SearchAction, Action::Refresh),
         item("远程搜索", CardStyle::KeyCap, Action::RemoteSearch),
         item("删除", CardStyle::KeyCap, Action::Erase),
     ];

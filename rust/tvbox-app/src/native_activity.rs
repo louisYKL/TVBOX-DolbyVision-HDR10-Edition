@@ -2657,7 +2657,14 @@ impl ActivityState {
                 self.request(runtime::Command::Setting { key, value })
             }
             Action::Refresh => {
-                if let Some(source) = self.active_source.clone() {
+                if self.ui.page() == &Page::Search {
+                    let keyword = self.ui.search_keyword().unwrap_or("").to_owned();
+                    if keyword.is_empty() {
+                        self.request(runtime::Command::SearchHistory);
+                    } else {
+                        self.request(runtime::Command::SearchAll { keyword });
+                    }
+                } else if let Some(source) = self.active_source.clone() {
                     self.request(runtime::Command::Home { source });
                 }
             }
