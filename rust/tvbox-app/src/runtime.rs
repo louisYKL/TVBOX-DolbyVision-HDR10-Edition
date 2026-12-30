@@ -881,6 +881,54 @@ impl Backend {
         // state document, so an interrupted first launch can be retried.
         let _ = user.import_legacy_directory(directory);
         user.ensure_defaults().map_err(|error| error.to_string())?;
+        // Room migration stores auxiliary source tables as bounded arrays.
+        // Rehydrate the first usable URL when no explicit Rust value exists,
+        // preserving the old app's immediate live entry after upgrade.
+        let legacy_url = |setting: &str, keys: &[&str]| -> Option<String> {
+            let value = user.setting(setting).ok().flatten()?;
+            let rows = value.as_array()?;
+            rows.iter().find_map(|row| {
+                let object = row.as_object()?;
+                keys.iter().find_map(|key| {
+                    object.get(*key).and_then(Value::as_str).map(str::trim).and_then(|text| {
+                        if text.len() > 8192 {
+                            return None;
+                        }
+                        let parsed = url::Url::parse(text).ok()?;
+                        if matches!(parsed.scheme(), "http" | "https") {
+                            Some(text.to_owned())
+                        } else { None }
+                    })
+                })
+            })
+        };
+        let live_missing = user
+            .setting("live_url")
+            .ok()
+            .flatten()
+            .and_then(|value| value.as_str().map(str::trim).map(str::is_empty))
+            .unwrap_or(true);
+        let api_missing = user
+            .setting("api_url")
+            .ok()
+            .flatten()
+            .and_then(|value| value.as_str().map(str::trim).map(str::is_empty))
+            .unwrap_or(true);
+        let mut migrated = Vec::new();
+        if live_missing {
+            if let Some(url) = legacy_url("legacy_local_live", &["url", "live_url", "api", "address"]) {
+                migrated.push(("live_url".into(), Value::String(url.clone())));
+                migrated.push(("live_api_url".into(), Value::String(url)));
+            }
+        }
+        if api_missing {
+            if let Some(url) = legacy_url("legacy_local_source", &["url", "api_url", "api", "address"]) {
+                migrated.push(("api_url".into(), Value::String(url)));
+            }
+        }
+        if !migrated.is_empty() {
+            user.set_settings(migrated).map_err(|error| error.to_string())?;
+        }
         let http = match http {
             Some(http) => http,
             None => ReqwestTransport::new().map_err(|error| error.to_string())?,
