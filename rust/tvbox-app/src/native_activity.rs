@@ -242,7 +242,11 @@ fn migrate_legacy_hawk(
     let result = env.with_local_frame(512, |env| -> jni::errors::Result<Option<String>> {
         let activity = unsafe { jni::objects::JObject::from_raw(activity.cast()) };
         let mut settings = serde_json::Map::new();
-        for name in ["Hawk2", "crypto.KEY_256"] {
+        // Hawk has used both the original `Hawk` preference file and the
+        // encrypted `Hawk2` store across releases.  Read both, plus the
+        // standalone key file used by the crypto helper.  The importer keeps
+        // strict size limits below so unrelated preference blobs are ignored.
+        for name in ["Hawk", "Hawk2", "crypto.KEY_256"] {
             let pref_name = env.new_string(name)?;
             let prefs = env
                 .call_method(
@@ -898,6 +902,9 @@ impl ClipboardBridge {
 }
 
 struct ActivityState {
+    /// NativeActivity handle used for window system UI flags. It is only
+    /// accessed from the serialized NativeActivity callback thread.
+    activity: *mut NativeActivity,
     shell: shell::ShellState,
     ui: UiController,
     runtime: Option<runtime::Runtime>,
@@ -1076,6 +1083,9 @@ impl ActivityState {
         }
         let consumed = self.ui.back();
         if consumed {
+            if self.ui.page() != &Page::Player {
+                unsafe { set_immersive_system_ui(self.activity, false) };
+            }
             if leaving_preview {
                 self.preview_requested = false;
                 self.pending_player = None;
@@ -1693,6 +1703,7 @@ impl ActivityState {
         };
         self.ui.player_status("正在打开媒体…".into());
         if !is_live && !preview {
+            unsafe { set_immersive_system_ui(self.activity, true) };
             let aspect_label = match result
                 .get("play_scale")
                 .and_then(serde_json::Value::as_u64)
@@ -2689,6 +2700,9 @@ impl ActivityState {
                 source,
                 id,
             }),
+            Action::ClearLibrary { favorites } => {
+                self.request(runtime::Command::ClearLibrary { favorites });
+            }
         }
         let _ = self.sync_remote_input();
     }
@@ -2841,7 +2855,7 @@ impl ActivityState {
                     message,
                 } => {
                     if matches!(self.ui.page(), Page::History | Page::Favorites)
-                        && message.starts_with("已删除")
+                        && (message.starts_with("已删除") || message.starts_with("已清空"))
                     {
                         let favorites = self.ui.page() == &Page::Favorites;
                         let page = self.ui.page().clone();
@@ -2989,6 +3003,45 @@ impl ActivityState {
 /// Read the framework's laid-out UI extent on its callback thread. A codec may
 /// own source-sized native buffers (e.g. 3840x2160 beneath a 1920x1080 UI), so
 /// querying its ANativeWindow after playback starts is not a UI size oracle.
+/// Apply the legacy immersive fullscreen policy directly to the activity
+/// decor view. This keeps the Rust player surface edge to edge while leaving
+/// normal pages under the system bars. Failures are cleared because some
+/// Android hosts expose a decor view only after the first window callback.
+unsafe fn set_immersive_system_ui(activity: *mut NativeActivity, enabled: bool) {
+    let Some(activity) = (unsafe { activity.as_ref() }) else {
+        return;
+    };
+    if activity.env.is_null() || activity.clazz.is_null() {
+        return;
+    }
+    let Ok(mut env) = (unsafe { jni::JNIEnv::from_raw(activity.env.cast()) }) else {
+        return;
+    };
+    let result = env.with_local_frame(8, |env| {
+        let object = unsafe { jni::objects::JObject::from_raw(activity.clazz.cast()) };
+        let window = env
+            .call_method(&object, "getWindow", "()Landroid/view/Window;", &[])?
+            .l()?;
+        let view = env
+            .call_method(&window, "getDecorView", "()Landroid/view/View;", &[])?
+            .l()?;
+        // LAYOUT_* keeps the video geometry stable during bar transitions.
+        // IMMERSIVE_STICKY lets a touch reveal bars temporarily, matching the
+        // legacy fullscreen player interaction.
+        let flags = if enabled { 0x1706_i32 } else { 0 };
+        env.call_method(
+            &view,
+            "setSystemUiVisibility",
+            "(I)V",
+            &[jni::objects::JValue::Int(flags)],
+        )?;
+        Ok::<(), jni::errors::Error>(())
+    });
+    if result.is_err() && env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
 unsafe fn activity_layout_size(activity: *mut NativeActivity) -> Option<(i32, i32)> {
     let activity = unsafe { activity.as_ref() }?;
     if activity.env.is_null() || activity.clazz.is_null() {
@@ -3082,12 +3135,14 @@ unsafe extern "C" fn on_start(activity: *mut NativeActivity) {
 unsafe extern "C" fn on_resume(activity: *mut NativeActivity) {
     if let Some(state) = unsafe { state(activity) } {
         state.shell.lifecycle(shell::TVBOX_SHELL_LIFECYCLE_RESUMED);
+        unsafe { set_immersive_system_ui(activity, state.ui.page() == &Page::Player) };
         let _ = state.sync_remote_input();
         state.redraw(false);
     }
 }
 unsafe extern "C" fn on_pause(activity: *mut NativeActivity) {
     if let Some(state) = unsafe { state(activity) } {
+        unsafe { set_immersive_system_ui(activity, false) };
         state.clear_active_input();
         state.cancel_pointer();
         state.pointer.reset();
@@ -3753,6 +3808,7 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
     }
     let pointer = unsafe { activity_pointer_config(activity) }.unwrap_or_default();
     activity_ref.instance = Box::into_raw(Box::new(ActivityState {
+        activity,
         shell,
         ui,
         runtime,
