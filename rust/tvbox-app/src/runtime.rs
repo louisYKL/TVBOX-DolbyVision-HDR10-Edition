@@ -126,6 +126,9 @@ pub enum Command {
         source: String,
         id: String,
     },
+    ClearLibrary {
+        favorites: bool,
+    },
     DavMedia {
         url: String,
         title: String,
@@ -3430,6 +3433,18 @@ impl Backend {
                         entry
                     })
                     .collect();
+                // Keep the clear-all control in the same bounded list scene so
+                // it participates in normal focus navigation and remains
+                // available when the collection is non-empty.
+                items.push(item(
+                    if favorites {
+                        "清空收藏"
+                    } else {
+                        "清空观看历史"
+                    },
+                    "删除当前列表中的全部记录",
+                    ui::Action::ClearLibrary { favorites },
+                ));
                 page = if favorites {
                     Page::Favorites
                 } else {
@@ -4375,6 +4390,25 @@ impl Backend {
                         "已删除收藏".into()
                     } else {
                         "已删除观看记录".into()
+                    },
+                });
+            }
+            Command::ClearLibrary { favorites } => {
+                if favorites {
+                    self.user
+                        .clear_favorites()
+                        .map_err(|error| error.to_string())?;
+                } else {
+                    self.user
+                        .clear_history()
+                        .map_err(|error| error.to_string())?;
+                }
+                return Ok(Event::Notice {
+                    generation,
+                    message: if favorites {
+                        "已清空收藏".into()
+                    } else {
+                        "已清空观看历史".into()
                     },
                 });
             }

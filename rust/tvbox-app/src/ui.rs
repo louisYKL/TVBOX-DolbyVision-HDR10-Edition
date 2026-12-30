@@ -178,6 +178,12 @@ pub enum Action {
         source: String,
         id: String,
     },
+    /// Remove every entry from the current history or favorites collection.
+    /// The operation is explicit and only exposed on the corresponding list
+    /// screen, matching the legacy clear-all affordance.
+    ClearLibrary {
+        favorites: bool,
+    },
     Refresh,
     Setting {
         key: String,
