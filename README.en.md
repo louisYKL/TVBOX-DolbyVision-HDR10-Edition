@@ -5,13 +5,13 @@
 > A TVBox branch for Android TV, phones, and tablets, focused on hardware decoding, HDR, subtitles, and bounded streaming caches.
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.15"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.15-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.16"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.16-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Android%20TV%20%2F%20Android-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
   <img alt="HDR" src="https://img.shields.io/badge/HDR-HDR10%20%7C%20HDR10%2B%20%7C%20Dolby%20Vision-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
 </p>
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.15">Download 0.3.15</a> ·
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.16">Download 0.3.16</a> ·
   <a href="README.md">简体中文</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
@@ -24,19 +24,18 @@ The 32-bit and 64-bit variants share playback code and buffering policy. Publish
 
 | Package | ABI | Devices |
 | --- | --- | --- |
-| [TVBox_v0.3.15_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.15/TVBox_v0.3.15_java32.apk) | `armeabi-v7a` | 32-bit Android TVs, smart screens, and boxes |
-| [TVBox_v0.3.15_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.15/TVBox_v0.3.15_java64.apk) | `arm64-v8a` | 64-bit phones, tablets, and boxes |
+| [TVBox_v0.3.16_arm32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.16/TVBox_v0.3.16_arm32.apk) | `armeabi-v7a` | 32-bit Android TVs, smart screens, and boxes |
+| [TVBox_v0.3.16_arm64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.16/TVBox_v0.3.16_arm64.apk) | `arm64-v8a` | 64-bit phones, tablets, and boxes |
 
-The version is `0.3.15` with `versionCode 30015`. `SHA256SUMS.txt` accompanies the release. Previous changes remain in the [changelog](CHANGELOG.md).
+The version is `0.3.16` with `versionCode 30016`. `SHA256SUMS.txt` accompanies the release. Previous changes remain in the [changelog](CHANGELOG.md).
 
-## Changes in 0.3.15
+## 0.3.16 100% Pure-Rust Architecture
 
-- **Native 24 MiB Range slab pool & batched transfer accounting**: Recycle up to two 24 MiB native slabs during active rolling playback to eliminate repeated `mmap`/`munmap` TLB shootdowns and zero-fill page faults, immediately unmapping all pooled slabs on stop. Batch network transfer reporting per 64 KiB during high-bitrate Range downloads.
-- **Expanded ARM NEON audio & PGS RLE acceleration**: Add bit-exact ARM NEON 5.1/7.1 downmixing for `PCM_FLOAT` and `PCM_32` (covering FFmpeg-decoded AC3/EAC3/DTS/TrueHD/AAC) alongside PCM16. Precompute the 256-entry premultiplied PGS palette per frame and vectorize pixel fills with NEON.
-- **C++ container byte-marker scanner & SRT/VTT native arena**: Move startup Dolby Vision / HDR10 / HDR10+ / HEVC / Matroska byte-marker probing to a flat C++ Aho-Corasick automaton (`NativeStreamMarkers`). Extend the bounded native subtitle arena to `.srt` and `.vtt` subtitles while keeping unstyled HDR subtitle policy intact.
-- Retain full Java fallbacks and existing device memory budgets, including the 96 MiB low-heap reserve.
+- **Pure-Rust Native Android App**: Removed all legacy Java application code, ExoPlayer, Doikki, QuickJS-Java, Chaquopy/Pyramid-Java, C++ JNI bridges, and Gradle build scripts. Both release APKs ship with `android:hasCode="false"` (**0 DEX files**), launching directly into Rust via `android.app.NativeActivity` (`ANativeActivity_onCreate`) with an OpenGL ES 3 UI and `AFontMatcher` + `ab_glyph` system font rendering.
+- **Native Playback & Subtitles**: Statically linked FFmpeg 8 demuxing (`--wrap=avio_find_protocol_name`) integrated with `reqwest`/`rustls` HTTP/HTTPS and bounded 24 MiB Range caching, Android NDK `AMediaCodec`, `AAudio`, HEVC RPU/EL filtering, PCM downmix, strict HDR/DV/HLG/HDR10+ evidence matrix, `ASurfaceControl` output control, and native SRT/VTT/ASS/PGS subtitle engines.
+- **Crawlers & Compatibility**: Embedded `rquickjs` QuickJS worker pool (up to 3 bounded 16 MiB runtimes with native crypto/DOM hosts), isolated Python 3.11 UDS subprocess pool with pure-Rust runner (`libtvbox_python_worker.so`, automatic `python311.zip` extraction from APK assets), JAR compatibility scheduler, WebDAV browser, and local management HTTP server.
 
-See [GitHub Release v0.3.15](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.15) and [CHANGELOG](CHANGELOG.md) for full details.
+See the [release notes](release-notes-v0.3.16.md), [migration status](rust/MIGRATION.md), and [CHANGELOG](CHANGELOG.md) for verification details.
 
 ## Preview
 
@@ -51,7 +50,7 @@ See [GitHub Release v0.3.15](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10
 - HDR classification combines video-track information, PQ/HLG, HDR metadata, and Dolby Vision/HDR10+ markers rather than relying on a filename, bit depth, or wide gamut alone. With playback controls visible, the badge shows the identified video resolution and HDR/SDR state.
 - Devices with the necessary decoding and display capabilities retain native Dolby Vision. Other devices use HDR10/HLG/SDR fallback only when the source supplies that compatible base layer. The app requests the appropriate output mode; actual output also depends on firmware, codec, display, and the format profile.
 - HDR display brightness remains device-controlled. Unstyled HDR text uses light-gray glyphs and a black outline; ASS/SSA, styled text, and PGS/VobSub bitmap subtitles retain their source presentation. SDR keeps the original subtitle style.
-- Audio prefers the available FFmpeg extension, with platform decoders handling unsupported formats. Batch C++ PCM downmixing retains the Java fallback and the existing 16-bit stereo output algorithm.
+- Audio prefers the available FFmpeg extension, with platform decoders handling unsupported formats. PCM downmixing now runs in the Rust playback core while retaining the Java fallback and the existing 16-bit stereo output algorithm.
 - On touch devices, a single tap shows or hides the controls, and a double tap toggles playback. Transport buttons and TV remotes also control playback.
 
 ## WebDAV and external subtitles

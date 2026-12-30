@@ -107,6 +107,9 @@ gcm-*.txt
 
 # Local build, dependency cache, and diagnostic output
 /_build-v*/
+/rust/target/
+**/.cargo/registry/
+**/.cargo/git/
 /_diagnostics/
 /_tmp_exo_audit/
 /._audit-exoplayer-core/

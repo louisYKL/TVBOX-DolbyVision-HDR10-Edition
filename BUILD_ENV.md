@@ -1,42 +1,25 @@
-# Local Build Environment
+# Local build environment — 0.3.16 pure-Rust edition
 
-Windows tools, downloads and generated files use `E:\tools`. All build caches and intermediate files use `E:\tools\toolscache\tvbox`.
+All build tools, SDKs, caches, and run intermediates stay strictly under `E:\tools` and `E:\tools\toolscache\tvbox`. Builds and tests are completely offline (`CARGO_NET_OFFLINE=true`, `RUSTUP_AUTO_INSTALL=0`). No Gradle, Java application code, or C++ JNI bridge is used.
 
-`E:\tvbox\TVBoxOS-main` is the single TVBox source checkout. Java32 and Java64 share this checkout and its player code.
-
-## Tool and output paths
-
-| Content | Path |
+| Purpose | Location |
 | --- | --- |
-| JDK 11 | `E:\tools\jdk-11` |
-| JDK 17, needed when installing SDK packages | `E:\tools\jdk-17` |
-| Android SDK, NDK and CMake | `E:\tools\android-sdk` |
-| Gradle 7.3.3 installation | `E:\tools\gradle-7.3.3` |
-| Existing signing material | `E:\tools\tvbox\signing\debug.keystore` |
-| Gradle dependency cache | `E:\tools\toolscache\tvbox\gradle-home` |
-| Per-run build, native staging, project cache, Android preferences and temporary files | `E:\tools\toolscache\tvbox\build-<run>` |
-| Setup downloads and extraction | `E:\tools\toolscache\tvbox\setup-<run>` |
-| Final APKs, SHA-256, build log and verification reports | `E:\tools\tvbox\artifacts\<run>` |
+| Rust toolchain + Android std (`armv7-linux-androideabi`, `aarch64-linux-android`) | `E:\tools\rustup\toolchains\stable-x86_64-pc-windows-gnu` |
+| Cargo offline registry | `E:\tools\cargo` (versions locked in `rust\Cargo.lock`) |
+| Android SDK / NDK / Build Tools | `E:\tools\android-sdk` (API 34, NDK 26.3.11579264, Build Tools 34.0.0) |
+| libclang (for `rquickjs-sys` Android bindgen) | `E:\tools\toolscache\tvbox\quickjs-build\libclang-18.1.1\clang\native` |
+| FFmpeg 8 static Android SDK (`armeabi-v7a`, `arm64-v8a`) | `E:\tools\tvbox\ffmpeg-sdk` |
+| Isolated Python 3.11 Android SDK (`libtvbox_python_worker.so`, `libpython3.11.so`, `python311.zip`) | `E:\tools\tvbox\python-sdk` |
+| JDK 11 (only for `apksigner.jar` / `keytool.exe`) | `E:\tools\jdk-11` |
+| Shared Cargo target cache & per-run temp | `E:\tools\toolscache\tvbox` |
+| Historical signing keystore | `E:\tools\tvbox\signing\debug.keystore` |
+| Final release APKs, `SHA256SUMS.txt`, logs & verification reports | `E:\tools\tvbox\artifacts\<run>` |
 
-## Setup and build
+From the repository root in PowerShell 7 (`pwsh.exe -NoProfile`):
 
 ```powershell
-.\setup-local-runtime.ps1
 .\build-local.ps1
+.\scripts\verify-local.ps1 -RunId '<run printed by build-local>'
 ```
 
-Setup reuses installed tools and downloads missing components inside its cache directory. It removes installation archives and temporary files on exit. Keep the existing signing file at the path above. Builds check its historical certificate fingerprint before invoking Gradle.
-
-The default build produces Java32 (`armeabi-v7a`) and Java64 (`arm64-v8a`) release APKs together. Select one task when needed.
-
-```powershell
-.\build-local.ps1 -Tasks ':app:assembleNormalRelease'
-.\build-local.ps1 -Tasks ':app:assembleJava64Release'
-.\build-local.ps1 -Tasks ':player:testReleaseUnitTest'
-```
-
-Each build preserves its final outputs and reports, stops its Gradle processes, and deletes its dependency cache, project cache, native staging and intermediate files, including after failure. Subsequent builds download dependencies again. Installed tools, signing material and final artifacts stay outside the cache directory. TVBox setup and builds are serialized to keep cleanup from racing another build.
-
-The wrapper sets process-local Android, Java, Python and temporary directories and restores the caller's environment on exit. It clears `ANDROID_SDK_HOME` during the build to avoid conflicting with `ANDROID_USER_HOME`. The optional Python module reads `TVBOX_BUILD_PYTHON`, defaulting to `E:\tools\python312\python.exe` on Windows.
-
-Use `build-local.ps1` on Windows for automatic cleanup. The Gradle configuration also redirects module build directories and native staging into the selected workspace. Linux CI retains its runner-local paths and debug-signing workflow.
+`build-local.ps1` runs `cargo fmt --all --check`, `cargo test --offline --locked --workspace`, cross-compiles `tvbox-app` (`cdylib`, release, 16 KiB LOAD alignment, FFmpeg static link with `--wrap=avio_find_protocol_name`) for both `armeabi-v7a` and `arm64-v8a`, packages single-ABI pure-Rust APKs (`android:hasCode="false"`, 0 DEX files) with `aapt2`, `zipalign`, and `apksigner`, and removes per-run temporary directories on exit.

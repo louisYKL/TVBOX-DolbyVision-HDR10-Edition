@@ -1,0 +1,28 @@
+[package]
+name = "tvbox-compat"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# No parallel/futures/dyn-load: each runtime is confined to its owner.
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std", "loader"] }
+serde = "1.0"
+serde_json = { version = "=1.0.107", features = ["preserve_order", "arbitrary_precision"] }
+# JNI native interface only; no JVM invocation/linking or Java app runtime.
+jni = { version = "=0.21.1", default-features = false }
+url = "=2.4.1"
+# Native crypto host implementation coordinated by the parent task.
+aes = "=0.8.4"
+cipher = "=0.4.4"
+base64 = "=0.21.7"
+sha2 = "=0.10.9"
+sha1 = "=0.10.6"
+md-5 = "=0.10.6"
+rand = "=0.8.5"
+rsa = { version = "0.9", default-features = false, features = ["std", "pem", "u64_digit"] }
+
+# rquickjs-sys ships no Android bindings. Generate ABI-correct bindings there,
+# using libclang and BINDGEN_EXTRA_CLANG_ARGS_<target> from the native build.
+[target.'cfg(target_os = "android")'.dependencies]
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std", "loader", "bindgen"] }

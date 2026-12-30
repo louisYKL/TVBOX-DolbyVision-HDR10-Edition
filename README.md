@@ -5,13 +5,13 @@
 > 面向 Android TV、手机和平板的 TVBox 分支，重点维护设备硬解、HDR、字幕和有界流式缓存。
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.15"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.15-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.16"><img alt="Release" src="https://img.shields.io/badge/release-v0.3.16-white?style=for-the-badge&labelColor=111111&color=F5F5F5"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Android%20TV%20%2F%20Android-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
   <img alt="HDR" src="https://img.shields.io/badge/HDR-HDR10%20%7C%20HDR10%2B%20%7C%20Dolby%20Vision-white?style=for-the-badge&labelColor=111111&color=F5F5F5">
 </p>
 
 <p>
-  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.15">下载 0.3.15</a> ·
+  <a href="https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.16">下载 0.3.16</a> ·
   <a href="README.en.md">English</a> ·
   <a href="CHANGELOG.md">更新日志</a>
 </p>
@@ -24,19 +24,18 @@
 
 | 安装包 | ABI | 适用设备 |
 | --- | --- | --- |
-| [TVBox_v0.3.15_java32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.15/TVBox_v0.3.15_java32.apk) | `armeabi-v7a` | 32 位 Android TV、智慧屏与盒子 |
-| [TVBox_v0.3.15_java64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.15/TVBox_v0.3.15_java64.apk) | `arm64-v8a` | 64 位手机、平板与盒子 |
+| [TVBox_v0.3.16_arm32.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.16/TVBox_v0.3.16_arm32.apk) | `armeabi-v7a` | 32 位 Android TV、智慧屏与盒子 |
+| [TVBox_v0.3.16_arm64.apk](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/download/v0.3.16/TVBox_v0.3.16_arm64.apk) | `arm64-v8a` | 64 位手机、平板与盒子 |
 
-版本号为 `0.3.15`，`versionCode` 为 `30015`。发布页同时提供 `SHA256SUMS.txt` 校验文件，完整历史更新保留在 [CHANGELOG](CHANGELOG.md)。
+版本号为 `0.3.16`，`versionCode` 为 `30016`。发布页同时提供 `SHA256SUMS.txt` 校验文件，完整历史更新保留在 [CHANGELOG](CHANGELOG.md)。
 
-## 0.3.15 更新重点
+## 0.3.16 100% Rust 重构架构
 
-- **Native 24 MiB Range 复用池与批量传输上报**：播放期间复用最多 2 块 24 MiB Native 缓冲块，消除滚窗淘汰时的重复 `mmap`/`munmap` TLB 刷新与缺页开销，停止播放后立即全部归还系统；Range 响应体按 64 KiB 批量更新进度与测速，降低高码率缓冲 CPU 占用。
-- **全格式 NEON 音频下混与 PGS 位图加速**：在 PCM16 基础上新增 `PCM_FLOAT` 与 `PCM_32` 5.1/7.1 ARM NEON 向量下混（覆盖 FFmpeg 解码的 AC3/EAC3/DTS/TrueHD/AAC）；PGS 位图字幕预计算 256 项预乘调色板并用 NEON 向量填充。
-- **C++ 容器探测与 SRT/VTT 字幕 Arena**：起播时的 Dolby Vision / HDR10 / HDR10+ / HEVC / Matroska 字节标记扫描迁入 C++ Aho-Corasick 自动机，减少 Java 堆常驻表并加快起播探测；Native 字幕 Arena 扩展支持 `.srt` 与 `.vtt`，大幅减少大体积外挂字幕的堆对象与 GC 停顿。
-- 所有新增 Native 路径均保留完整 Java 回退，继续严格遵守设备内存预算与低堆 96 MiB 余量。
+- **纯 Rust 原生应用**：移除全部旧 Java 应用代码、ExoPlayer、Doikki、QuickJS-Java、Chaquopy/Pyramid-Java、C++ JNI 桥接与 Gradle 构建。两个正式 APK 均采用 `android:hasCode="false"`（0 个 DEX 文件），由 `android.app.NativeActivity` 直接进入 Rust（`ANativeActivity_onCreate`），并通过 OpenGL ES 3 与 `AFontMatcher` + `ab_glyph` 渲染界面。
+- **原生播放与字幕**：静态链接 FFmpeg 8 解复用（`--wrap=avio_find_protocol_name`）+ `reqwest`/`rustls` HTTP/HTTPS 与 24 MiB 有界 Range 缓存、NDK `AMediaCodec`、AAudio、HEVC RPU/EL 过滤、PCM 下混、严格 HDR/DV/HLG/HDR10+ 证据判定、`ASurfaceControl` 输出控制，以及原生 SRT/VTT/ASS/PGS 字幕引擎。
+- **订阅与脚本兼容**：内置 `rquickjs` 多核 QuickJS 池（最多 3 个 16 MiB Runtime + 原生加解密/DOM 宿主）、隔离 Python 3.11 UDS 子进程池与独立 Rust 引导器（`libtvbox_python_worker.so`，自动从 APK assets 释放 `python311.zip`），以及 JAR 兼容调度与 WebDAV / 本地管理服务。
 
-完整更新与验证详情见 [GitHub Release v0.3.15](https://github.com/louisYKL/TVBOX-DolbyVision-HDR10-Edition/releases/tag/v0.3.15) 与 [CHANGELOG](CHANGELOG.md)。
+完整更新与验证详情见 [发布说明](release-notes-v0.3.16.md)、[架构状态](rust/MIGRATION.md) 与 [CHANGELOG](CHANGELOG.md)。
 
 ## 界面预览
 
@@ -51,7 +50,7 @@
 - HDR 判断结合视频轨道、PQ/HLG、HDR 元数据和 Dolby Vision/HDR10+ 标记，避免仅凭标题、位深或广色域猜测。播放控制栏显示时，角标显示当前已识别的视频分辨率与 HDR/SDR 状态。
 - 具备相应解码与显示能力的设备保留原生 Dolby Vision；其他设备仅在源视频具备实际兼容基础层时使用 HDR10/HLG/SDR 路径。应用请求相应输出模式，是否实际输出仍受系统、解码器、显示设备和格式配置限制。
 - HDR 播放亮度由设备控制。无自定义样式的 HDR 文本字幕使用浅灰字与黑色描边；ASS/SSA、带样式的文本和 PGS/VobSub 位图保留源设计，SDR 保留原字幕样式。
-- 音频在 FFmpeg 扩展可用时优先解码，格式不支持时回退到系统解码器。PCM 下混可通过 C++ 批量处理，并保留 Java 回退和原有 16 位双声道输出算法。
+- 音频在 FFmpeg 扩展可用时优先解码，格式不支持时回退到系统解码器。PCM 下混通过 Rust 播放核心执行，并保留 Java 回退和原有 16 位双声道输出算法。
 - 触屏单击显示或隐藏播放栏，双击切换播放/暂停；播放栏按钮和电视遥控器也可操作播放。
 
 ## WebDAV 与外挂字幕
@@ -80,7 +79,7 @@ Range 原始数据、解封装后的样本队列、字幕、图片与界面都�
 
 ## 本地构建
 
-Windows 构建工具统一安装在 `E:\tools`，缓存和中间文件位于 `E:\tools\toolscache\tvbox`。运行 `setup-local-runtime.ps1` 可复用已安装工具并补齐缺失项，将原签名文件放到 `E:\tools\tvbox\signing\debug.keystore` 后，在仓库根目录运行：
+Windows 构建只使用 `E:\tools` 下已有工具与离线依赖，Cargo 使用 `E:\tools\cargo`，中间文件位于 `E:\tools\toolscache\tvbox`。历史签名文件保留在 `E:\tools\tvbox\signing\debug.keystore`，在仓库根目录运行：
 
 ```powershell
 .\build-local.ps1

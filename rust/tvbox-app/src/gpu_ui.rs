@@ -1,0 +1,2705 @@
+//! Native API29+ UI composition; never a producer on the primary ANativeWindow.
+//!
+//! Integration: construct, draw, reset and drop `UiRenderer` ONLY inside the
+//! render worker's associated owner context. It is deliberately !Send/!Sync.
+//! `new(window, physical_width, physical_height)` acquires the window reference;
+//! the caller must supply a live referenced ANativeWindow for construction.
+//! Recreate after a window/size change. `draw` returning false means bounded
+//! nonblocking backpressure: retry the latest immutable scene, not every queued
+//! generation. A successful draw means submitted, not necessarily presented.
+//!
+//! The primary window remains exclusively available to MediaCodec, including
+//! its native HDR metadata. An SDR/sRGB premultiplied child SurfaceControl is
+//! painted using an offscreen EGL pbuffer and three reusable AHardwareBuffers.
+//! There is no ANativeWindow_lock, EGL window surface, CPU AHB lock, Java,
+//! primary-window geometry/dataspace mutation, or glFinish fallback here.
+//!
+//! Resource bounds: <=1920x1080 raster, three RGBA8 buffers (~24 MiB plus driver
+//! padding), <=32 MiB unique font-file storage (<=4 faces, shared TTC bytes),
+//! 2 MiB/512 glyph cache, one 256x256 alpha upload texture, <=4096 visible text
+//! scalars per draw. Text is Chinese/ASCII scalar layout, not complex-script
+//! shaping/color emoji; unsupported optional glyphs draw visible crossed boxes
+//! without losing the label. Missing/unreadable base fonts fail initialization.
+//! Cards page around the focused row. Hidden overlay controls paint no panels.
+//! Borrowed SRT/VTT captions support simple b/i/u/strike/br markup and entities;
+//! ASS paints static families, sizing/scales/spacing, keypad alignment, margins,
+//! position, straight-RGBA colors/opacity, synthetic coverage-mask bold, italic
+//! shear, underline/strikeout and bounded approximate outline/shadow/boxes.
+//! Script resolution falls back to 384x288. Auto wrapping is greedy; no ASS
+//! collision solver, bidi/complex shaping, embedded fonts, z-rotation/origin,
+//! animation/transforms/motion, vector drawing, clipping, fade, blur or karaoke
+//! secondary-color timing is claimed. The caller can report cue.unsupported.
+//! PGS preserves premultiplied RGBA/source/destination/window placement, with
+//! <=8 MiB borrowed pixels/frame and reusable 256x256 GL/staging tiles (256 KiB
+//! each). Tiles are copied/uploaded again when painting; no full bitmap clone,
+//! retained track/pixel borrow, per-frame giant upload allocation or hidden GPU
+//! cache keyed by potentially stale source IDs. Up to 32 active cues, 32 KiB
+//! caption text/1024 runs, 4096 caption tokens/64 lines, <=2 MiB retained caption
+//! masks plus bounded reusable geometry; exceeding limits is an explicit error.
+//! Font parsing/rasterization, EGL/GL driver calls and SurfaceFlinger transaction
+//! submission cannot be forcibly cancelled. Only fence polling is nonblocking.
+//! System callbacks may be delayed indefinitely; at most three normal callbacks
+//! plus one reserved detach callback retain native refs. Drop never waits for
+//! them, and they never touch GL or the owner. Android provides no cancellation
+//! API for those callbacks: if it never calls back, their bounded refs remain.
+//! This bound is per owner: repeated recreation during a permanent compositor
+//! stall can accumulate retired owners, so the worker must bound recreation.
+//! retire(self) releases GL/fonts on the render thread and returns a small
+//! Send+Sync UiRetirement token; pending callbacks retain only required native
+//! refs/AHBs (<=24 MiB per retired owner plus native/driver overhead). Limit token
+//! retention/recreation, e.g. at most two retired tokens, not full GL/font owners.
+//! is_detached acknowledges processed callbacks without waiting. Live/retired
+//! owners coordinate EGL display lifetime; retiring one cannot terminate its
+//! replacement's EGL context. Unrelated EGL users must not terminate that display.
+//! Chinese/ASCII fonts are prewarmed in new; accepted faces stay pinned without
+//! duplicate TTC-file copies. Optional fallback faces exceeding four faces/32 MiB
+//! use visible replacement boxes rather than repeatedly allocating large fonts.
+//! Standard Rust/driver allocation failure may still abort (not every allocation
+//! is fallible). Reset detaches asynchronously; it is not a presentation barrier.
+
+use std::fmt;
+use tvbox_subtitle::{
+    ass::{Header, StyledCueDto},
+    pgs::BitmapFrameDto,
+    timeline::TextCueDto,
+};
+
+/// Video destination in physical ANativeWindow pixels, not script/raster pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SubtitleRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Borrowed selected subtitle data; the painter does not load/lock/select tracks.
+/// Text/ASS cue slices should be bounded and ASS must be layer/order sorted.
+#[derive(Clone, Copy, Debug)]
+pub enum SubtitleContent<'a> {
+    None,
+    Text(&'a [TextCueDto<'a>]),
+    Ass {
+        header: &'a Header,
+        cues: &'a [StyledCueDto<'a>],
+    },
+    Bitmap(&'a BitmapFrameDto<'a>),
+}
+
+/// Independent of UI/business state. All borrows end when drawing returns.
+/// Source/track IDs identify the caller's owners; generation identifies the
+/// subtitle clock (not UiScene's independently changing UI generation).
+/// DTOs from another generation or outside [start_ms,end_ms) are not painted.
+#[derive(Clone, Copy, Debug)]
+pub struct SubtitleOverlay<'a> {
+    pub source_id: u64,
+    pub track_id: u64,
+    pub generation: u64,
+    pub position_ms: u64,
+    /// None means the complete physical window; use this for letterboxing.
+    pub video_rect: Option<SubtitleRect>,
+    pub content: SubtitleContent<'a>,
+}
+impl SubtitleOverlay<'_> {
+    pub const fn empty(generation: u64, position_ms: u64) -> Self {
+        Self {
+            source_id: 0,
+            track_id: 0,
+            generation,
+            position_ms,
+            video_rect: None,
+            content: SubtitleContent::None,
+        }
+    }
+    #[cfg(any(target_os = "android", test))]
+    fn active(&self, generation: u64, start: u64, end: u64) -> bool {
+        generation == self.generation && start <= self.position_ms && self.position_ms < end
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiError {
+    InvalidWindow,
+    InvalidSize,
+    InvalidScene,
+    WrongThread,
+    Reset,
+    Unsupported(&'static str),
+    Native(&'static str, i32),
+    Egl(&'static str, i32),
+    Gl(&'static str, u32),
+    Shader(String),
+    Font(&'static str),
+    MissingGlyph(char),
+    Fence(&'static str),
+    TextLimit,
+    Subtitle(&'static str),
+}
+impl fmt::Display for UiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "native UI: {self:?}")
+    }
+}
+impl std::error::Error for UiError {}
+
+/// Preserve physical aspect ratio without allocating a physical-4K UI raster.
+pub fn raster_size(width: u32, height: u32) -> Result<(u32, u32), UiError> {
+    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err(UiError::InvalidSize);
+    }
+    let scale = (1920.0 / width as f64).min(1080.0 / height as f64).min(1.0);
+    Ok((
+        ((width as f64 * scale).floor() as u32).max(1),
+        ((height as f64 * scale).floor() as u32).max(1),
+    ))
+}
+
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Copy, Debug)]
+struct Rect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+#[cfg(any(target_os = "android", test))]
+impl Rect {
+    fn intersection(self, other: Self) -> Self {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        Self {
+            x,
+            y,
+            w: (self.x + self.w).min(other.x + other.w).max(x) - x,
+            h: (self.y + self.h).min(other.y + other.h).max(y) - y,
+        }
+    }
+    fn inset(self, n: f32) -> Self {
+        Self {
+            x: self.x + n,
+            y: self.y + n,
+            w: (self.w - n * 2.0).max(0.0),
+            h: (self.h - n * 2.0).max(0.0),
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+struct Layout {
+    scale: f32,
+    margin: f32,
+    gap: f32,
+    columns: usize,
+    start: usize,
+    end: usize,
+    grid: Rect,
+    card_w: f32,
+    card_h: f32,
+}
+#[cfg(any(target_os = "android", test))]
+impl Layout {
+    fn new(width: u32, height: u32, scene: &crate::ui_scene::UiScene) -> Self {
+        let w = width as f32;
+        let h = height as f32;
+        let scale = (w / 1920.0).min(h / 1080.0);
+        let margin = 56.0 * scale;
+        let gap = 22.0 * scale;
+        let total_rows = scene.items.len().div_ceil(scene.columns);
+        let rows = total_rows.min(3).max(1);
+        let focus_row = scene.focus_index / scene.columns;
+        let first_row = focus_row
+            .saturating_sub(rows / 2)
+            .min(total_rows.saturating_sub(rows));
+        let start = first_row * scene.columns;
+        let end = ((first_row + rows) * scene.columns).min(scene.items.len());
+        let grid = Rect {
+            x: margin,
+            y: 240.0 * scale,
+            w: w - margin * 2.0,
+            h: (h - 360.0 * scale).max(0.0),
+        };
+        Self {
+            scale,
+            margin,
+            gap,
+            columns: scene.columns,
+            start,
+            end,
+            grid,
+            card_w: (grid.w - gap * (scene.columns - 1) as f32) / scene.columns as f32,
+            card_h: (grid.h - gap * (rows - 1) as f32) / rows as f32,
+        }
+    }
+    fn card(&self, index: usize) -> Rect {
+        let local = index - self.start;
+        Rect {
+            x: self.grid.x + (local % self.columns) as f32 * (self.card_w + self.gap),
+            y: self.grid.y + (local / self.columns) as f32 * (self.card_h + self.gap),
+            w: self.card_w,
+            h: self.card_h,
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn subtitle_bounds(
+    overlay: &SubtitleOverlay<'_>,
+    physical: (u32, u32),
+    raster: (u32, u32),
+) -> Result<Rect, UiError> {
+    let v = overlay.video_rect.unwrap_or(SubtitleRect {
+        x: 0.0,
+        y: 0.0,
+        width: physical.0 as f32,
+        height: physical.1 as f32,
+    });
+    if ![v.x, v.y, v.width, v.height].iter().all(|n| n.is_finite())
+        || v.x < 0.0
+        || v.y < 0.0
+        || v.width <= 0.0
+        || v.height <= 0.0
+        || v.x + v.width > physical.0 as f32 + 0.5
+        || v.y + v.height > physical.1 as f32 + 0.5
+    {
+        return Err(UiError::Subtitle("invalid video rectangle"));
+    }
+    let mut bytes = 0usize;
+    let mut runs = 0usize;
+    let mut add_text = |text: &str, count: usize| -> Result<(), UiError> {
+        bytes = bytes.checked_add(text.len()).ok_or(UiError::TextLimit)?;
+        runs = runs.checked_add(count).ok_or(UiError::TextLimit)?;
+        if bytes > 32 * 1024 || runs > 1024 {
+            Err(UiError::TextLimit)
+        } else {
+            Ok(())
+        }
+    };
+    match overlay.content {
+        SubtitleContent::None => {}
+        SubtitleContent::Text(cues) => {
+            if cues.len() > 32 {
+                return Err(UiError::Subtitle("too many selected text cues"));
+            }
+            for cue in cues {
+                if overlay.active(cue.generation, cue.start_ms, cue.end_ms) {
+                    add_text(cue.text, 0)?;
+                }
+            }
+        }
+        SubtitleContent::Ass { cues, .. } => {
+            if cues.len() > 32 {
+                return Err(UiError::Subtitle("too many selected ASS cues"));
+            }
+            for cue in cues {
+                if !overlay.active(cue.generation, cue.start_ms, cue.end_ms) {
+                    continue;
+                }
+                add_text(cue.text, cue.runs.len())?;
+                let mut end = 0;
+                for run in cue.runs {
+                    if run.start_byte as usize != end || cue.run_text(run).is_none() {
+                        return Err(UiError::Subtitle("invalid ASS run boundaries"));
+                    }
+                    end = run.end_byte as usize;
+                }
+                if !cue.runs.is_empty() && end != cue.text.len() {
+                    return Err(UiError::Subtitle("incomplete ASS runs"));
+                }
+            }
+        }
+        SubtitleContent::Bitmap(frame) => {
+            if overlay.active(frame.generation, frame.start_ms, frame.end_ms) {
+                if frame.canvas_width == 0 || frame.canvas_height == 0 || frame.plane_count() > 2 {
+                    return Err(UiError::Subtitle("invalid PGS canvas/plane count"));
+                }
+                for plane in frame.planes() {
+                    validate_bitmap_plane(&plane, frame.canvas_width, frame.canvas_height)?;
+                    bytes = bytes
+                        .checked_add(plane.pixels.len())
+                        .ok_or(UiError::Subtitle("PGS byte overflow"))?;
+                    if bytes > tvbox_subtitle::pgs::MAX_BITMAP_BYTES {
+                        return Err(UiError::Subtitle("PGS exceeds 8 MiB"));
+                    }
+                }
+            }
+        }
+    }
+    let sx = raster.0 as f32 / physical.0 as f32;
+    let sy = raster.1 as f32 / physical.1 as f32;
+    Ok(Rect {
+        x: v.x * sx,
+        y: v.y * sy,
+        w: v.width * sx,
+        h: v.height * sy,
+    })
+}
+
+#[cfg(any(target_os = "android", test))]
+fn validate_bitmap_plane(
+    plane: &tvbox_subtitle::pgs::BitmapPlaneDto<'_>,
+    canvas_w: u16,
+    canvas_h: u16,
+) -> Result<(), UiError> {
+    let fits = |r: tvbox_subtitle::pgs::Rect, w: u16, h: u16| {
+        r.width > 0
+            && r.height > 0
+            && u32::from(r.x) + u32::from(r.width) <= u32::from(w)
+            && u32::from(r.y) + u32::from(r.height) <= u32::from(h)
+    };
+    if plane.width == 0
+        || plane.height == 0
+        || !fits(plane.source, plane.width, plane.height)
+        || !fits(plane.destination, canvas_w, canvas_h)
+        || !fits(plane.window, canvas_w, canvas_h)
+        || plane.stride < plane.width as usize * 4
+    {
+        return Err(UiError::Subtitle("invalid PGS geometry/stride"));
+    }
+    let required = (plane.height as usize - 1)
+        .checked_mul(plane.stride)
+        .and_then(|n| n.checked_add(plane.width as usize * 4))
+        .ok_or(UiError::Subtitle("PGS byte overflow"))?;
+    if required > plane.pixels.len() || plane.pixels.len() > tvbox_subtitle::pgs::MAX_BITMAP_BYTES {
+        return Err(UiError::Subtitle("PGS pixels exceed bounds"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+#[path = "font.rs"]
+mod font;
+#[cfg(target_os = "android")]
+pub use android::{UiRenderer, UiRetirement};
+
+#[cfg(target_os = "android")]
+mod android {
+    use super::{
+        font::{FontCache, GlyphBitmap, GLYPH_SIDE},
+        raster_size, Layout, Rect, SubtitleContent, SubtitleOverlay, UiError,
+    };
+    use crate::ui_scene::UiScene;
+    use std::ffi::{c_char, c_void, CStr};
+    use std::marker::PhantomData;
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    use std::ptr;
+    use std::rc::Rc;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use std::thread::{self, ThreadId};
+    use tvbox_subtitle::{
+        ass::{Layout as AssLayout, Margins, StyledRun, TextStyle},
+        StringArena,
+    };
+
+    type Handle = *mut c_void;
+    type OnComplete = unsafe extern "C" fn(Handle, Handle);
+    #[repr(C)]
+    struct ARect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    struct BufferDesc {
+        width: u32,
+        height: u32,
+        layers: u32,
+        format: u32,
+        usage: u64,
+        stride: u32,
+        rfu0: u32,
+        rfu1: u64,
+    }
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    extern "C" {
+        fn poll(fds: *mut PollFd, count: usize, timeout: i32) -> i32;
+    }
+    #[link(name = "android")]
+    extern "C" {
+        fn ANativeWindow_acquire(window: Handle);
+        fn ANativeWindow_release(window: Handle);
+        fn ASurfaceControl_createFromWindow(window: Handle, name: *const c_char) -> Handle;
+        fn ASurfaceControl_release(control: Handle);
+        fn ASurfaceTransaction_create() -> Handle;
+        fn ASurfaceTransaction_delete(transaction: Handle);
+        fn ASurfaceTransaction_apply(transaction: Handle);
+        fn ASurfaceTransaction_reparent(transaction: Handle, control: Handle, parent: Handle);
+        fn ASurfaceTransaction_setOnComplete(
+            transaction: Handle,
+            context: Handle,
+            callback: OnComplete,
+        );
+        fn ASurfaceTransaction_setBuffer(
+            transaction: Handle,
+            control: Handle,
+            buffer: Handle,
+            fence: i32,
+        );
+        fn ASurfaceTransaction_setVisibility(transaction: Handle, control: Handle, visibility: i8);
+        fn ASurfaceTransaction_setZOrder(transaction: Handle, control: Handle, order: i32);
+        fn ASurfaceTransaction_setGeometry(
+            transaction: Handle,
+            control: Handle,
+            source: *const ARect,
+            destination: *const ARect,
+            transform: i32,
+        );
+        fn ASurfaceTransaction_setBufferTransparency(
+            transaction: Handle,
+            control: Handle,
+            transparency: i8,
+        );
+        fn ASurfaceTransaction_setBufferDataSpace(
+            transaction: Handle,
+            control: Handle,
+            dataspace: i32,
+        );
+        fn ASurfaceTransaction_setBufferAlpha(transaction: Handle, control: Handle, alpha: f32);
+        fn ASurfaceTransactionStats_getPreviousReleaseFenceFd(
+            stats: Handle,
+            control: Handle,
+        ) -> i32;
+        fn ASurfaceTransactionStats_getASurfaceControls(
+            stats: Handle,
+            controls: *mut *mut Handle,
+            count: *mut usize,
+        );
+        fn ASurfaceTransactionStats_releaseASurfaceControls(controls: *mut Handle);
+        fn AHardwareBuffer_allocate(desc: *const BufferDesc, buffer: *mut Handle) -> i32;
+        fn AHardwareBuffer_isSupported(desc: *const BufferDesc) -> i32;
+        fn AHardwareBuffer_release(buffer: Handle);
+    }
+
+    // All extension functions are resolved and feature-checked, not assumed to
+    // be exported NDK link symbols. EGLBoolean/GLboolean have different widths.
+    type NativeClientBuffer = unsafe extern "C" fn(*const c_void) -> Handle;
+    type CreateImage = unsafe extern "C" fn(Handle, Handle, u32, Handle, *const i32) -> Handle;
+    type DestroyImage = unsafe extern "C" fn(Handle, Handle) -> u32;
+    type ImageTarget = unsafe extern "C" fn(u32, Handle);
+    type CreateSync = unsafe extern "C" fn(Handle, u32, *const i32) -> Handle;
+    type DestroySync = unsafe extern "C" fn(Handle, Handle) -> u32;
+    type DupFence = unsafe extern "C" fn(Handle, Handle) -> i32;
+    struct Extensions {
+        client: NativeClientBuffer,
+        create_image: CreateImage,
+        destroy_image: DestroyImage,
+        target: ImageTarget,
+        create_sync: CreateSync,
+        destroy_sync: DestroySync,
+        dup_fence: DupFence,
+    }
+
+    #[link(name = "EGL")]
+    extern "C" {
+        fn eglGetDisplay(display: Handle) -> Handle;
+        fn eglInitialize(display: Handle, major: *mut i32, minor: *mut i32) -> u32;
+        fn eglTerminate(display: Handle) -> u32;
+        fn eglBindAPI(api: u32) -> u32;
+        fn eglChooseConfig(
+            display: Handle,
+            attrs: *const i32,
+            config: *mut Handle,
+            size: i32,
+            count: *mut i32,
+        ) -> u32;
+        fn eglCreateContext(
+            display: Handle,
+            config: Handle,
+            shared: Handle,
+            attrs: *const i32,
+        ) -> Handle;
+        fn eglDestroyContext(display: Handle, context: Handle) -> u32;
+        fn eglCreatePbufferSurface(display: Handle, config: Handle, attrs: *const i32) -> Handle;
+        fn eglDestroySurface(display: Handle, surface: Handle) -> u32;
+        fn eglMakeCurrent(display: Handle, draw: Handle, read: Handle, context: Handle) -> u32;
+        fn eglQueryString(display: Handle, name: i32) -> *const c_char;
+        fn eglGetProcAddress(name: *const c_char) -> Option<unsafe extern "C" fn()>;
+        fn eglGetError() -> i32;
+    }
+    #[link(name = "GLESv2")]
+    extern "C" {
+        fn glGetString(name: u32) -> *const u8;
+        fn glGetError() -> u32;
+        fn glGetIntegerv(name: u32, value: *mut i32);
+        fn glGenTextures(count: i32, textures: *mut u32);
+        fn glDeleteTextures(count: i32, textures: *const u32);
+        fn glBindTexture(target: u32, texture: u32);
+        fn glTexParameteri(target: u32, name: u32, value: i32);
+        fn glTexImage2D(
+            target: u32,
+            level: i32,
+            internal: i32,
+            width: i32,
+            height: i32,
+            border: i32,
+            format: u32,
+            kind: u32,
+            pixels: *const c_void,
+        );
+        fn glTexSubImage2D(
+            target: u32,
+            level: i32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            format: u32,
+            kind: u32,
+            pixels: *const c_void,
+        );
+        fn glPixelStorei(name: u32, value: i32);
+        fn glActiveTexture(texture: u32);
+        fn glGenFramebuffers(count: i32, buffers: *mut u32);
+        fn glDeleteFramebuffers(count: i32, buffers: *const u32);
+        fn glBindFramebuffer(target: u32, framebuffer: u32);
+        fn glFramebufferTexture2D(
+            target: u32,
+            attachment: u32,
+            texture_target: u32,
+            texture: u32,
+            level: i32,
+        );
+        fn glCheckFramebufferStatus(target: u32) -> u32;
+        fn glViewport(x: i32, y: i32, width: i32, height: i32);
+        fn glEnable(cap: u32);
+        fn glDisable(cap: u32);
+        fn glBlendFunc(source: u32, destination: u32);
+        fn glScissor(x: i32, y: i32, width: i32, height: i32);
+        fn glClearColor(r: f32, g: f32, b: f32, a: f32);
+        fn glClear(mask: u32);
+        fn glCreateShader(kind: u32) -> u32;
+        fn glShaderSource(
+            shader: u32,
+            count: i32,
+            strings: *const *const c_char,
+            lengths: *const i32,
+        );
+        fn glCompileShader(shader: u32);
+        fn glGetShaderiv(shader: u32, name: u32, value: *mut i32);
+        fn glGetShaderInfoLog(shader: u32, size: i32, length: *mut i32, log: *mut c_char);
+        fn glDeleteShader(shader: u32);
+        fn glCreateProgram() -> u32;
+        fn glAttachShader(program: u32, shader: u32);
+        fn glBindAttribLocation(program: u32, index: u32, name: *const c_char);
+        fn glLinkProgram(program: u32);
+        fn glGetProgramiv(program: u32, name: u32, value: *mut i32);
+        fn glGetProgramInfoLog(program: u32, size: i32, length: *mut i32, log: *mut c_char);
+        fn glDeleteProgram(program: u32);
+        fn glUseProgram(program: u32);
+        fn glGetUniformLocation(program: u32, name: *const c_char) -> i32;
+        fn glUniform1i(location: i32, value: i32);
+        fn glUniform1f(location: i32, value: f32);
+        fn glUniform2f(location: i32, x: f32, y: f32);
+        fn glUniform4f(location: i32, x: f32, y: f32, z: f32, w: f32);
+        fn glGenBuffers(count: i32, buffers: *mut u32);
+        fn glDeleteBuffers(count: i32, buffers: *const u32);
+        fn glBindBuffer(target: u32, buffer: u32);
+        fn glBufferData(target: u32, size: isize, data: *const c_void, usage: u32);
+        fn glEnableVertexAttribArray(index: u32);
+        fn glVertexAttribPointer(
+            index: u32,
+            size: i32,
+            kind: u32,
+            normalized: u8,
+            stride: i32,
+            pointer: *const c_void,
+        );
+        fn glDrawArrays(mode: u32, first: i32, count: i32);
+        fn glFlush();
+    }
+    const EGL_NONE: i32 = 0x3038;
+    const TEXTURE: u32 = 0x0DE1;
+    const FRAMEBUFFER: u32 = 0x8D40;
+    const ALPHA: u32 = 0x1906;
+    const BYTE: u32 = 0x1401;
+    const SCISSOR: u32 = 0x0C11;
+
+    fn egl_error(op: &'static str) -> UiError {
+        UiError::Egl(op, unsafe { eglGetError() })
+    }
+    fn gl_check(op: &'static str) -> Result<(), UiError> {
+        let error = unsafe { glGetError() };
+        if error == 0 {
+            Ok(())
+        } else {
+            Err(UiError::Gl(op, error))
+        }
+    }
+    fn has_extension(list: *const c_char, name: &str) -> bool {
+        if list.is_null() {
+            return false;
+        }
+        unsafe { CStr::from_ptr(list) }
+            .to_bytes()
+            .split(|byte| byte.is_ascii_whitespace())
+            .any(|extension| extension == name.as_bytes())
+    }
+    impl Extensions {
+        fn load(display: Handle) -> Result<Self, UiError> {
+            let list = unsafe { eglQueryString(display, 0x3055) };
+            for name in [
+                "EGL_ANDROID_get_native_client_buffer",
+                "EGL_ANDROID_image_native_buffer",
+                "EGL_KHR_image_base",
+                "EGL_KHR_fence_sync",
+                "EGL_ANDROID_native_fence_sync",
+            ] {
+                if !has_extension(list, name) {
+                    return Err(UiError::Unsupported(name));
+                }
+            }
+            if !has_extension(unsafe { glGetString(0x1F03) }.cast(), "GL_OES_EGL_image") {
+                return Err(UiError::Unsupported("GL_OES_EGL_image"));
+            }
+            macro_rules! entry {
+                ($name:literal, $ty:ty) => {{
+                    let function =
+                        unsafe { eglGetProcAddress(concat!($name, "\0").as_ptr().cast()) }
+                            .ok_or(UiError::Unsupported($name))?;
+                    // Function pointer ABI is taken from the public NDK header.
+                    unsafe { std::mem::transmute::<unsafe extern "C" fn(), $ty>(function) }
+                }};
+            }
+            Ok(Self {
+                client: entry!("eglGetNativeClientBufferANDROID", NativeClientBuffer),
+                create_image: entry!("eglCreateImageKHR", CreateImage),
+                destroy_image: entry!("eglDestroyImageKHR", DestroyImage),
+                target: entry!("glEGLImageTargetTexture2DOES", ImageTarget),
+                create_sync: entry!("eglCreateSyncKHR", CreateSync),
+                destroy_sync: entry!("eglDestroySyncKHR", DestroySync),
+                dup_fence: entry!("eglDupNativeFenceFDANDROID", DupFence),
+            })
+        }
+    }
+
+    struct NativeRefs {
+        window: Handle,
+        control: Handle,
+        pending: AtomicUsize,
+    }
+    // Only immutable handles/reference counts are shared with callbacks. Native
+    // reference release is thread-safe; GL and AFontMatcher are never in here.
+    unsafe impl Send for NativeRefs {}
+    unsafe impl Sync for NativeRefs {}
+    impl NativeRefs {
+        unsafe fn new(window: Handle) -> Result<Arc<Self>, UiError> {
+            if window.is_null() {
+                return Err(UiError::InvalidWindow);
+            }
+            unsafe { ANativeWindow_acquire(window) };
+            let control = unsafe {
+                ASurfaceControl_createFromWindow(window, b"TVBox native SDR UI\0".as_ptr().cast())
+            };
+            if control.is_null() {
+                unsafe { ANativeWindow_release(window) };
+                return Err(UiError::Native("ASurfaceControl_createFromWindow", -1));
+            }
+            // API29 lacks ASurfaceControl_acquire (API31). Arc retains the single
+            // original create reference, including for all completion callbacks.
+            Ok(Arc::new(Self {
+                window,
+                control,
+                pending: AtomicUsize::new(0),
+            }))
+        }
+    }
+    impl Drop for NativeRefs {
+        fn drop(&mut self) {
+            unsafe {
+                ASurfaceControl_release(self.control);
+                ANativeWindow_release(self.window);
+            }
+        }
+    }
+
+    enum BufferState {
+        Free,
+        InUse,
+        ReleaseFence(OwnedFd),
+        Failed,
+    }
+    struct SharedBuffer {
+        raw: Handle,
+        state: Mutex<BufferState>,
+    }
+    unsafe impl Send for SharedBuffer {}
+    unsafe impl Sync for SharedBuffer {}
+    impl Drop for SharedBuffer {
+        fn drop(&mut self) {
+            unsafe { AHardwareBuffer_release(self.raw) }
+        }
+    }
+    impl SharedBuffer {
+        fn reusable(&self) -> Result<bool, UiError> {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| UiError::Fence("buffer state poisoned"))?;
+            match &*state {
+                BufferState::Free => Ok(true),
+                BufferState::InUse => Ok(false),
+                BufferState::Failed => Err(UiError::Fence(
+                    "completion did not include valid release stats",
+                )),
+                BufferState::ReleaseFence(fd) => {
+                    let mut poll_fd = PollFd {
+                        fd: fd.as_raw_fd(),
+                        events: 1,
+                        revents: 0,
+                    };
+                    let result = unsafe { poll(&mut poll_fd, 1, 0) };
+                    if result < 0 {
+                        if std::io::Error::last_os_error().raw_os_error() == Some(4) {
+                            return Ok(false);
+                        }
+                        return Err(UiError::Fence("release fence poll failed"));
+                    }
+                    // POLLERR/HUP/NVAL is NOT proof that compositor reads ended.
+                    if poll_fd.revents & (8 | 16 | 32) != 0 {
+                        return Err(UiError::Fence("invalid release fence"));
+                    }
+                    if result > 0 && poll_fd.revents & 1 != 0 {
+                        *state = BufferState::Free; // closes the OwnedFd exactly once
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                }
+            }
+        }
+    }
+
+    struct Transaction(Handle);
+    impl Transaction {
+        fn new() -> Result<Self, UiError> {
+            let raw = unsafe { ASurfaceTransaction_create() };
+            if raw.is_null() {
+                Err(UiError::Native("ASurfaceTransaction_create", -1))
+            } else {
+                Ok(Self(raw))
+            }
+        }
+        fn complete(
+            &self,
+            refs: &Arc<NativeRefs>,
+            previous: Option<Arc<SharedBuffer>>,
+            current: Option<Arc<SharedBuffer>>,
+        ) {
+            let callback = Box::new(Completion {
+                refs: refs.clone(),
+                previous,
+                _current: current,
+            });
+            refs.pending.fetch_add(1, Ordering::AcqRel);
+            unsafe {
+                ASurfaceTransaction_setOnComplete(
+                    self.0,
+                    Box::into_raw(callback).cast(),
+                    on_complete,
+                );
+            }
+        }
+        fn apply(&self) {
+            unsafe { ASurfaceTransaction_apply(self.0) }
+        }
+    }
+    impl Drop for Transaction {
+        fn drop(&mut self) {
+            unsafe { ASurfaceTransaction_delete(self.0) }
+        }
+    }
+
+    struct Completion {
+        refs: Arc<NativeRefs>,
+        previous: Option<Arc<SharedBuffer>>,
+        _current: Option<Arc<SharedBuffer>>,
+    }
+    unsafe extern "C" fn on_complete(context: Handle, stats: Handle) {
+        // Native API invokes this once, on an arbitrary thread. No owner pointer,
+        // borrowing, GL, waits, or panicking mutex unwraps may enter this callback.
+        if context.is_null() {
+            return;
+        }
+        let completion = unsafe { Box::from_raw(context.cast::<Completion>()) };
+        if let Some(previous) = &completion.previous {
+            let mut fence = None;
+            let mut valid = false;
+            if !stats.is_null() {
+                let mut controls: *mut Handle = ptr::null_mut();
+                let mut count = 0;
+                unsafe {
+                    ASurfaceTransactionStats_getASurfaceControls(stats, &mut controls, &mut count)
+                };
+                if !controls.is_null() {
+                    // getPreviousReleaseFenceFd is only legal for a surface in
+                    // these stats; do not blindly query a removed/absent handle.
+                    for index in 0..count {
+                        if unsafe { *controls.add(index) } == completion.refs.control {
+                            let raw = unsafe {
+                                ASurfaceTransactionStats_getPreviousReleaseFenceFd(
+                                    stats,
+                                    completion.refs.control,
+                                )
+                            };
+                            if raw >= 0 {
+                                fence = Some(unsafe { OwnedFd::from_raw_fd(raw) });
+                            }
+                            valid = raw >= -1;
+                            break;
+                        }
+                    }
+                    unsafe { ASurfaceTransactionStats_releaseASurfaceControls(controls) };
+                }
+            }
+            if let Ok(mut state) = previous.state.lock() {
+                if matches!(*state, BufferState::InUse) && valid {
+                    *state = match fence {
+                        Some(fd) => BufferState::ReleaseFence(fd),
+                        None => BufferState::Free,
+                    };
+                } else {
+                    *state = BufferState::Failed;
+                }
+            }
+        }
+        completion.refs.pending.fetch_sub(1, Ordering::AcqRel);
+        // All native refs, including both AHBs and the primary window/control,
+        // remain alive through stats access. Dropping them invokes no GL cleanup.
+    }
+
+    struct Slot {
+        buffer: Arc<SharedBuffer>,
+        image: Handle,
+        texture: u32,
+        framebuffer: u32,
+    }
+    struct Uniforms {
+        screen: i32,
+        rect: i32,
+        color: i32,
+        uv: i32,
+        textured: i32,
+        sampler: i32,
+        slant: i32,
+    }
+    const BITMAP_TILE: usize = 256;
+    struct CaptionGlyph {
+        bitmap: Arc<GlyphBitmap>,
+        style: TextStyle,
+        x: f32,
+        line: usize,
+        sx: f32,
+        sy: f32,
+        advance: f32,
+        border: [f32; 2],
+        shadow: [f32; 2],
+    }
+    #[derive(Default)]
+    struct CaptionLine {
+        width: f32,
+        height: f32,
+        ascent: f32,
+    }
+    struct CaptionSpec<'a> {
+        text: &'a str,
+        runs: Option<&'a [StyledRun]>,
+        arena: Option<&'a StringArena>,
+        style: TextStyle,
+        layout: AssLayout,
+        scale: [f32; 2],
+        video: Rect,
+        scaled_border: bool,
+        plain: bool,
+    }
+    struct DisplayState {
+        handle: usize,
+        owners: usize,
+    }
+    static DISPLAY: Mutex<DisplayState> = Mutex::new(DisplayState {
+        handle: 0,
+        owners: 0,
+    });
+    fn acquire_display() -> Result<Handle, UiError> {
+        let mut state = DISPLAY
+            .lock()
+            .map_err(|_| UiError::Native("EGL display guard poisoned", -1))?;
+        if state.owners == 0 {
+            let display = unsafe { eglGetDisplay(ptr::null_mut()) };
+            if display.is_null() {
+                return Err(egl_error("eglGetDisplay"));
+            }
+            if unsafe { eglInitialize(display, ptr::null_mut(), ptr::null_mut()) } == 0 {
+                return Err(egl_error("eglInitialize"));
+            }
+            state.handle = display as usize;
+        }
+        state.owners = state
+            .owners
+            .checked_add(1)
+            .ok_or(UiError::Native("EGL owner count overflow", -1))?;
+        Ok(state.handle as Handle)
+    }
+    fn release_display(display: Handle) {
+        if let Ok(mut state) = DISPLAY.lock() {
+            if state.handle == display as usize && state.owners > 0 {
+                state.owners -= 1;
+                if state.owners == 0 {
+                    unsafe {
+                        eglTerminate(display);
+                    }
+                    state.handle = 0;
+                }
+            }
+        }
+    }
+    // Retired and replacement owners share EGL_DEFAULT_DISPLAY. Coordinate one
+    // initialize/last terminate rather than terminating a replacement's context
+    // when a retired renderer is finally dropped. No callback owns this guard.
+    struct Gl {
+        thread: ThreadId,
+        display: Handle,
+        initialized: bool,
+        context: Handle,
+        surface: Handle,
+        ext: Option<Extensions>,
+        slots: Vec<Slot>,
+        program: u32,
+        quad: u32,
+        glyph_texture: u32,
+        bitmap_texture: u32,
+        bitmap_scratch: Vec<u8>,
+        caption_glyphs: Vec<CaptionGlyph>,
+        caption_lines: Vec<CaptionLine>,
+        uniforms: Uniforms,
+        width: u32,
+        height: u32,
+    }
+    impl Gl {
+        fn new(width: u32, height: u32) -> Result<Self, UiError> {
+            let mut gl = Self {
+                thread: thread::current().id(),
+                display: ptr::null_mut(),
+                initialized: false,
+                context: ptr::null_mut(),
+                surface: ptr::null_mut(),
+                ext: None,
+                slots: Vec::with_capacity(3),
+                program: 0,
+                quad: 0,
+                glyph_texture: 0,
+                bitmap_texture: 0,
+                bitmap_scratch: Vec::new(),
+                caption_glyphs: Vec::new(),
+                caption_lines: Vec::new(),
+                uniforms: Uniforms {
+                    screen: -1,
+                    rect: -1,
+                    color: -1,
+                    uv: -1,
+                    textured: -1,
+                    sampler: -1,
+                    slant: -1,
+                },
+                width,
+                height,
+            };
+            gl.display = acquire_display()?;
+            gl.initialized = true;
+            if unsafe { eglBindAPI(0x30A0) } == 0 {
+                return Err(egl_error("eglBindAPI(OpenGL ES)"));
+            }
+            let attrs = [
+                0x3033, 1, 0x3040, 4, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, EGL_NONE,
+            ];
+            let mut config = ptr::null_mut();
+            let mut count = 0;
+            if unsafe { eglChooseConfig(gl.display, attrs.as_ptr(), &mut config, 1, &mut count) }
+                == 0
+                || count == 0
+            {
+                return Err(egl_error("eglChooseConfig(pbuffer ES2 RGBA8)"));
+            }
+            gl.context = unsafe {
+                eglCreateContext(
+                    gl.display,
+                    config,
+                    ptr::null_mut(),
+                    [0x3098, 2, EGL_NONE].as_ptr(),
+                )
+            };
+            if gl.context.is_null() {
+                return Err(egl_error("eglCreateContext"));
+            }
+            // The pbuffer is just a 1x1 current-context anchor. All UI pixels go
+            // to hardware-buffer FBOs, never the primary window's buffer queue.
+            gl.surface = unsafe {
+                eglCreatePbufferSurface(
+                    gl.display,
+                    config,
+                    [0x3057, 1, 0x3056, 1, EGL_NONE].as_ptr(),
+                )
+            };
+            if gl.surface.is_null() {
+                return Err(egl_error("eglCreatePbufferSurface"));
+            }
+            gl.current()?;
+            gl.ext = Some(Extensions::load(gl.display)?);
+            let mut texture_limit = 0;
+            unsafe { glGetIntegerv(0x0D33, &mut texture_limit) };
+            if texture_limit < width.max(height).max(GLYPH_SIDE) as i32 {
+                return Err(UiError::Unsupported("GL_MAX_TEXTURE_SIZE"));
+            }
+            for _ in 0..3 {
+                gl.add_slot()?;
+            }
+            gl.program = create_program()?;
+            macro_rules! uniform {
+                ($name:literal) => {{
+                    let location = unsafe {
+                        glGetUniformLocation(gl.program, concat!($name, "\0").as_ptr().cast())
+                    };
+                    if location < 0 {
+                        return Err(UiError::Unsupported(concat!("shader uniform ", $name)));
+                    }
+                    location
+                }};
+            }
+            gl.uniforms = Uniforms {
+                screen: uniform!("screen"),
+                rect: uniform!("rect"),
+                color: uniform!("color"),
+                uv: uniform!("uv_size"),
+                textured: uniform!("textured"),
+                sampler: uniform!("glyph"),
+                slant: uniform!("slant"),
+            };
+            let quad: [f32; 12] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
+            unsafe {
+                glGenBuffers(1, &mut gl.quad);
+                glBindBuffer(0x8892, gl.quad);
+                glBufferData(
+                    0x8892,
+                    std::mem::size_of_val(&quad) as isize,
+                    quad.as_ptr().cast(),
+                    0x88E4,
+                );
+                glGenTextures(1, &mut gl.glyph_texture);
+                glBindTexture(TEXTURE, gl.glyph_texture);
+                texture_parameters();
+                glTexImage2D(
+                    TEXTURE,
+                    0,
+                    ALPHA as i32,
+                    GLYPH_SIDE as i32,
+                    GLYPH_SIDE as i32,
+                    0,
+                    ALPHA,
+                    BYTE,
+                    ptr::null(),
+                );
+                glPixelStorei(0x0CF5, 1);
+                glGenTextures(1, &mut gl.bitmap_texture);
+                glBindTexture(TEXTURE, gl.bitmap_texture);
+                texture_parameters();
+                glTexImage2D(
+                    TEXTURE,
+                    0,
+                    0x1908,
+                    BITMAP_TILE as i32,
+                    BITMAP_TILE as i32,
+                    0,
+                    0x1908,
+                    BYTE,
+                    ptr::null(),
+                );
+            }
+            gl.bitmap_scratch
+                .try_reserve_exact(BITMAP_TILE * BITMAP_TILE * 4)
+                .map_err(|_| UiError::Subtitle("bitmap tile allocation failed"))?;
+            gl.bitmap_scratch.resize(BITMAP_TILE * BITMAP_TILE * 4, 0);
+            gl_check("initialize UI resources")?;
+            Ok(gl)
+        }
+        fn current(&self) -> Result<(), UiError> {
+            if thread::current().id() != self.thread {
+                return Err(UiError::WrongThread);
+            }
+            if unsafe { eglMakeCurrent(self.display, self.surface, self.surface, self.context) }
+                == 0
+            {
+                Err(egl_error("eglMakeCurrent(pbuffer)"))
+            } else {
+                Ok(())
+            }
+        }
+        fn add_slot(&mut self) -> Result<(), UiError> {
+            let desc = BufferDesc {
+                width: self.width,
+                height: self.height,
+                layers: 1,
+                format: 1,
+                usage: (1 << 8) | (1 << 9) | (1 << 11),
+                stride: 0,
+                rfu0: 0,
+                rfu1: 0,
+            };
+            if unsafe { AHardwareBuffer_isSupported(&desc) } != 1 {
+                return Err(UiError::Unsupported(
+                    "RGBA8 GPU framebuffer/composer AHardwareBuffer",
+                ));
+            }
+            let mut buffer = ptr::null_mut();
+            let result = unsafe { AHardwareBuffer_allocate(&desc, &mut buffer) };
+            if result != 0 || buffer.is_null() {
+                return Err(UiError::Native("AHardwareBuffer_allocate", result));
+            }
+            self.slots.push(Slot {
+                buffer: Arc::new(SharedBuffer {
+                    raw: buffer,
+                    state: Mutex::new(BufferState::Free),
+                }),
+                image: ptr::null_mut(),
+                texture: 0,
+                framebuffer: 0,
+            });
+            let slot = self
+                .slots
+                .last_mut()
+                .ok_or(UiError::Native("buffer slot missing", -1))?;
+            let ext = self
+                .ext
+                .as_ref()
+                .ok_or(UiError::Unsupported("EGL image extensions"))?;
+            let client = unsafe { (ext.client)(buffer) };
+            if client.is_null() {
+                return Err(egl_error("eglGetNativeClientBufferANDROID"));
+            }
+            slot.image = unsafe {
+                (ext.create_image)(
+                    self.display,
+                    ptr::null_mut(),
+                    0x3140,
+                    client,
+                    [0x30D2, 1, EGL_NONE].as_ptr(),
+                )
+            };
+            if slot.image.is_null() {
+                return Err(egl_error("eglCreateImageKHR(AHardwareBuffer)"));
+            }
+            unsafe {
+                glGenTextures(1, &mut slot.texture);
+                glBindTexture(TEXTURE, slot.texture);
+                texture_parameters();
+                (ext.target)(TEXTURE, slot.image);
+                glGenFramebuffers(1, &mut slot.framebuffer);
+                glBindFramebuffer(FRAMEBUFFER, slot.framebuffer);
+                glFramebufferTexture2D(FRAMEBUFFER, 0x8CE0, TEXTURE, slot.texture, 0);
+            }
+            let status = unsafe { glCheckFramebufferStatus(FRAMEBUFFER) };
+            if status != 0x8CD5 {
+                return Err(UiError::Gl("AHardwareBuffer FBO incomplete", status));
+            }
+            gl_check("import AHardwareBuffer FBO")
+        }
+        fn acquire_fence(&self) -> Result<OwnedFd, UiError> {
+            let ext = self
+                .ext
+                .as_ref()
+                .ok_or(UiError::Unsupported("native fence extensions"))?;
+            let sync = unsafe { (ext.create_sync)(self.display, 0x3144, [EGL_NONE].as_ptr()) };
+            if sync.is_null() {
+                return Err(egl_error("eglCreateSyncKHR(native fence)"));
+            }
+            unsafe { glFlush() };
+            let fence = unsafe { (ext.dup_fence)(self.display, sync) };
+            let error = if fence < 0 {
+                Some(egl_error("eglDupNativeFenceFDANDROID"))
+            } else {
+                None
+            };
+            unsafe { (ext.destroy_sync)(self.display, sync) };
+            if let Some(error) = error {
+                Err(error)
+            } else {
+                Ok(unsafe { OwnedFd::from_raw_fd(fence) })
+            }
+        }
+        fn paint(
+            &mut self,
+            slot: usize,
+            scene: &UiScene,
+            fonts: &mut FontCache,
+            subtitles: Option<(&SubtitleOverlay<'_>, Rect)>,
+        ) -> Result<(), UiError> {
+            self.current()?;
+            unsafe {
+                glBindFramebuffer(FRAMEBUFFER, self.slots[slot].framebuffer);
+                glViewport(0, 0, self.width as i32, self.height as i32);
+                glDisable(SCISSOR);
+                glDisable(0x0BD0); // dithering: deterministic RGBA8 UI
+                glClearColor(
+                    if scene.overlay { 0.0 } else { 0.047 },
+                    if scene.overlay { 0.0 } else { 0.063 },
+                    if scene.overlay { 0.0 } else { 0.102 },
+                    if scene.overlay { 0.0 } else { 1.0 },
+                );
+                glClear(0x4000);
+                glEnable(0x0BE2);
+                glBlendFunc(1, 0x0303); // ONE, ONE_MINUS_SRC_ALPHA (premultiplied)
+                glUseProgram(self.program);
+                glUniform2f(self.uniforms.screen, self.width as f32, self.height as f32);
+                glUniform1i(self.uniforms.sampler, 0);
+                glActiveTexture(0x84C0);
+                glBindTexture(TEXTURE, self.glyph_texture);
+                glBindBuffer(0x8892, self.quad);
+                glEnableVertexAttribArray(0);
+                glVertexAttribPointer(0, 2, 0x1406, 0, 0, ptr::null());
+            }
+            if !scene.overlay || scene.controls_visible {
+                let layout = Layout::new(self.width, self.height, scene);
+                let s = layout.scale;
+                let w = self.width as f32;
+                let h = self.height as f32;
+                let mut budget = 4096;
+                self.rectangle(
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        w,
+                        h: 214.0 * s,
+                    },
+                    [0.09, 0.13, 0.21, if scene.overlay { 0.82 } else { 1.0 }],
+                );
+                self.text(
+                    fonts,
+                    &scene.title,
+                    Rect {
+                        x: layout.margin,
+                        y: 36.0 * s,
+                        w: w - layout.margin * 2.0,
+                        h: 66.0 * s,
+                    },
+                    44.0 * s,
+                    [0.96, 0.98, 1.0, 1.0],
+                    &mut budget,
+                )?;
+                self.text(
+                    fonts,
+                    &scene.message,
+                    Rect {
+                        x: layout.margin,
+                        y: 116.0 * s,
+                        w: w - layout.margin * 2.0,
+                        h: 78.0 * s,
+                    },
+                    28.0 * s,
+                    [0.72, 0.80, 0.89, 1.0],
+                    &mut budget,
+                )?;
+                for index in layout.start..layout.end {
+                    let card = &scene.items[index];
+                    let rect = layout.card(index);
+                    let focused = index == scene.focus_index;
+                    let background = if focused {
+                        [0.20, 0.56, 0.96, 1.0]
+                    } else if card.enabled {
+                        [0.14, 0.19, 0.28, if scene.overlay { 0.87 } else { 1.0 }]
+                    } else {
+                        [0.10, 0.12, 0.16, if scene.overlay { 0.87 } else { 1.0 }]
+                    };
+                    self.rectangle(rect, background);
+                    if focused {
+                        let border = 3.0 * s;
+                        for edge in [
+                            Rect { h: border, ..rect },
+                            Rect {
+                                y: rect.y + rect.h - border,
+                                h: border,
+                                ..rect
+                            },
+                            Rect { w: border, ..rect },
+                            Rect {
+                                x: rect.x + rect.w - border,
+                                w: border,
+                                ..rect
+                            },
+                        ] {
+                            self.rectangle(edge, [0.74, 0.88, 1.0, 1.0]);
+                        }
+                    }
+                    let inset = rect.inset(20.0 * s);
+                    let alpha = if card.enabled { 1.0 } else { 0.52 };
+                    let title_h = (82.0 * s).min(inset.h * 0.45);
+                    self.text(
+                        fonts,
+                        &card.title,
+                        Rect {
+                            h: title_h,
+                            ..inset
+                        },
+                        30.0 * s,
+                        [1.0, 1.0, 1.0, alpha],
+                        &mut budget,
+                    )?;
+                    let badge_h = if card.badge.is_some() { 36.0 * s } else { 0.0 };
+                    self.text(
+                        fonts,
+                        &card.subtitle,
+                        Rect {
+                            y: inset.y + title_h + 8.0 * s,
+                            h: (inset.h - title_h - badge_h - 8.0 * s).max(0.0),
+                            ..inset
+                        },
+                        23.0 * s,
+                        [0.80, 0.88, 0.96, alpha],
+                        &mut budget,
+                    )?;
+                    if let Some(badge) = &card.badge {
+                        self.text(
+                            fonts,
+                            badge,
+                            Rect {
+                                y: inset.y + inset.h - badge_h,
+                                h: badge_h,
+                                ..inset
+                            },
+                            21.0 * s,
+                            [0.92, 0.84, 0.45, alpha],
+                            &mut budget,
+                        )?;
+                    }
+                }
+                self.rectangle(
+                    Rect {
+                        x: 0.0,
+                        y: h - 86.0 * s,
+                        w,
+                        h: 86.0 * s,
+                    },
+                    [0.07, 0.10, 0.16, if scene.overlay { 0.80 } else { 1.0 }],
+                );
+                self.text(
+                    fonts,
+                    &scene.footer,
+                    Rect {
+                        x: layout.margin,
+                        y: h - 62.0 * s,
+                        w: w - layout.margin * 2.0,
+                        h: 44.0 * s,
+                    },
+                    25.0 * s,
+                    [0.72, 0.80, 0.89, 1.0],
+                    &mut budget,
+                )?;
+            }
+            if let Some((overlay, video)) = subtitles {
+                self.subtitles(fonts, overlay, video)?;
+            }
+            unsafe { glDisable(SCISSOR) };
+            gl_check("paint UI scene")
+        }
+        fn subtitles(
+            &mut self,
+            fonts: &mut FontCache,
+            overlay: &SubtitleOverlay<'_>,
+            video: Rect,
+        ) -> Result<(), UiError> {
+            let mut budget = 4096usize;
+            let mut stack = 0.0;
+            match overlay.content {
+                SubtitleContent::None => {}
+                SubtitleContent::Text(cues) => {
+                    for cue in cues {
+                        if !overlay.active(cue.generation, cue.start_ms, cue.end_ms) {
+                            continue;
+                        }
+                        let mut style = TextStyle::default();
+                        style.font_size = Some((video.h * 0.044).clamp(18.0, 64.0));
+                        style.border_x = 1.5;
+                        style.border_y = 1.5;
+                        style.shadow_x = 1.0;
+                        style.shadow_y = 1.0;
+                        let mut layout = AssLayout::default();
+                        layout.margins = Margins {
+                            left: (video.w * 0.04) as u32,
+                            right: (video.w * 0.04) as u32,
+                            vertical: (video.h * 0.06 + stack) as u32,
+                        };
+                        if let Some(settings) = cue.settings {
+                            for setting in settings.split_whitespace().take(32) {
+                                if let Some(align) = setting.strip_prefix("align:") {
+                                    layout.alignment = match align {
+                                        "start" | "left" => 1,
+                                        "end" | "right" => 3,
+                                        _ => 2,
+                                    };
+                                }
+                            }
+                        }
+                        stack += self.caption(
+                            fonts,
+                            CaptionSpec {
+                                text: cue.text,
+                                runs: None,
+                                arena: None,
+                                style,
+                                layout,
+                                scale: [1.0, 1.0],
+                                video,
+                                scaled_border: false,
+                                plain: true,
+                            },
+                            &mut budget,
+                        )? + 4.0;
+                    }
+                }
+                SubtitleContent::Ass { header, cues } => {
+                    let res_x = header.play_res_x.unwrap_or(384);
+                    let res_y = header.play_res_y.unwrap_or(288);
+                    if res_x == 0 || res_y == 0 || res_x > 16384 || res_y > 16384 {
+                        return Err(UiError::Subtitle("ASS script resolution outside bound"));
+                    }
+                    let scale = [video.w / res_x as f32, video.h / res_y as f32];
+                    for cue in cues {
+                        if !overlay.active(cue.generation, cue.start_ms, cue.end_ms) {
+                            continue;
+                        }
+                        self.caption(
+                            fonts,
+                            CaptionSpec {
+                                text: cue.text,
+                                runs: Some(cue.runs),
+                                arena: Some(cue.arena),
+                                style: TextStyle::default(),
+                                layout: cue.cue.layout,
+                                scale,
+                                video,
+                                scaled_border: header.scaled_border_and_shadow,
+                                plain: false,
+                            },
+                            &mut budget,
+                        )?;
+                    }
+                }
+                SubtitleContent::Bitmap(frame) => {
+                    if !overlay.active(frame.generation, frame.start_ms, frame.end_ms) {
+                        return Ok(());
+                    }
+                    let sx = video.w / frame.canvas_width as f32;
+                    let sy = video.h / frame.canvas_height as f32;
+                    unsafe {
+                        glBindTexture(TEXTURE, self.bitmap_texture);
+                    }
+                    for plane in frame.planes() {
+                        let clip = video.intersection(Rect {
+                            x: video.x + plane.window.x as f32 * sx,
+                            y: video.y + plane.window.y as f32 * sy,
+                            w: plane.window.width as f32 * sx,
+                            h: plane.window.height as f32 * sy,
+                        });
+                        if clip.w <= 0.0 || clip.h <= 0.0 {
+                            continue;
+                        }
+                        self.scissor(clip);
+                        let source = plane.source;
+                        let x0 = source.x as usize;
+                        let y0 = source.y as usize;
+                        let right = x0 + source.width as usize;
+                        let bottom = y0 + source.height as usize;
+                        for y in (y0..bottom).step_by(BITMAP_TILE) {
+                            let height = (bottom - y).min(BITMAP_TILE);
+                            for x in (x0..right).step_by(BITMAP_TILE) {
+                                let width = (right - x).min(BITMAP_TILE);
+                                for row in 0..height {
+                                    let offset = (y + row) * plane.stride + x * 4;
+                                    let destination = row * width * 4;
+                                    // Only a bounded tile is copied. No complete frame,
+                                    // crop bitmap or DTO/track pixels are cloned.
+                                    self.bitmap_scratch[destination..destination + width * 4]
+                                        .copy_from_slice(&plane.pixels[offset..offset + width * 4]);
+                                }
+                                unsafe {
+                                    glTexSubImage2D(
+                                        TEXTURE,
+                                        0,
+                                        0,
+                                        0,
+                                        width as i32,
+                                        height as i32,
+                                        0x1908,
+                                        BYTE,
+                                        self.bitmap_scratch.as_ptr().cast(),
+                                    );
+                                }
+                                let tx = plane.destination.width as f32 / source.width as f32;
+                                let ty = plane.destination.height as f32 / source.height as f32;
+                                let rect = Rect {
+                                    x: video.x
+                                        + (plane.destination.x as f32 + (x - x0) as f32 * tx) * sx,
+                                    y: video.y
+                                        + (plane.destination.y as f32 + (y - y0) as f32 * ty) * sy,
+                                    w: width as f32 * tx * sx,
+                                    h: height as f32 * ty * sy,
+                                };
+                                self.raw_quad(
+                                    rect,
+                                    [1.0; 4],
+                                    2,
+                                    width as f32 / BITMAP_TILE as f32,
+                                    height as f32 / BITMAP_TILE as f32,
+                                    0.0,
+                                );
+                            }
+                        }
+                    }
+                    unsafe {
+                        glDisable(SCISSOR);
+                        glBindTexture(TEXTURE, self.glyph_texture);
+                    }
+                }
+            }
+            Ok(())
+        }
+        fn scissor(&self, clip: Rect) {
+            unsafe {
+                glEnable(SCISSOR);
+                glScissor(
+                    clip.x.floor().max(0.0) as i32,
+                    clip.y.floor().max(0.0) as i32,
+                    clip.w.ceil().max(0.0) as i32,
+                    clip.h.ceil().max(0.0) as i32,
+                );
+            }
+        }
+        fn caption(
+            &mut self,
+            fonts: &mut FontCache,
+            spec: CaptionSpec<'_>,
+            budget: &mut usize,
+        ) -> Result<f32, UiError> {
+            if spec.text.is_empty() {
+                return Ok(0.0);
+            }
+            self.caption_glyphs.clear();
+            self.caption_lines.clear();
+            self.caption_lines.push(CaptionLine::default());
+            let margins = spec.layout.margins;
+            let max_width = (spec.video.w
+                - (margins.left as f32 + margins.right as f32) * spec.scale[0])
+                .max(1.0);
+            let mut cursor = 0usize;
+            let mut run_index = 0usize;
+            let mut line = 0usize;
+            let mut retained_pixels = 0usize;
+            let mut markup = [0u8; 4];
+            while cursor < spec.text.len() {
+                if *budget == 0 {
+                    return Err(UiError::TextLimit);
+                }
+                *budget -= 1;
+                let offset = cursor;
+                let mut character = spec.text[cursor..]
+                    .chars()
+                    .next()
+                    .ok_or(UiError::Subtitle("invalid text cursor"))?;
+                cursor += character.len_utf8();
+                if spec.plain && character == '<' {
+                    if let Some(end) = spec.text[offset..].find('>').filter(|end| *end <= 256) {
+                        let tag = spec.text[offset + 1..offset + end]
+                            .trim()
+                            .to_ascii_lowercase();
+                        cursor = offset + end + 1;
+                        let closing = tag.starts_with('/');
+                        let name = tag
+                            .trim_start_matches('/')
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("");
+                        let index = match name {
+                            "b" => Some(0),
+                            "i" => Some(1),
+                            "u" => Some(2),
+                            "s" | "strike" => Some(3),
+                            _ => None,
+                        };
+                        if let Some(index) = index {
+                            markup[index] = if closing {
+                                markup[index].saturating_sub(1)
+                            } else {
+                                markup[index].saturating_add(1).min(16)
+                            };
+                        }
+                        if name == "br" || name == "br/" {
+                            character = '\n';
+                        } else {
+                            continue;
+                        }
+                    }
+                }
+                if spec.plain && character == '&' {
+                    if let Some(end) = spec.text[offset..].find(';').filter(|end| *end <= 16) {
+                        let entity = &spec.text[offset + 1..offset + end];
+                        let decoded = match entity {
+                            "amp" => Some('&'),
+                            "lt" => Some('<'),
+                            "gt" => Some('>'),
+                            "quot" => Some('"'),
+                            "apos" => Some('\''),
+                            "nbsp" => Some(' '),
+                            _ => {
+                                if let Some(hex) = entity
+                                    .strip_prefix("#x")
+                                    .or_else(|| entity.strip_prefix("#X"))
+                                {
+                                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                                } else {
+                                    entity
+                                        .strip_prefix('#')
+                                        .and_then(|n| n.parse::<u32>().ok())
+                                        .and_then(char::from_u32)
+                                }
+                            }
+                        };
+                        if let Some(value) = decoded {
+                            character = value;
+                            cursor = offset + end + 1;
+                        }
+                    }
+                }
+                let mut style = spec.style;
+                if let Some(runs) = spec.runs {
+                    while run_index < runs.len() && offset >= runs[run_index].end_byte as usize {
+                        run_index += 1;
+                    }
+                    if let Some(run) = runs.get(run_index) {
+                        style = run.style;
+                    }
+                }
+                style.bold |= markup[0] != 0;
+                style.italic |= markup[1] != 0;
+                style.underline |= markup[2] != 0;
+                style.strikeout |= markup[3] != 0;
+                if ![
+                    style.font_size.unwrap_or(20.0),
+                    style.scale_x,
+                    style.scale_y,
+                    style.spacing,
+                    style.border_x,
+                    style.border_y,
+                    style.shadow_x,
+                    style.shadow_y,
+                ]
+                .iter()
+                .all(|n| n.is_finite())
+                    || style.font_size.is_some_and(|size| size <= 0.0)
+                    || style.scale_x < 0.0
+                    || style.scale_y < 0.0
+                {
+                    return Err(UiError::Subtitle("invalid static ASS metrics"));
+                }
+                let font_size = style.font_size.unwrap_or(20.0);
+                let height = (font_size * spec.scale[1] * (style.scale_y / 100.0).min(8.0))
+                    .clamp(0.0, 512.0);
+                let pixels = height.round().clamp(8.0, 96.0) as u16;
+                let sy = height / pixels as f32;
+                let sx = (font_size * spec.scale[0] * (style.scale_x / 100.0).min(8.0)
+                    / pixels as f32)
+                    .clamp(0.0, 64.0);
+                if character == '\r' {
+                    continue;
+                }
+                if character == '\n' {
+                    self.caption_lines[line].height =
+                        self.caption_lines[line].height.max(height * 1.25);
+                    if self.caption_lines.len() >= 64 {
+                        return Err(UiError::TextLimit);
+                    }
+                    self.caption_lines.push(CaptionLine::default());
+                    line += 1;
+                    continue;
+                }
+                let name = style
+                    .font
+                    .and_then(|id| spec.arena.and_then(|arena| arena.get(id)));
+                let glyph = fonts.glyph_for_style(
+                    if character == '\t' { ' ' } else { character },
+                    pixels,
+                    name,
+                    style.bold,
+                )?;
+                retained_pixels = retained_pixels
+                    .checked_add(glyph.alpha.len())
+                    .ok_or(UiError::TextLimit)?;
+                if retained_pixels > 2 * 1024 * 1024 {
+                    return Err(UiError::TextLimit);
+                }
+                let advance = (glyph.advance * sx * if character == '\t' { 4.0 } else { 1.0 }
+                    + style.spacing.clamp(-128.0, 128.0) * spec.scale[0])
+                    .max(0.0);
+                if spec.layout.wrap_style != 2
+                    && self.caption_lines[line].width > 0.0
+                    && self.caption_lines[line].width + advance > max_width
+                {
+                    if self.caption_lines.len() >= 64 {
+                        return Err(UiError::TextLimit);
+                    }
+                    self.caption_lines.push(CaptionLine::default());
+                    line += 1;
+                }
+                let line_data = &mut self.caption_lines[line];
+                let x = line_data.width;
+                line_data.width += advance;
+                line_data.height = line_data.height.max(height * 1.25);
+                line_data.ascent = line_data.ascent.max(glyph.ascent * sy);
+                let border_scale = if spec.scaled_border {
+                    spec.scale
+                } else {
+                    [1.0, 1.0]
+                };
+                self.caption_glyphs
+                    .try_reserve(1)
+                    .map_err(|_| UiError::Subtitle("caption geometry allocation failed"))?;
+                self.caption_glyphs.push(CaptionGlyph {
+                    bitmap: glyph,
+                    style,
+                    x,
+                    line,
+                    sx,
+                    sy,
+                    advance,
+                    border: [
+                        (style.border_x * border_scale[0]).clamp(0.0, 16.0),
+                        (style.border_y * border_scale[1]).clamp(0.0, 16.0),
+                    ],
+                    shadow: [
+                        (style.shadow_x * border_scale[0]).clamp(-64.0, 64.0),
+                        (style.shadow_y * border_scale[1]).clamp(-64.0, 64.0),
+                    ],
+                });
+            }
+            let total_height: f32 = self.caption_lines.iter().map(|line| line.height).sum();
+            let alignment = spec.layout.alignment.clamp(1, 9) - 1;
+            let column = (alignment % 3) as f32 * 0.5;
+            let row = alignment / 3;
+            let left = spec.video.x + margins.left as f32 * spec.scale[0];
+            let right = spec.video.x + spec.video.w - margins.right as f32 * spec.scale[0];
+            let anchor_x = if let Some(position) = spec.layout.position {
+                spec.video.x + position.x * spec.scale[0]
+            } else {
+                left + (right - left) * column
+            };
+            let anchor_y = if let Some(position) = spec.layout.position {
+                spec.video.y + position.y * spec.scale[1]
+            } else {
+                match row {
+                    0 => spec.video.y + spec.video.h - margins.vertical as f32 * spec.scale[1],
+                    1 => spec.video.y + spec.video.h * 0.5,
+                    _ => spec.video.y + margins.vertical as f32 * spec.scale[1],
+                }
+            };
+            if !anchor_x.is_finite() || !anchor_y.is_finite() {
+                return Err(UiError::Subtitle("invalid ASS position"));
+            }
+            let top = anchor_y
+                - match row {
+                    0 => total_height,
+                    1 => total_height * 0.5,
+                    _ => 0.0,
+                };
+            self.scissor(spec.video);
+            unsafe {
+                glBindTexture(TEXTURE, self.glyph_texture);
+            }
+            let rgba = |color: tvbox_subtitle::ass::Rgba| {
+                [
+                    color.r as f32 / 255.0,
+                    color.g as f32 / 255.0,
+                    color.b as f32 / 255.0,
+                    color.a as f32 / 255.0,
+                ]
+            };
+            for record in &self.caption_glyphs {
+                let line = &self.caption_lines[record.line];
+                let y = top
+                    + self.caption_lines[..record.line]
+                        .iter()
+                        .map(|line| line.height)
+                        .sum::<f32>();
+                let x = anchor_x - line.width * column + record.x;
+                let glyph = &record.bitmap;
+                let rect = Rect {
+                    x: x + glyph.left as f32 * record.sx,
+                    y: y + line.ascent + glyph.top as f32 * record.sy,
+                    w: glyph.width as f32 * record.sx,
+                    h: glyph.height as f32 * record.sy,
+                };
+                if record.style.border_style == 3 {
+                    self.raw_quad(
+                        Rect {
+                            x: x - record.border[0],
+                            y,
+                            w: record.advance + record.border[0] * 2.0,
+                            h: line.height,
+                        },
+                        rgba(record.style.outline),
+                        0,
+                        1.0,
+                        1.0,
+                        0.0,
+                    );
+                }
+                if !glyph.alpha.is_empty() && rect.w > 0.0 && rect.h > 0.0 {
+                    unsafe {
+                        glTexSubImage2D(
+                            TEXTURE,
+                            0,
+                            0,
+                            0,
+                            glyph.width as i32,
+                            glyph.height as i32,
+                            ALPHA,
+                            BYTE,
+                            glyph.alpha.as_ptr().cast(),
+                        );
+                    }
+                    let uv = [
+                        glyph.width as f32 / GLYPH_SIDE as f32,
+                        glyph.height as f32 / GLYPH_SIDE as f32,
+                    ];
+                    let slant = if record.style.italic {
+                        rect.h * 0.20
+                    } else {
+                        0.0
+                    };
+                    if record.shadow != [0.0, 0.0] {
+                        self.raw_quad(
+                            Rect {
+                                x: rect.x + record.shadow[0],
+                                y: rect.y + record.shadow[1],
+                                ..rect
+                            },
+                            rgba(record.style.background),
+                            1,
+                            uv[0],
+                            uv[1],
+                            slant,
+                        );
+                    }
+                    if record.style.border_style == 1 && record.border != [0.0, 0.0] {
+                        for [dx, dy] in [
+                            [-1.0, -1.0],
+                            [0.0, -1.0],
+                            [1.0, -1.0],
+                            [-1.0, 0.0],
+                            [1.0, 0.0],
+                            [-1.0, 1.0],
+                            [0.0, 1.0],
+                            [1.0, 1.0],
+                        ] {
+                            self.raw_quad(
+                                Rect {
+                                    x: rect.x + dx * record.border[0],
+                                    y: rect.y + dy * record.border[1],
+                                    ..rect
+                                },
+                                rgba(record.style.outline),
+                                1,
+                                uv[0],
+                                uv[1],
+                                slant,
+                            );
+                        }
+                    }
+                    self.raw_quad(rect, rgba(record.style.primary), 1, uv[0], uv[1], slant);
+                }
+                let thickness = (line.height / 24.0).clamp(1.0, 3.0);
+                if record.style.underline {
+                    self.raw_quad(
+                        Rect {
+                            x,
+                            y: y + line.ascent + thickness,
+                            w: record.advance,
+                            h: thickness,
+                        },
+                        rgba(record.style.primary),
+                        0,
+                        1.0,
+                        1.0,
+                        0.0,
+                    );
+                }
+                if record.style.strikeout {
+                    self.raw_quad(
+                        Rect {
+                            x,
+                            y: y + line.ascent * 0.60,
+                            w: record.advance,
+                            h: thickness,
+                        },
+                        rgba(record.style.primary),
+                        0,
+                        1.0,
+                        1.0,
+                        0.0,
+                    );
+                }
+            }
+            unsafe {
+                glDisable(SCISSOR);
+            }
+            self.caption_glyphs.clear();
+            Ok(total_height)
+        }
+        fn rectangle(&self, rect: Rect, color: [f32; 4]) {
+            if rect.w <= 0.0 || rect.h <= 0.0 {
+                return;
+            }
+            unsafe {
+                glDisable(SCISSOR);
+            }
+            self.quad(rect, color, false, 1.0, 1.0);
+        }
+        fn quad(&self, rect: Rect, color: [f32; 4], textured: bool, uv_w: f32, uv_h: f32) {
+            self.raw_quad(rect, color, i32::from(textured), uv_w, uv_h, 0.0);
+        }
+        fn raw_quad(
+            &self,
+            rect: Rect,
+            color: [f32; 4],
+            mode: i32,
+            uv_w: f32,
+            uv_h: f32,
+            slant: f32,
+        ) {
+            unsafe {
+                glUniform1f(self.uniforms.slant, slant);
+                glUniform4f(self.uniforms.rect, rect.x, rect.y, rect.w, rect.h);
+                glUniform4f(self.uniforms.color, color[0], color[1], color[2], color[3]);
+                glUniform2f(self.uniforms.uv, uv_w, uv_h);
+                glUniform1i(self.uniforms.textured, mode);
+                glDrawArrays(0x0004, 0, 6);
+            }
+        }
+        fn text(
+            &self,
+            fonts: &mut FontCache,
+            text: &str,
+            clip: Rect,
+            size: f32,
+            color: [f32; 4],
+            budget: &mut usize,
+        ) -> Result<(), UiError> {
+            if text.is_empty() || clip.w <= 0.0 || clip.h < 8.0 {
+                return Ok(());
+            }
+            let pixels = size.round().clamp(8.0, 96.0) as u16;
+            let line = pixels as f32 * 1.32;
+            let mut x = clip.x;
+            let mut y = clip.y;
+            unsafe {
+                glEnable(SCISSOR);
+                glScissor(
+                    clip.x.floor().max(0.0) as i32,
+                    clip.y.floor().max(0.0) as i32,
+                    clip.w.floor().max(0.0) as i32,
+                    clip.h.floor().max(0.0) as i32,
+                );
+            }
+            for character in text.chars() {
+                if y + pixels as f32 > clip.y + clip.h {
+                    break;
+                }
+                if *budget == 0 {
+                    return Err(UiError::TextLimit);
+                }
+                *budget -= 1;
+                if character == '\n' {
+                    x = clip.x;
+                    y += line;
+                    continue;
+                }
+                if character == '\r' {
+                    continue;
+                }
+                // Unsupported controls/glyphs use the font cache's visible
+                // replacement; only newline/CR/tab have layout semantics here.
+                let glyph = fonts.glyph(if character == '\t' { ' ' } else { character }, pixels)?;
+                let advance = glyph.advance * if character == '\t' { 4.0 } else { 1.0 };
+                if x + advance > clip.x + clip.w && x > clip.x {
+                    x = clip.x;
+                    y += line;
+                    if y + pixels as f32 > clip.y + clip.h {
+                        break;
+                    }
+                }
+                if !glyph.alpha.is_empty() {
+                    unsafe {
+                        glTexSubImage2D(
+                            TEXTURE,
+                            0,
+                            0,
+                            0,
+                            glyph.width as i32,
+                            glyph.height as i32,
+                            ALPHA,
+                            BYTE,
+                            glyph.alpha.as_ptr().cast(),
+                        );
+                    }
+                    // Pixel centers sample only the uploaded glyph region; the
+                    // scratch texture is NEAREST, so stale neighboring data is
+                    // never sampled. Uploads/draws are ordered in this GL context.
+                    self.quad(
+                        Rect {
+                            x: x.round() + glyph.left as f32,
+                            y: y.round() + glyph.ascent.round() + glyph.top as f32,
+                            w: glyph.width as f32,
+                            h: glyph.height as f32,
+                        },
+                        color,
+                        true,
+                        glyph.width as f32 / GLYPH_SIDE as f32,
+                        glyph.height as f32 / GLYPH_SIDE as f32,
+                    );
+                }
+                x += advance;
+            }
+            unsafe { glDisable(SCISSOR) };
+            Ok(())
+        }
+    }
+    unsafe fn texture_parameters() {
+        unsafe {
+            glTexParameteri(TEXTURE, 0x2801, 0x2600); // min/mag NEAREST
+            glTexParameteri(TEXTURE, 0x2800, 0x2600);
+            glTexParameteri(TEXTURE, 0x2802, 0x812F);
+            glTexParameteri(TEXTURE, 0x2803, 0x812F);
+        }
+    }
+    impl Drop for Gl {
+        fn drop(&mut self) {
+            // Safe Rust cannot move UiRenderer to another thread. Defensive
+            // handling of an unsafe caller violation avoids wrong-thread GL;
+            // leaking native GPU handles is preferable to corrupting a context.
+            if thread::current().id() != self.thread {
+                return;
+            }
+            if self.initialized {
+                let current =
+                    !self.context.is_null() && !self.surface.is_null() && self.current().is_ok();
+                for slot in &self.slots {
+                    if current {
+                        unsafe {
+                            glDeleteFramebuffers(1, &slot.framebuffer);
+                            glDeleteTextures(1, &slot.texture);
+                        }
+                    }
+                    if let Some(ext) = &self.ext {
+                        if !slot.image.is_null() {
+                            unsafe {
+                                (ext.destroy_image)(self.display, slot.image);
+                            }
+                        }
+                    }
+                }
+                if current {
+                    unsafe {
+                        glDeleteTextures(1, &self.glyph_texture);
+                        glDeleteTextures(1, &self.bitmap_texture);
+                        glDeleteBuffers(1, &self.quad);
+                        glDeleteProgram(self.program);
+                        eglMakeCurrent(
+                            self.display,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                        );
+                    }
+                }
+                unsafe {
+                    if !self.surface.is_null() {
+                        eglDestroySurface(self.display, self.surface);
+                    }
+                    if !self.context.is_null() {
+                        eglDestroyContext(self.display, self.context);
+                    }
+                    release_display(self.display);
+                }
+            }
+            // Slots' AHB refs are released after EGL images/context cleanup;
+            // callbacks/framework refs independently keep in-use buffers alive.
+        }
+    }
+
+    struct Shader(u32);
+    impl Drop for Shader {
+        fn drop(&mut self) {
+            unsafe { glDeleteShader(self.0) }
+        }
+    }
+    fn shader(kind: u32, source: &[u8]) -> Result<Shader, UiError> {
+        let shader = Shader(unsafe { glCreateShader(kind) });
+        let pointer = source.as_ptr().cast();
+        let length = source.len() as i32;
+        unsafe {
+            glShaderSource(shader.0, 1, &pointer, &length);
+            glCompileShader(shader.0);
+        }
+        let mut status = 0;
+        unsafe { glGetShaderiv(shader.0, 0x8B81, &mut status) };
+        if status == 0 {
+            let mut log = [0u8; 2048];
+            let mut length = 0;
+            unsafe {
+                glGetShaderInfoLog(
+                    shader.0,
+                    log.len() as i32,
+                    &mut length,
+                    log.as_mut_ptr().cast(),
+                )
+            };
+            return Err(UiError::Shader(
+                String::from_utf8_lossy(&log[..(length.max(0) as usize).min(log.len())])
+                    .into_owned(),
+            ));
+        }
+        Ok(shader)
+    }
+    fn create_program() -> Result<u32, UiError> {
+        // AHardwareBuffer row zero is the compositor's top row. Map logical
+        // y-down coordinates to GL's bottom row rather than flipping the child
+        // SurfaceControl (which would also flip the source crop).
+        let vertex = shader(0x8B31, b"attribute vec2 position; uniform vec2 screen; uniform vec4 rect; uniform vec2 uv_size; uniform float slant; varying mediump vec2 uv; void main(){vec2 p=rect.xy+position*rect.zw; p.x+=(1.0-position.y)*slant; gl_Position=vec4(p/screen*2.0-1.0,0.0,1.0); uv=position*uv_size;}")?;
+        let fragment = shader(0x8B30, b"precision mediump float; uniform vec4 color; uniform sampler2D glyph; uniform int textured; varying mediump vec2 uv; void main(){if(textured==2){vec4 s=texture2D(glyph,uv); gl_FragColor=vec4(s.rgb*color.rgb*color.a,s.a*color.a);return;} float a=color.a; if(textured==1){a*=texture2D(glyph,uv).a;} gl_FragColor=vec4(color.rgb*a,a);}")?;
+        let program = unsafe { glCreateProgram() };
+        unsafe {
+            glAttachShader(program, vertex.0);
+            glAttachShader(program, fragment.0);
+            glBindAttribLocation(program, 0, b"position\0".as_ptr().cast());
+            glLinkProgram(program);
+        }
+        let mut status = 0;
+        unsafe { glGetProgramiv(program, 0x8B82, &mut status) };
+        if status == 0 {
+            let mut log = [0u8; 2048];
+            let mut length = 0;
+            unsafe {
+                glGetProgramInfoLog(
+                    program,
+                    log.len() as i32,
+                    &mut length,
+                    log.as_mut_ptr().cast(),
+                );
+                glDeleteProgram(program);
+            }
+            return Err(UiError::Shader(
+                String::from_utf8_lossy(&log[..(length.max(0) as usize).min(log.len())])
+                    .into_owned(),
+            ));
+        }
+        Ok(program)
+    }
+
+    /// Small Send+Sync retirement token: no EGL/GL/font owner or track borrows.
+    /// Pending callbacks retain native refs and at most the three original AHBs
+    /// (~24 MiB plus driver/native padding) until their completion. Keep a bounded
+    /// queue (for example two); Android provides no callback cancellation API.
+    pub struct UiRetirement {
+        refs: Arc<NativeRefs>,
+    }
+    impl UiRetirement {
+        pub fn is_detached(&self) -> bool {
+            self.refs.pending.load(Ordering::Acquire) == 0
+        }
+    }
+
+    /// Render-thread-local owner. Lifetime is independent from asynchronous
+    /// callbacks, which retain native refs but have no pointer back to this type.
+    pub struct UiRenderer {
+        thread: ThreadId,
+        gl: Gl,
+        fonts: FontCache,
+        refs: Arc<NativeRefs>,
+        current: Option<Arc<SharedBuffer>>,
+        teardown: Option<Transaction>,
+        physical_width: u32,
+        physical_height: u32,
+        _render_thread_only: PhantomData<Rc<()>>,
+    }
+    impl UiRenderer {
+        /// # Safety
+        /// `window` must be a valid, live ANativeWindow reference, not a raw Java
+        /// Surface or an unreferenced lifecycle callback pointer. The caller must
+        /// construct/use/drop on its render thread and recreate for size changes.
+        pub unsafe fn new(
+            window: Handle,
+            physical_width: u32,
+            physical_height: u32,
+        ) -> Result<Self, UiError> {
+            let (width, height) = raster_size(physical_width, physical_height)?;
+            if width < 320 || height < 180 {
+                return Err(UiError::InvalidSize);
+            }
+            let refs = unsafe { NativeRefs::new(window) }?;
+            // Reserve detach transaction up front, so shutdown does not depend
+            // on another native transaction allocation succeeding under load.
+            let teardown = Transaction::new()?;
+            let gl = Gl::new(width, height)?;
+            let fonts = FontCache::new()?;
+            Ok(Self {
+                thread: thread::current().id(),
+                gl,
+                fonts,
+                refs,
+                current: None,
+                teardown: Some(teardown),
+                physical_width,
+                physical_height,
+                _render_thread_only: PhantomData,
+            })
+        }
+        pub fn raster_dimensions(&self) -> (u32, u32) {
+            (self.gl.width, self.gl.height)
+        }
+        /// True = submitted. False = all buffers or bounded callback slots busy;
+        /// no UI pixels or primary-window producer state are changed in that case.
+        pub fn draw(&mut self, scene: &UiScene) -> Result<bool, UiError> {
+            self.draw_internal(scene, None)
+        }
+        /// Paint selected borrowed subtitle DTOs without retaining track/pixel
+        /// references. Clock generation is independent of scene.generation.
+        pub fn draw_with_subtitles(
+            &mut self,
+            scene: &UiScene,
+            subtitles: &SubtitleOverlay<'_>,
+        ) -> Result<bool, UiError> {
+            self.draw_internal(scene, Some(subtitles))
+        }
+        fn draw_internal(
+            &mut self,
+            scene: &UiScene,
+            subtitles: Option<&SubtitleOverlay<'_>>,
+        ) -> Result<bool, UiError> {
+            if thread::current().id() != self.thread {
+                return Err(UiError::WrongThread);
+            }
+            if self.teardown.is_none() {
+                return Err(UiError::Reset);
+            }
+            if !scene.validate() {
+                return Err(UiError::InvalidScene);
+            }
+            if self.refs.pending.load(Ordering::Acquire) >= 3 {
+                return Ok(false);
+            }
+            let mut slot_index = None;
+            for (index, slot) in self.gl.slots.iter().enumerate() {
+                if slot.buffer.reusable()? {
+                    slot_index = Some(index);
+                    break;
+                }
+            }
+            let Some(index) = slot_index else {
+                return Ok(false);
+            };
+            // No compositor-owned slot is ever attached for writing. Failed
+            // paints are not submitted; subsequent GL writes remain ordered.
+            let overlay = subtitles
+                .map(|overlay| {
+                    super::subtitle_bounds(
+                        overlay,
+                        (self.physical_width, self.physical_height),
+                        (self.gl.width, self.gl.height),
+                    )
+                    .map(|video| (overlay, video))
+                })
+                .transpose()?;
+            self.gl.paint(index, scene, &mut self.fonts, overlay)?;
+            let fence = self.gl.acquire_fence()?;
+            let transaction = Transaction::new()?;
+            let buffer = self.gl.slots[index].buffer.clone();
+            let source = ARect {
+                left: 0,
+                top: 0,
+                right: self.gl.width as i32,
+                bottom: self.gl.height as i32,
+            };
+            let destination = ARect {
+                left: 0,
+                top: 0,
+                right: self.physical_width as i32,
+                bottom: self.physical_height as i32,
+            };
+            // Lock BEFORE handing the fence to native code, so a poisoned mutex
+            // cannot leave a populated but unapplied transaction/current buffer.
+            {
+                let mut state = buffer
+                    .state
+                    .lock()
+                    .map_err(|_| UiError::Fence("buffer state poisoned"))?;
+                if !matches!(*state, BufferState::Free) {
+                    return Err(UiError::Fence("selected buffer is not free"));
+                }
+                *state = BufferState::InUse;
+            }
+            unsafe {
+                ASurfaceTransaction_setGeometry(
+                    transaction.0,
+                    self.refs.control,
+                    &source,
+                    &destination,
+                    0,
+                );
+                ASurfaceTransaction_setZOrder(transaction.0, self.refs.control, 100);
+                ASurfaceTransaction_setBufferDataSpace(transaction.0, self.refs.control, 142671872); // ADATASPACE_SRGB
+                ASurfaceTransaction_setBufferTransparency(
+                    transaction.0,
+                    self.refs.control,
+                    if scene.overlay { 1 } else { 2 },
+                );
+                ASurfaceTransaction_setBufferAlpha(transaction.0, self.refs.control, 1.0);
+                ASurfaceTransaction_setVisibility(transaction.0, self.refs.control, 1);
+                // setBuffer takes fence ownership, including eventual deletion
+                // of the transaction. Never close/borrow this fd after transfer.
+                ASurfaceTransaction_setBuffer(
+                    transaction.0,
+                    self.refs.control,
+                    buffer.raw,
+                    fence.into_raw_fd(),
+                );
+            }
+            let previous = self.current.replace(buffer.clone());
+            transaction.complete(&self.refs, previous, Some(buffer));
+            transaction.apply();
+            Ok(true)
+        }
+        /// Consume the owner on its render thread, immediately release GL/fonts,
+        /// and return only native/callback lifetime state. Driver teardown calls
+        /// are not forcibly cancellable, but this never waits/polls for callbacks
+        /// or compositor release fences. The returned token is Send+Sync.
+        pub fn retire(mut self) -> Result<UiRetirement, UiError> {
+            self.reset()?;
+            let retirement = UiRetirement {
+                refs: self.refs.clone(),
+            };
+            drop(self);
+            Ok(retirement)
+        }
+        /// Nonblocking acknowledgement for bounded retired-owner queues. True
+        /// only after reset and every normal/detach completion callback returned.
+        /// It does not wait for driver work or turn reset into a sync barrier.
+        pub fn is_detached(&self) -> bool {
+            self.teardown.is_none() && self.refs.pending.load(Ordering::Acquire) == 0
+        }
+        /// Asynchronously hide/detach the child and retire its current buffer.
+        /// Idempotent, nonblocking; after success only drop/recreate is allowed.
+        /// The primary MediaCodec window is neither disconnected nor mutated.
+        pub fn reset(&mut self) -> Result<(), UiError> {
+            if thread::current().id() != self.thread {
+                return Err(UiError::WrongThread);
+            }
+            let Some(transaction) = self.teardown.take() else {
+                return Ok(());
+            };
+            unsafe {
+                ASurfaceTransaction_setVisibility(transaction.0, self.refs.control, 0);
+                ASurfaceTransaction_setBuffer(
+                    transaction.0,
+                    self.refs.control,
+                    ptr::null_mut(),
+                    -1,
+                );
+                ASurfaceTransaction_reparent(transaction.0, self.refs.control, ptr::null_mut());
+            }
+            transaction.complete(&self.refs, self.current.take(), None);
+            transaction.apply();
+            Ok(())
+        }
+    }
+    impl Drop for UiRenderer {
+        fn drop(&mut self) {
+            let _ = self.reset();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui_scene::{UiCard, UiScene};
+    use std::sync::Arc;
+    #[test]
+    fn caps_4k_without_changing_aspect_ratio() {
+        assert_eq!(raster_size(3840, 2160), Ok((1920, 1080)));
+        assert_eq!(raster_size(4096, 2160), Ok((1920, 1012)));
+        assert_eq!(raster_size(1080, 1920), Ok((607, 1080)));
+        assert_eq!(raster_size(1280, 720), Ok((1280, 720)));
+        assert_eq!(raster_size(0, 1080), Err(UiError::InvalidSize));
+        assert_eq!(raster_size(u32::MAX, 1080), Err(UiError::InvalidSize));
+    }
+    #[test]
+    fn focused_card_is_visible_and_cards_fit() {
+        for columns in 1..=4 {
+            for count in 1..=64 {
+                for focus in 0..count {
+                    let scene = UiScene {
+                        generation: 0,
+                        title: "标题 Title".into(),
+                        message: String::new(),
+                        footer: String::new(),
+                        items: Arc::from(
+                            (0..count)
+                                .map(|_| UiCard {
+                                    title: String::new(),
+                                    subtitle: String::new(),
+                                    badge: None,
+                                    enabled: true,
+                                })
+                                .collect::<Vec<_>>(),
+                        ),
+                        focus_index: focus,
+                        columns,
+                        overlay: false,
+                        controls_visible: true,
+                    };
+                    let layout = Layout::new(1920, 1080, &scene);
+                    assert!(layout.start <= focus && focus < layout.end);
+                    assert!(layout.end - layout.start <= columns * 3);
+                    for index in layout.start..layout.end {
+                        let rect = layout.card(index);
+                        assert!(rect.w > 0.0 && rect.h > 0.0);
+                        assert!(rect.x >= 0.0 && rect.y >= layout.grid.y);
+                        assert!(rect.x + rect.w <= 1920.1 && rect.y + rect.h <= 960.1);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn subtitle_text_borrows_and_clock_generation_are_independent() {
+        let track = tvbox_subtitle::TextTrack::load(
+            b"1\n00:00:01,000 --> 00:00:02,000\n<b>Hello</b>",
+            tvbox_subtitle::SubtitleFormat::Srt,
+            tvbox_subtitle::Timeline::new(7, 0),
+        )
+        .unwrap();
+        let dto = track.render(0, 7).unwrap().unwrap();
+        let cues = [dto];
+        let overlay = SubtitleOverlay {
+            source_id: 1,
+            track_id: 2,
+            generation: 7,
+            position_ms: 1000,
+            video_rect: Some(SubtitleRect {
+                x: 0.0,
+                y: 280.0,
+                width: 3840.0,
+                height: 1600.0,
+            }),
+            content: SubtitleContent::Text(&cues),
+        };
+        let scene = UiScene::notice(99, "UI generation", "not a media clock");
+        assert_ne!(scene.generation, overlay.generation);
+        assert!(overlay.active(dto.generation, dto.start_ms, dto.end_ms));
+        let rect = subtitle_bounds(&overlay, (3840, 2160), (1920, 1080)).unwrap();
+        assert_eq!(
+            (rect.x, rect.y, rect.w, rect.h),
+            (0.0, 140.0, 1920.0, 800.0)
+        );
+        assert_eq!(
+            cues[0].text.as_ptr(),
+            track.subtitle().text(cues[0].cue).unwrap().as_ptr()
+        );
+        assert!(!overlay.active(8, dto.start_ms, dto.end_ms));
+        assert!(!SubtitleOverlay {
+            position_ms: 2000,
+            ..overlay
+        }
+        .active(7, 1000, 2000));
+        assert!(subtitle_bounds(
+            &SubtitleOverlay {
+                video_rect: Some(SubtitleRect {
+                    x: f32::NAN,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0
+                }),
+                ..overlay
+            },
+            (3840, 2160),
+            (1920, 1080)
+        )
+        .is_err());
+    }
+    #[test]
+    fn borrowed_ass_fixture_preserves_static_runs_and_rejects_bad_ranges() {
+        let source = "[Script Info]\nPlayResX: 1920\nPlayResY: 1080\n[Events]\nFormat: Start,End,Text\nDialogue: 0:00:01.00,0:00:03.00,{\\b1\\i1\\u1\\s1\\an7\\1c&HFF0000&\\1a&H80&}中😀 End\n";
+        let track = tvbox_subtitle::parse_ass_track(source.as_bytes()).unwrap();
+        let dto = track.render(0, 0).unwrap().unwrap();
+        let cues = [dto];
+        let overlay = SubtitleOverlay {
+            source_id: 1,
+            track_id: 1,
+            generation: 0,
+            position_ms: 1500,
+            video_rect: None,
+            content: SubtitleContent::Ass {
+                header: track.header(),
+                cues: &cues,
+            },
+        };
+        assert!(subtitle_bounds(&overlay, (1920, 1080), (1920, 1080)).is_ok());
+        assert_eq!(dto.cue.layout.alignment, 7);
+        assert!(
+            dto.runs[0].style.bold
+                && dto.runs[0].style.italic
+                && dto.runs[0].style.underline
+                && dto.runs[0].style.strikeout
+        );
+        assert_eq!(
+            (dto.runs[0].style.primary.b, dto.runs[0].style.primary.a),
+            (255, 127)
+        );
+        let bad_run = [tvbox_subtitle::ass::StyledRun {
+            start_byte: 1,
+            ..dto.runs[0]
+        }];
+        let bad_cues = [StyledCueDto {
+            runs: &bad_run,
+            ..dto
+        }];
+        let bad = SubtitleOverlay {
+            content: SubtitleContent::Ass {
+                header: track.header(),
+                cues: &bad_cues,
+            },
+            ..overlay
+        };
+        assert!(subtitle_bounds(&bad, (1920, 1080), (1920, 1080)).is_err());
+    }
+    #[test]
+    fn pgs_borrowed_frame_and_cropped_plane_bounds() {
+        use tvbox_subtitle::pgs::{BitmapPlaneDto, Rect as PgsRect, Track};
+        let mut source = Vec::new();
+        let mut segment = |pts: u32, kind: u8, body: &[u8]| {
+            source.extend_from_slice(b"PG");
+            source.extend_from_slice(&pts.to_be_bytes());
+            source.extend_from_slice(&[0; 4]);
+            source.push(kind);
+            source.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            source.extend_from_slice(body);
+        };
+        segment(
+            90000,
+            0x16,
+            &[
+                0, 20, 0, 10, 0x10, 0, 1, 0x80, 0, 0, 1, 0, 1, 0, 0x40, 0, 4, 0, 6,
+            ],
+        );
+        segment(90000, 0x14, &[0, 0, 1, 255, 128, 128, 128]);
+        segment(90000, 0x15, &[0, 1, 0, 0xc0, 0, 0, 6, 0, 2, 0, 1, 1, 1]);
+        segment(90000, 0x80, &[]);
+        segment(180000, 0x16, &[0, 20, 0, 10, 0x10, 0, 2, 0, 0, 0, 0]);
+        segment(180000, 0x80, &[]);
+        let mut track = Track::load(&source, tvbox_subtitle::Timeline::new(8, 0)).unwrap();
+        let frame = track.render(0, 8).unwrap();
+        let overlay = SubtitleOverlay {
+            source_id: 3,
+            track_id: 4,
+            generation: 8,
+            position_ms: 1000,
+            video_rect: None,
+            content: SubtitleContent::Bitmap(&frame),
+        };
+        assert!(subtitle_bounds(&overlay, (1920, 1080), (1920, 1080)).is_ok());
+        let plane = frame.planes().next().unwrap();
+        assert_eq!(plane.pixels, &[128; 8]);
+        let crop = BitmapPlaneDto {
+            source: PgsRect {
+                x: 1,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            destination: PgsRect {
+                x: 4,
+                y: 6,
+                width: 2,
+                height: 2,
+            },
+            window: PgsRect {
+                x: 5,
+                y: 6,
+                width: 1,
+                height: 2,
+            },
+            ..plane
+        };
+        assert!(validate_bitmap_plane(&crop, 20, 10).is_ok());
+        assert_eq!(crop.pixels.as_ptr(), plane.pixels.as_ptr());
+        assert!(validate_bitmap_plane(
+            &BitmapPlaneDto {
+                stride: usize::MAX,
+                height: 2,
+                ..crop
+            },
+            20,
+            10
+        )
+        .is_err());
+        assert!(validate_bitmap_plane(
+            &BitmapPlaneDto {
+                source: PgsRect {
+                    x: 2,
+                    ..crop.source
+                },
+                ..crop
+            },
+            20,
+            10
+        )
+        .is_err());
+        let clipped = Rect {
+            x: 4.0,
+            y: 6.0,
+            w: 2.0,
+            h: 2.0,
+        }
+        .intersection(Rect {
+            x: 5.0,
+            y: 6.0,
+            w: 1.0,
+            h: 2.0,
+        });
+        assert_eq!((clipped.x, clipped.w), (5.0, 1.0));
+    }
+    #[test]
+    fn empty_scene_and_small_geometry_are_bounded() {
+        let scene = UiScene::notice(0, "TVBox", "正在启动");
+        let layout = Layout::new(320, 180, &scene);
+        assert_eq!(layout.start, 0);
+        assert_eq!(layout.end, 0);
+        assert!((layout.scale - 1.0 / 6.0).abs() < 0.0001);
+        assert!(layout.margin >= 9.0 && layout.margin < 10.0);
+        assert!(layout.grid.w > 0.0 && layout.grid.h > 0.0);
+        assert_eq!(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0
+            }
+            .inset(3.0)
+            .w,
+            0.0
+        );
+    }
+}

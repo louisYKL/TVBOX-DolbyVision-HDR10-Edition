@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.16
+
+### 中文
+
+- 完成 100% Rust 架构重构，彻底移除旧 Java 应用代码、ExoPlayer、Doikki、QuickJS-Java、Chaquopy/Pyramid-Java、C++ JNI 桥接与 Gradle 构建体系；双架构 APK 均采用 `android:hasCode="false"` 与 0 DEX 形态，由 `android.app.NativeActivity` 直接进入 Rust（`ANativeActivity_onCreate`）。
+- 原生播放管线（`tvbox-player`、`tvbox-media`、`tvbox-subtitle`）：集成单所有权静态 FFmpeg 8 解复用（`--wrap=avio_find_protocol_name`）、`reqwest`/`rustls` HTTP/HTTPS 与 24 MiB 有界 Range 缓存、NDK `AMediaCodec`、AAudio、HEVC RPU/EL 过滤、PCM 下混、严格 HDR/DV/HLG/HDR10+ 证据判定、`ASurfaceControl` 色彩空间与静态元数据控制，以及原生 SRT/VTT/ASS/PGS 字幕引擎。
+- 原生应用与脚本兼容层（`tvbox-app`、`tvbox-compat`、`tvbox-config`、`tvbox-network`）：实现 OpenGL ES 3 GPU UI 与 `AFontMatcher` + `ab_glyph` 系统字体光栅化、嵌入式 `rquickjs` 多核 QuickJS 池与原生加解密/DOM 宿主、隔离 Python 3.11 UDS 子进程池（内置纯 Rust `libtvbox_python_worker.so` 与 APK `assets/python-sdk/python311.zip` 自动释放）、JAR 兼容调度、单文档订阅模型、原子 JSON 状态存储、WebDAV 与本地管理服务。
+- 正式发布 `TVBox_v0.3.16_arm32.apk`（`armeabi-v7a`）与 `TVBox_v0.3.16_arm64.apk`（`arm64-v8a`），版本号 `0.3.16` / `versionCode 30016`，沿用既有签名证书；全部 238 项 Rust 单元测试与集成测试 0 警告通过，双 ABI ELF 架构、16 KiB 对齐、0 DEX 与签名校验全部通过。
+
+### English
+
+- Completed 100% Rust rewrite, removing all legacy Java application code, ExoPlayer, Doikki, QuickJS-Java, Chaquopy/Pyramid-Java, C++ JNI bridges, and Gradle build files; both release APKs use `android:hasCode="false"` with 0 DEX files and launch directly into Rust via `android.app.NativeActivity` (`ANativeActivity_onCreate`).
+- Native playback and subtitle stack (`tvbox-player`, `tvbox-media`, `tvbox-subtitle`): statically linked single-owner FFmpeg 8 demuxer (`--wrap=avio_find_protocol_name`) integrated with `reqwest`/`rustls` HTTP/HTTPS and bounded 24 MiB Range caching, Android NDK `AMediaCodec`, `AAudio`, HEVC RPU/EL filtering, PCM downmixing, strict HDR/DV/HLG/HDR10+ evidence matrix, `ASurfaceControl` output control, and native SRT/VTT/ASS/PGS subtitle engines.
+- Native app and crawler compatibility (`tvbox-app`, `tvbox-compat`, `tvbox-config`, `tvbox-network`): OpenGL ES 3 GPU UI with `AFontMatcher` + `ab_glyph` system font rasterization, embedded `rquickjs` QuickJS worker pool with native crypto/DOM hosts, isolated Python 3.11 UDS subprocess pool with pure-Rust runner (`libtvbox_python_worker.so`) and automatic `python311.zip` provisioning from APK assets, JAR compatibility scheduler, single-document subscription model, atomic JSON user state store, WebDAV, and local management HTTP server.
+- Published `TVBox_v0.3.16_arm32.apk` (`armeabi-v7a`) and `TVBox_v0.3.16_arm64.apk` (`arm64-v8a`) under `0.3.16` / `versionCode 30016` with the historical release certificate. All 238 Rust unit and integration tests passed with 0 warnings, and both APKs passed 0-DEX, 16 KiB LOAD alignment, ELF symbol, and signature verification.
+
 ## 0.3.15
 
 ### 中文

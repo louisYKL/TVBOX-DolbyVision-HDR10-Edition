@@ -1,0 +1,9 @@
+[package]
+name = "tvbox-config"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json = { version = "=1.0.107", features = ["preserve_order", "arbitrary_precision"] }
+url = "=2.4.1"

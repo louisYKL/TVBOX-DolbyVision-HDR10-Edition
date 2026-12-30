@@ -1,4 +1,4 @@
-name: Android Build
+name: Rust Workspace CI
 
 on:
   workflow_dispatch:
@@ -8,38 +8,20 @@ on:
   pull_request:
 
 jobs:
-  build:
+  rust-test:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Android native build tools
-        run: JAVA_HOME="$JAVA_HOME_17_X64" sdkmanager "ndk;26.3.11579264" "cmake;3.22.1"
-
-      - name: Set up JDK 11
-        uses: actions/setup-java@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          distribution: temurin
-          java-version: '11'
+          components: rustfmt
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - name: Check formatting
+        run: cargo fmt --all --manifest-path rust/Cargo.toml -- --check
 
-      - name: Build APKs
-        run: |
-          chmod +x ./gradlew
-          mkdir -p _runtime/android-home
-          keytool -genkeypair -keystore _runtime/android-home/debug.keystore -storepass android \
-            -alias androiddebugkey -keypass android -dname 'CN=Android Debug,O=Android,C=US' \
-            -keyalg RSA -keysize 2048 -validity 365
-          ./gradlew :app:assembleNormalDebug :app:assembleJava64Debug --stacktrace
-
-      - name: Upload APK artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: tvbox-apks
-          path: |
-            _build-v*/app/outputs/apk/normal/debug/*.apk
-            _build-v*/app/outputs/apk/java64/debug/*.apk
+      - name: Run Rust workspace tests
+        run: cargo test --locked --workspace --manifest-path rust/Cargo.toml

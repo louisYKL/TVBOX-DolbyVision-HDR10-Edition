@@ -1,0 +1,5 @@
+[package]
+name = "tvbox-media"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true

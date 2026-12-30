@@ -1,0 +1,13 @@
+[package]
+name = "tvbox-player"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+tvbox-media = { path = "../tvbox-media" }
+tvbox-network = { path = "../tvbox-network" }
+sha2 = "=0.10.9"
