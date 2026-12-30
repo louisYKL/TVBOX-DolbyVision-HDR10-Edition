@@ -535,7 +535,7 @@ impl ClipboardBridge {
 
     fn adjust_volume(&self, delta: f32) -> Option<u8> {
         let mut env = self.vm.attach_current_thread().ok()?;
-        env.with_local_frame(16, |env| -> jni::errors::Result<Option<u8>> {
+        let result = env.with_local_frame(16, |env| -> jni::errors::Result<Option<u8>> {
             let service = env.new_string("audio")?;
             let manager = env
                 .call_method(
@@ -581,14 +581,17 @@ impl ClipboardBridge {
                 ],
             )?;
             Ok(Some((next * 100 / maximum).clamp(0, 100) as u8))
-        })
-        .ok()
-        .flatten()
+        });
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return None;
+        }
+        result.ok().flatten()
     }
 
     fn adjust_brightness(&self, delta: f32) -> Option<u8> {
         let mut env = self.vm.attach_current_thread().ok()?;
-        env.with_local_frame(16, |env| -> jni::errors::Result<Option<u8>> {
+        let result = env.with_local_frame(16, |env| -> jni::errors::Result<Option<u8>> {
             let window = env
                 .call_method(
                     self.activity.as_obj(),
@@ -631,9 +634,12 @@ impl ClipboardBridge {
                 &[jni::objects::JValue::Object(&attrs)],
             )?;
             Ok(Some((next * 100.0).round() as u8))
-        })
-        .ok()
-        .flatten()
+        });
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return None;
+        }
+        result.ok().flatten()
     }
 
     /// Start one of the legacy external players using the same Android Intent
