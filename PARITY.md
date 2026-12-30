@@ -58,7 +58,7 @@
 
 ## 验证记录与发布门槛
 
-- 主机：2026-12-31 00:38 的完整 workspace **211 项 tvbox-app 测试和其余 workspace 测试均通过，0 失败**。本轮覆盖上下集、嵌入预览状态、数字直播频道、分块上传偏移和 PCM 变速代码的编译回归。ARM32/ARM64 Rust 检查也通过。日志位于 `E:\tools\toolscache\tvbox\rust-parity-host-20261231-003803-6a7f4f1e.log` 及同目录的 `rust-parity-armeabi-v7a-20261231-003651-0d2fe5d9.log`、`rust-parity-arm64-v8a-20261231-003651-0d2fe5d9.log`。
+- 主机：2026-12-31 01:27 的完整 workspace **438 项测试通过，0 失败**，其中 tvbox-app 212 项。最新一轮覆盖有界目录分页、网页解析回退开关、上下集、嵌入预览状态、数字直播频道、分块上传偏移和 PCM 变速代码的编译回归。日志位于 `E:\tools\toolscache\tvbox\rust-parity-host-20261231-012705-6dd86bbc.log`，ARM32/ARM64 日志位于同目录的 `rust-parity-armeabi-v7a-20261231-012631-31daa60d.log` 和 `rust-parity-arm64-v8a-20261231-012631-31daa60d.log`。
 - Android：同一轮 ARM32/ARM64 release Rust 检查通过，日志无编译警告。**尚不证明链接、安装或 GLSL/图片实际工作。** 原 shader 文本仍须由实际 OpenGL ES 驱动编译和显示验收。
 - 定向 JS 检查：原管理页面 script.js 的 Node 语法检查通过；不等于浏览器、上传/文件操作或设备交互验收。
 - 最新日志：`E:\tools\toolscache\tvbox\rust-parity-{host,armeabi-v7a,arm64-v8a}-20261230-215407-f21bbc01.log`。测试使用 E 盘现有缓存并离线锁定依赖；QR、clipboard、GET push 和文件管理核心均已在三目标检查中验证。
