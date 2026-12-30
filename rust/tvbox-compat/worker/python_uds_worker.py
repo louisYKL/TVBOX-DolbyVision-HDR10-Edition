@@ -682,13 +682,38 @@ class Source:
         original_import = builtins.__import__
         def source_import(module_name, globals=None, locals=None, fromlist=(), level=0):
             if level:
-                raise UnsupportedSdk("relative imports in source modules are unsupported")
+                # Source bundles declare every module explicitly.  Resolve
+                # one-level relative imports inside that bundle without
+                # exposing the source directory through sys.path.  Most
+                # crawlers use either ``from .common import Foo`` or
+                # ``from . import common``.  Deeper package traversal cannot
+                # be represented by the flat declaration and stays explicit.
+                if level != 1:
+                    raise UnsupportedSdk("nested relative imports in source modules are unsupported")
+                relative_name = module_name or ""
+                if relative_name and relative_name not in self.specs:
+                    relative_name = relative_name.rsplit(".", 1)[-1]
+                if relative_name:
+                    if relative_name not in self.specs:
+                        raise UnsupportedSdk("relative source module is not explicitly declared: " + relative_name)
+                    return self.load_module(relative_name)
+                package = types.ModuleType(identity + "_package")
+                package.__path__ = []
+                for item in fromlist or ():
+                    if item in self.specs:
+                        setattr(package, item, self.load_module(item))
+                return package
             if module_name in self.specs:
                 return self.load_module(module_name)
             return original_import(module_name, globals, locals, fromlist, level)
         local_builtins = dict(vars(builtins))
         local_builtins["__import__"] = source_import
-        value.__dict__.update({"__builtins__": local_builtins, "__file__": identity + ".py", "__package__": ""})
+        value.__dict__.update({
+            "__builtins__": local_builtins,
+            "__file__": identity + ".py",
+            "__package__": name,
+            "__tvbox_module_name__": name,
+        })
         try:
             exec(compile(spec["code"], value.__file__, "exec"), value.__dict__)
         except BaseException:
