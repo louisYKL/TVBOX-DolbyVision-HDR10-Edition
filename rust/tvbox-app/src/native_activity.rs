@@ -1945,8 +1945,15 @@ impl ActivityState {
             .or_else(|| result.get("format"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_ascii_lowercase);
-        let use_ffmpeg = matches!(demux.as_deref(), Some("hls" | "dash" | "mpegts" | "rtsp"))
-            || path.ends_with(".m3u8")
+        // FFmpeg owns demuxing for adaptive playlists and transport protocols
+        // that the bounded HTTP range source cannot represent. Keep ordinary
+        // HTTP file playback on the range path so seek and cache behavior stay
+        // unchanged, while accepting the transport schemes supported by the
+        // bundled FFmpeg SDK.
+        let use_ffmpeg = matches!(
+            demux.as_deref(),
+            Some("hls" | "dash" | "mpegts" | "rtsp" | "rtmp" | "srt" | "udp" | "tcp" | "rtp")
+        ) || path.ends_with(".m3u8")
             || path.ends_with(".mpd");
         let opened = match parsed.scheme() {
             "http" | "https" if use_ffmpeg => {
@@ -1966,7 +1973,9 @@ impl ActivityState {
                     config,
                 )
             }
-            "rtsp" => PlaybackSession::open_ffmpeg(url.to_string(), headers, Some(window), config),
+            "rtsp" | "rtmp" | "rtmps" | "srt" | "udp" | "tcp" | "rtp" => {
+                PlaybackSession::open_ffmpeg(url.to_string(), headers, Some(window), config)
+            }
             "file" => match parsed.to_file_path() {
                 Ok(path) => PlaybackSession::open_path(path, Some(window), config),
                 Err(_) => {
