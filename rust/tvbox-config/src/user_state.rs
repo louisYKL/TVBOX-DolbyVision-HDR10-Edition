@@ -207,6 +207,7 @@ impl UserStateStore {
                 ("subtitle_text_size", Value::from(22)),
                 ("subtitle_time_delay", Value::from(0)),
                 ("remote_tvbox_host", Value::String(String::new())),
+                ("wallpaper", Value::String(String::new())),
                 ("screen_display", Value::from(0)),
                 ("DEFAULT_LOAD_LIVE", Value::Bool(false)),
                 ("debug", Value::Bool(false)),

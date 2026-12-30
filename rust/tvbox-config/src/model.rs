@@ -196,6 +196,12 @@ impl Subscription {
     pub fn parser_config(&self) -> Option<&Value> {
         self.document.get("parses")
     }
+    /// Optional subscription wallpaper URL. The resolver has already made
+    /// relative wallpaper paths absolute, so callers can pass this directly
+    /// to the bounded poster cache after applying their own image policy.
+    pub fn wallpaper(&self) -> Option<&str> {
+        self.document.get("wallpaper").and_then(Value::as_str)
+    }
     pub fn encode(&self) -> Result<Vec<u8>, Invalid> {
         let bytes = serde_json::to_vec(&self.document).map_err(|_| Invalid::Json)?;
         if bytes.len() > MAX_DOCUMENT {
