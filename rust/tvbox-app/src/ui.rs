@@ -2875,7 +2875,11 @@ pub fn search_items_with_history_and_hot(values: &[String], hot: &[String]) -> V
         if value.is_empty() || !seen.insert(value.clone()) || entries.len() >= 72 {
             continue;
         }
-        entries.push(item(value.clone(), CardStyle::SearchWord, Action::Search(value)));
+        entries.push(item(
+            value.clone(),
+            CardStyle::SearchWord,
+            Action::Search(value),
+        ));
     }
     entries.extend(search_history_items(values));
     entries

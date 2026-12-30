@@ -1553,19 +1553,22 @@ impl ActivityState {
             .or_else(|| result.get("player_cfg"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
-            .or_else(|| self.history.as_ref().map(|record| record.player_cfg.clone()));
+            .or_else(|| {
+                self.history
+                    .as_ref()
+                    .map(|record| record.player_cfg.clone())
+            });
         let player_cfg = inherited_player_cfg
             .map(|value| {
                 let render = result
                     .get("play_render")
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(1);
-                match serde_json::from_str::<serde_json::Value>(value) {
+                match serde_json::from_str::<serde_json::Value>(&value) {
                     Ok(serde_json::Value::Object(mut object)) => {
                         object.insert("pr".into(), serde_json::Value::from(render));
-                        if let Some(scale) = result
-                            .get("play_scale")
-                            .and_then(serde_json::Value::as_u64)
+                        if let Some(scale) =
+                            result.get("play_scale").and_then(serde_json::Value::as_u64)
                         {
                             object.insert("sc".into(), serde_json::Value::from(scale));
                         }
@@ -1593,10 +1596,7 @@ impl ActivityState {
                     .unwrap_or(1);
                 let mut object = serde_json::Map::new();
                 object.insert("pr".into(), serde_json::Value::from(render));
-                if let Some(scale) = result
-                    .get("play_scale")
-                    .and_then(serde_json::Value::as_u64)
-                {
+                if let Some(scale) = result.get("play_scale").and_then(serde_json::Value::as_u64) {
                     object.insert("sc".into(), serde_json::Value::from(scale));
                 }
                 if let Some(track) = result

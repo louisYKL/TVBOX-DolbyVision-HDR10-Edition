@@ -2096,7 +2096,8 @@ impl Backend {
         if !(200..=299).contains(&response.status()) {
             return Err(format!("hot words returned HTTP {}", response.status()));
         }
-        let document: Value = serde_json::from_slice(response.body()).map_err(|error| error.to_string())?;
+        let document: Value =
+            serde_json::from_slice(response.body()).map_err(|error| error.to_string())?;
         let words: Vec<String> = document
             .get("subjects")
             .and_then(Value::as_array)
@@ -3270,9 +3271,7 @@ impl Backend {
                     .and_then(|value| value.get("st"))
                     .and_then(Value::as_u64)
                 {
-                    fields
-                        .entry("subtitle_track")
-                        .or_insert(Value::from(track));
+                    fields.entry("subtitle_track").or_insert(Value::from(track));
                 }
                 fields.insert(
                     "previous_id".into(),
