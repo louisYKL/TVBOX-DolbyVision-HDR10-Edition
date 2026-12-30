@@ -24,6 +24,9 @@ const MAX_FILE_NAME_BYTES: usize = 255;
 const MAX_UPLOAD_BYTES: usize = 1024 * 1024;
 const MAX_CHUNKED_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_UPLOAD_FILES: usize = 8;
+const MAX_ZIP_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 2048;
+const MAX_ZIP_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const REMOTE_INPUT_MAX_UNITS: usize = 64 * 1024;
 // Java String.length() counts UTF-16 code units. One unit needs at most three
 // UTF-8 bytes; supplementary characters use two units and four bytes.
@@ -206,6 +209,32 @@ impl ManagementBridge {
         let Ok(root) = fs::canonicalize(root) else {
             return false;
         };
+        let Ok(metadata) = fs::metadata(&root) else {
+            return false;
+        };
+        if !metadata.is_dir() {
+            return false;
+        }
+        // External storage can exist while the app lacks write permission.
+        // Probe and remove one private name so the management page reports
+        // unavailable instead of failing halfway through an upload.
+        let mut probe = None;
+        for nonce in 0..3 {
+            let candidate = root.join(format!(".tvbox-permission-{}-{nonce}", std::process::id()));
+            if fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+                .is_ok()
+            {
+                probe = Some(candidate);
+                break;
+            }
+        }
+        if probe.is_none() {
+            return false;
+        }
+        let _ = fs::remove_file(probe.expect("permission probe"));
         self.0
             .state
             .lock()
@@ -509,6 +538,32 @@ impl ManagementBridge {
         }
         LocalResponse::ok_text(next.to_string())
     }
+    fn file_extract_zip(&self, params: &Value) -> LocalResponse {
+        let Some((root, _)) = self.file_root() else {
+            return response(503, "Service Unavailable", "file manager unavailable");
+        };
+        let archive_name = params.get("archive").and_then(Value::as_str).unwrap_or("");
+        let destination = params.get("path").and_then(Value::as_str).unwrap_or("");
+        let Some(archive) = resolve_existing(&root, archive_name) else {
+            return response(404, "Not Found", "archive not found");
+        };
+        if !archive.is_file() || archive_name.len() > MAX_FILE_PATH_BYTES {
+            return response(400, "Bad Request", "invalid archive");
+        }
+        let Ok(data) = fs::read(&archive) else {
+            return response(403, "Forbidden", "archive cannot be read");
+        };
+        if data.len() > MAX_ZIP_BYTES {
+            return response(413, "Content Too Large", "archive is too large");
+        }
+        let Some(output) = resolve_existing(&root, destination) else {
+            return response(404, "Not Found", "destination not found");
+        };
+        if !output.is_dir() || extract_zip_stored(&root, &output, &data).is_err() {
+            return response(400, "Bad Request", "unsafe or unsupported zip archive");
+        }
+        plain_response("ok")
+    }
     pub fn try_action(&self) -> Option<RemoteAction> {
         self.0
             .state
@@ -610,6 +665,126 @@ fn resolve_existing(root: &Path, encoded: &str) -> Option<PathBuf> {
         .fold(root.to_path_buf(), |path, segment| path.join(segment));
     let target = fs::canonicalize(target).ok()?;
     target.starts_with(root).then_some(target)
+}
+
+fn zip_u16(data: &[u8], at: usize) -> Option<usize> {
+    Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?) as usize)
+}
+fn zip_u32(data: &[u8], at: usize) -> Option<usize> {
+    Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize)
+}
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Extract the deliberately bounded subset needed by the management page.
+/// Deflate and encrypted/data-descriptor entries are rejected because accepting
+/// them without a streaming budget would make this endpoint an allocation and
+/// decompression bomb. Stored entries still cover exported local files and are
+/// checked for traversal, symlink replacement, size and CRC integrity.
+fn extract_zip_stored(root: &Path, output: &Path, data: &[u8]) -> Result<(), ()> {
+    let start = data.len().saturating_sub(65_557);
+    let eocd = data[start..]
+        .windows(4)
+        .rposition(|sig| sig == b"PK\x05\x06")
+        .map(|offset| start + offset)
+        .ok_or(())?;
+    let entries = zip_u16(data, eocd + 10).ok_or(())?;
+    let central_size = zip_u32(data, eocd + 12).ok_or(())?;
+    let central_offset = zip_u32(data, eocd + 16).ok_or(())?;
+    if entries > MAX_ZIP_ENTRIES || central_offset.checked_add(central_size).ok_or(())? > data.len()
+    {
+        return Err(());
+    }
+    let mut cursor = central_offset;
+    let mut total_output = 0u64;
+    for _ in 0..entries {
+        if data.get(cursor..cursor + 4) != Some(b"PK\x01\x02") {
+            return Err(());
+        }
+        let flags = zip_u16(data, cursor + 8).ok_or(())?;
+        let method = zip_u16(data, cursor + 10).ok_or(())?;
+        let expected_crc = zip_u32(data, cursor + 16).ok_or(())? as u32;
+        let compressed = zip_u32(data, cursor + 20).ok_or(())?;
+        let uncompressed = zip_u32(data, cursor + 24).ok_or(())?;
+        let name_len = zip_u16(data, cursor + 28).ok_or(())?;
+        let extra_len = zip_u16(data, cursor + 30).ok_or(())?;
+        let comment_len = zip_u16(data, cursor + 32).ok_or(())?;
+        let local_offset = zip_u32(data, cursor + 42).ok_or(())?;
+        let end = cursor
+            .checked_add(46 + name_len + extra_len + comment_len)
+            .ok_or(())?;
+        let name_bytes = data.get(cursor + 46..cursor + 46 + name_len).ok_or(())?;
+        let name = std::str::from_utf8(name_bytes).map_err(|_| ())?;
+        if flags & 1 != 0 || flags & 8 != 0 || method != 0 || uncompressed != compressed {
+            return Err(());
+        }
+        let is_dir = name.ends_with('/');
+        let clean = name.trim_end_matches('/');
+        if clean.is_empty() {
+            return Err(());
+        }
+        let segments: Vec<_> = clean.split('/').collect();
+        if segments.iter().any(|segment| !valid_file_name(segment)) {
+            return Err(());
+        }
+        total_output = total_output.checked_add(uncompressed as u64).ok_or(())?;
+        if total_output > MAX_ZIP_OUTPUT_BYTES {
+            return Err(());
+        }
+        let mut target = output.to_path_buf();
+        for segment in segments {
+            target.push(segment);
+        }
+        let parent = target.parent().ok_or(())?;
+        fs::create_dir_all(parent).map_err(|_| ())?;
+        let canonical_parent = fs::canonicalize(parent).map_err(|_| ())?;
+        if !canonical_parent.starts_with(root) {
+            return Err(());
+        }
+        if is_dir {
+            if target.exists()
+                && fs::symlink_metadata(&target)
+                    .map_err(|_| ())?
+                    .file_type()
+                    .is_symlink()
+            {
+                return Err(());
+            }
+            fs::create_dir_all(&target).map_err(|_| ())?;
+        } else {
+            let local_name_len = zip_u16(data, local_offset + 26).ok_or(())?;
+            let local_extra_len = zip_u16(data, local_offset + 28).ok_or(())?;
+            let payload = local_offset
+                .checked_add(30 + local_name_len + local_extra_len)
+                .and_then(|at| data.get(at..at.checked_add(compressed)?))
+                .ok_or(())?;
+            if crc32(payload) != expected_crc {
+                return Err(());
+            }
+            if target.exists()
+                && fs::symlink_metadata(&target)
+                    .map_err(|_| ())?
+                    .file_type()
+                    .is_symlink()
+            {
+                return Err(());
+            }
+            let mut file = fs::File::create(&target).map_err(|_| ())?;
+            file.write_all(payload).map_err(|_| ())?;
+            file.sync_all().map_err(|_| ())?;
+        }
+        cursor = end;
+    }
+    Ok(())
 }
 
 fn file_listing_response(relative: &str, directory: &Path, remote: &str) -> LocalResponse {
@@ -954,6 +1129,9 @@ impl LocalHandler for ManagementBridge {
             }
             Value::Object(fields)
         };
+        if path == "/unzip" || path == "/extract" {
+            return self.file_extract_zip(&params);
+        }
         if matches!(path, "/newFolder" | "/delFolder" | "/delFile") {
             return self.file_mutation(path, &params);
         }
@@ -2026,6 +2204,86 @@ mod tests {
             b"hello world"
         );
         assert!(!root.join("inbox/.tvbox-chunk-fixture-1-clip.bin").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn file_manager_extracts_stored_zip_and_rejects_traversal() {
+        fn stored_zip(name: &[u8], body: &[u8]) -> Vec<u8> {
+            let crc = crc32(body);
+            let mut out = Vec::new();
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(body);
+            let offset = 0u32;
+            out.extend_from_slice(b"PK\x01\x02");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.extend_from_slice(name);
+            let central_size = (46 + name.len()) as u32;
+            out.extend_from_slice(b"PK\x05\x06");
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&central_size.to_le_bytes());
+            out.extend_from_slice(&((30 + name.len() + body.len()) as u32).to_le_bytes());
+            out.extend_from_slice(&[0; 2]);
+            out
+        }
+        let (bridge, _) = bridge();
+        let root = std::env::temp_dir().join(format!("tvbox-zip-{}", std::process::id()));
+        fs::create_dir_all(root.join("out")).unwrap();
+        fs::write(
+            root.join("ok.zip"),
+            stored_zip(b"nested/file.txt", b"hello"),
+        )
+        .unwrap();
+        fs::write(root.join("bad.zip"), stored_zip(b"../escape.txt", b"nope")).unwrap();
+        assert!(bridge.set_file_root(&root));
+        let (_, code) = bridge.credentials();
+        let post = |archive: &str| {
+            bridge.handle(&LocalRequest {
+                method: "POST".into(),
+                path: "/unzip".into(),
+                headers: vec![
+                    ("X-TVBox-Code".into(), code.clone()),
+                    ("Content-Type".into(), "application/json".into()),
+                ],
+                body: serde_json::to_vec(&serde_json::json!({"archive": archive, "path": "out"}))
+                    .unwrap(),
+            })
+        };
+        assert_eq!(post("ok.zip").status, 200);
+        assert_eq!(
+            fs::read(root.join("out/nested/file.txt")).unwrap(),
+            b"hello"
+        );
+        assert_eq!(post("bad.zip").status, 400);
+        assert!(!root.parent().unwrap().join("escape.txt").exists());
         let _ = fs::remove_dir_all(root);
     }
 
