@@ -559,19 +559,25 @@ impl UiController {
         self.busy = false;
     }
     pub fn open(&mut self, page: Page, title: impl Into<String>, items: Vec<Item>) -> u64 {
-        while !self.back.is_empty()
-            && (self.back.len() >= 16
-                || self
-                    .back
-                    .iter()
-                    .map(View::retained_bytes)
-                    .fold(self.current.retained_bytes(), usize::saturating_add)
-                    > 8 * 1024 * 1024)
-        {
-            self.back.remove(0);
+        // Reopening the current role is a refresh or a replacement (for
+        // example selecting another title while already on the detail page).
+        // Keeping a second copy of that same page makes Back walk through
+        // identical screens and needlessly retains posters and result data.
+        if self.current.page != page {
+            while !self.back.is_empty()
+                && (self.back.len() >= 16
+                    || self
+                        .back
+                        .iter()
+                        .map(View::retained_bytes)
+                        .fold(self.current.retained_bytes(), usize::saturating_add)
+                        > 8 * 1024 * 1024)
+            {
+                self.back.remove(0);
+            }
+            self.back.push(self.current.clone());
         }
         self.editor = None;
-        self.back.push(self.current.clone());
         self.current = View::new(page, title, items);
         self.advance();
         self.generation
@@ -2594,6 +2600,29 @@ mod form_tests;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reopening_same_page_replaces_content_without_duplicate_back_entry() {
+        let mut ui = UiController::new();
+        ui.open(Page::Catalog, "目录", vec![]);
+        assert!(ui.has_back());
+        let generation = ui.generation();
+        ui.open(
+            Page::Catalog,
+            "另一组目录",
+            vec![Item {
+                card: UiCard::glass("条目", ""),
+                action: Action::Back,
+            }],
+        );
+        assert!(ui.generation() > generation);
+        assert!(ui.has_back());
+        assert_eq!(ui.page(), &Page::Catalog);
+        assert_eq!(ui.scene().items[0].title, "条目");
+        assert!(ui.back());
+        assert_eq!(ui.page(), &Page::Home);
+        assert!(!ui.back());
+    }
 
     #[test]
     fn remote_fields_only_fill_the_matching_editor_and_require_commit() {
