@@ -1443,6 +1443,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
+ "serde_derive",
 ]
 
 [[package]]
@@ -1848,7 +1849,7 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "tvbox-app"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "ab_glyph",
  "base64 0.21.7",
@@ -1871,7 +1872,7 @@ dependencies = [
 
 [[package]]
 name = "tvbox-compat"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "aes",
  "base64 0.21.7",
@@ -1890,19 +1891,20 @@ dependencies = [
 
 [[package]]
 name = "tvbox-config"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
+ "serde",
  "serde_json",
  "url",
 ]
 
 [[package]]
 name = "tvbox-media"
-version = "0.3.16"
+version = "0.3.17"
 
 [[package]]
 name = "tvbox-network"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "rcgen",
  "reqwest",
@@ -1911,7 +1913,7 @@ dependencies = [
 
 [[package]]
 name = "tvbox-player"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "sha2",
  "tvbox-media",
@@ -1920,7 +1922,7 @@ dependencies = [
 
 [[package]]
 name = "tvbox-subtitle"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "quick-xml",
 ]

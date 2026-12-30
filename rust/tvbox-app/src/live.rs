@@ -8,6 +8,8 @@ use url::Url;
 pub const MAX_LIVE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CHANNELS: usize = 4096;
 pub const MAX_CHANNEL_URLS: usize = 16;
+pub const MAX_EPG_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_EPG_PROGRAMS: usize = 16_384;
 #[derive(Clone, Debug)]
 pub struct Channel {
     pub name: String,
@@ -15,6 +17,16 @@ pub struct Channel {
     pub urls: Vec<String>,
     pub logo: Option<String>,
     pub epg_id: Option<String>,
+    pub epg_now: Option<String>,
+}
+/// A bounded XMLTV programme entry. Timestamps retain the source text so the
+/// caller can apply the device timezone and clock policy at display time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpgProgram {
+    pub channel_id: String,
+    pub start: String,
+    pub stop: String,
+    pub title: String,
 }
 #[derive(Debug)]
 pub enum LiveError {
@@ -149,6 +161,7 @@ fn m3u(text: &str, base: Option<&Url>) -> Result<Vec<Channel>, LiveError> {
                 urls: Vec::new(),
                 logo: None,
                 epg_id: None,
+                epg_now: None,
             };
             for (key, value) in attrs(&info[..split]) {
                 match key.as_str() {
@@ -220,6 +233,7 @@ fn txt(text: &str, base: Option<&Url>) -> Result<Vec<Channel>, LiveError> {
                 urls: alternatives,
                 logo: None,
                 epg_id: None,
+                epg_now: None,
             },
         )?;
     }
@@ -273,9 +287,112 @@ pub fn inline_json(value: &Value, base: Option<&Url>) -> Result<Vec<Channel>, Li
                         .get("tvg-id")
                         .and_then(Value::as_str)
                         .map(str::to_string),
+                    epg_now: None,
                 },
             )?;
         }
     }
     Ok(channels)
+}
+
+/// Parse the XMLTV subset used by TVBox live sources. Unknown tags and
+/// malformed optional fields are skipped, while channel, programme and title
+/// limits remain bounded to protect the service worker.
+pub fn parse_xmltv(bytes: &[u8]) -> Result<Vec<EpgProgram>, LiveError> {
+    if bytes.len() > MAX_EPG_BYTES {
+        return Err(LiveError::TooLarge);
+    }
+    let mut reader = quick_xml::Reader::from_reader(bytes);
+    reader.config_mut().trim_text(true);
+    let mut buffer = Vec::new();
+    let mut current: Option<EpgProgram> = None;
+    let mut in_title = false;
+    let mut output = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buffer) {
+            Ok(quick_xml::events::Event::Start(event)) => match event.name().as_ref() {
+                b"programme" => {
+                    if current.is_some() {
+                        return Err(LiveError::InvalidChannel);
+                    }
+                    let mut channel_id = String::new();
+                    let mut start = String::new();
+                    let mut stop = String::new();
+                    for attribute in event.attributes().flatten() {
+                        let value = attribute
+                            .decode_and_unescape_value(reader.decoder())
+                            .map_err(|_| LiveError::InvalidChannel)?;
+                        match attribute.key.as_ref() {
+                            b"channel" => channel_id = value.into_owned(),
+                            b"start" => start = value.into_owned(),
+                            b"stop" => stop = value.into_owned(),
+                            _ => {}
+                        }
+                    }
+                    if channel_id.is_empty() || start.is_empty() || stop.is_empty() {
+                        return Err(LiveError::InvalidChannel);
+                    }
+                    current = Some(EpgProgram {
+                        channel_id,
+                        start,
+                        stop,
+                        title: String::new(),
+                    });
+                }
+                b"title" if current.is_some() => in_title = true,
+                _ => {}
+            },
+            Ok(quick_xml::events::Event::Text(text)) if in_title => {
+                let title = text.unescape().map_err(|_| LiveError::InvalidChannel)?;
+                let Some(programme) = current.as_mut() else {
+                    return Err(LiveError::InvalidChannel);
+                };
+                if programme.title.len() + title.len() > 4096 {
+                    return Err(LiveError::TooLarge);
+                }
+                programme.title.push_str(&title);
+            }
+            Ok(quick_xml::events::Event::End(event)) => match event.name().as_ref() {
+                b"title" => in_title = false,
+                b"programme" => {
+                    let programme = current.take().ok_or(LiveError::InvalidChannel)?;
+                    if programme.title.is_empty() {
+                        continue;
+                    }
+                    if output.len() >= MAX_EPG_PROGRAMS {
+                        return Err(LiveError::TooLarge);
+                    }
+                    output.push(programme);
+                }
+                _ => {}
+            },
+            Ok(quick_xml::events::Event::Eof) => break,
+            Err(_) => return Err(LiveError::InvalidChannel),
+            _ => {}
+        }
+        buffer.clear();
+    }
+    if current.is_some() {
+        return Err(LiveError::InvalidChannel);
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod epg_tests {
+    use super::*;
+
+    #[test]
+    fn xmltv_programmes_are_bounded_and_decoded() {
+        let input = r#"<tv><programme channel="c1" start="20261230120000 +0000" stop="20261230130000 +0000"><title>新闻 &amp; 体育</title></programme></tv>"#.as_bytes();
+        assert_eq!(
+            parse_xmltv(input).unwrap(),
+            vec![EpgProgram {
+                channel_id: "c1".into(),
+                start: "20261230120000 +0000".into(),
+                stop: "20261230130000 +0000".into(),
+                title: "新闻 & 体育".into(),
+            }]
+        );
+    }
 }

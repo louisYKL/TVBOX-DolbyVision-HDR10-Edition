@@ -106,8 +106,7 @@ pub fn resolve(
             if !(200..=299).contains(&response.status()) {
                 return Err(format!("解析返回 HTTP {}", response.status()));
             }
-            let decoded: Value = serde_json::from_slice(response.body())
-                .map_err(|_| "解析返回非 JSON；HTML 嗅探器尚未接入")?;
+            let decoded = decode_parser_response(response.body())?;
             let decoded = decoded
                 .get("data")
                 .filter(|value| value.is_object())
@@ -116,7 +115,7 @@ pub fn resolve(
                 .get("url")
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty())
-                .ok_or("解析 JSON 缺少 URL")?;
+                .ok_or("解析结果缺少 URL")?;
             tvbox_network::ValidatedUrl::new(parsed).map_err(|error| error.to_string())?;
             let mut output = result.as_object().cloned().ok_or("播放信息无效")?;
             for (key, value) in decoded.as_object().ok_or("解析结果无效")? {
@@ -142,4 +141,102 @@ pub fn resolve(
             errors.into_iter().take(3).collect::<Vec<_>>().join("; ")
         )
     })
+}
+
+/// Accept the JSON shapes emitted by common TVBox parsers and a bounded HTML
+/// fallback for parser endpoints that return a player page. The fallback only
+/// returns explicit media attributes or absolute URLs with a media extension,
+/// which avoids treating arbitrary page links as playable streams.
+fn decode_parser_response(body: &[u8]) -> Result<Value, String> {
+    if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        if let Some(url) = value.as_str().filter(|url| !url.is_empty()) {
+            return Ok(serde_json::json!({ "url": url }));
+        }
+        if value.get("url").is_some()
+            || value.get("data").and_then(|data| data.get("url")).is_some()
+        {
+            return Ok(value);
+        }
+        return Err("解析 JSON 缺少 URL".into());
+    }
+    let html = std::str::from_utf8(body).map_err(|_| "解析返回既不是 JSON 也不是 UTF-8 HTML")?;
+    let document = scraper::Html::parse_document(html);
+    for (selector, attr) in [
+        ("video[src]", "src"),
+        ("source[src]", "src"),
+        ("audio[src]", "src"),
+        ("meta[property='og:video'][content]", "content"),
+        ("meta[name='twitter:player:stream'][content]", "content"),
+        ("iframe[src]", "src"),
+    ] {
+        let selector = scraper::Selector::parse(selector).map_err(|_| "解析选择器无效")?;
+        for element in document.select(&selector) {
+            if let Some(url) = element.value().attr(attr).filter(|url| is_media_url(url)) {
+                return Ok(serde_json::json!({ "url": url }));
+            }
+        }
+    }
+    // A few lightweight parser pages assign the stream to a JavaScript string
+    // without a media element. Scan only absolute URLs and cap the work.
+    let mut offset = 0usize;
+    while offset < html.len() && offset < 256 * 1024 {
+        let rest = &html[offset..];
+        let Some((start, _prefix_len)) = ["https://", "http://"]
+            .iter()
+            .filter_map(|prefix| rest.find(prefix).map(|index| (index, prefix.len())))
+            .min_by_key(|(index, _)| *index)
+        else {
+            break;
+        };
+        let begin = offset + start;
+        let tail = &html[begin..];
+        let end = tail
+            .find(|character: char| {
+                character.is_whitespace() || matches!(character, '\"' | '\'' | '<' | '>')
+            })
+            .unwrap_or(tail.len());
+        let candidate = tail[..end].trim_end_matches([';', ',', ')']);
+        if is_media_url(candidate) {
+            return Ok(serde_json::json!({ "url": candidate }));
+        }
+        offset = begin.saturating_add(end.max(1));
+    }
+    Err("解析 HTML 未找到媒体 URL".into())
+}
+
+fn is_media_url(value: &str) -> bool {
+    let Ok(url) = url::Url::parse(value) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let lower = value.to_ascii_lowercase();
+    [
+        ".m3u8", ".mp4", ".mkv", ".webm", ".mov", ".flv", ".ts", ".mpd", ".m4s",
+    ]
+    .iter()
+    .any(|suffix| lower.contains(suffix))
+        || value.contains("stream")
+        || value.contains("playurl")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_parser_response;
+
+    #[test]
+    fn parser_response_accepts_json_string_and_html_video() {
+        assert_eq!(
+            decode_parser_response(br#""https://media.example/a.m3u8""#).unwrap()["url"],
+            "https://media.example/a.m3u8"
+        );
+        assert_eq!(
+            decode_parser_response(
+                br#"<html><video src="https://media.example/movie.mp4"></video></html>"#
+            )
+            .unwrap()["url"],
+            "https://media.example/movie.mp4"
+        );
+    }
 }

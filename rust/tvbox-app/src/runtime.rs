@@ -805,6 +805,11 @@ impl Backend {
         )
         .map_err(|error| error.to_string())?;
         let user = UserStateStore::open(directory).map_err(|error| error.to_string())?;
+        // Import a user supplied JSON export once before reading the new Rust
+        // state. The importer is bounded and never overwrites an existing
+        // state document, so an interrupted first launch can be retried.
+        let _ = user.import_legacy_directory(directory);
+        user.ensure_defaults().map_err(|error| error.to_string())?;
         let http = match http {
             Some(http) => http,
             None => ReqwestTransport::new().map_err(|error| error.to_string())?,
@@ -2315,12 +2320,53 @@ impl Backend {
                                 urls: vec![url],
                                 logo: None,
                                 epg_id: None,
+                                epg_now: None,
                             })
                         }
                         Err(error) => return Err(error.to_string()),
                     }
                     if channels.len() > crate::live::MAX_CHANNELS {
                         return Err("直播频道数量超过上限".into());
+                    }
+                }
+                // Fetch an optional XMLTV endpoint declared by a live group
+                // and attach the first bounded programme title to matching
+                // channels. The source timestamp remains available in the
+                // parser API for callers that need clock aware selection.
+                let mut epg_titles = HashMap::<String, String>::new();
+                for group in lives.as_array().ok_or("直播配置不是数组")? {
+                    let Some(epg_url) = group
+                        .get("epg")
+                        .or_else(|| group.get("epg_url"))
+                        .or_else(|| group.get("epgUrl"))
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                    else {
+                        continue;
+                    };
+                    let request = Request::builder(epg_url)
+                        .map_err(|error| error.to_string())?
+                        .max_response_body_bytes(crate::live::MAX_EPG_BYTES)
+                        .cancellation_token(network_token(token))
+                        .build()
+                        .map_err(|error| error.to_string())?;
+                    let response = NetworkClient::new(self.http.clone())
+                        .execute(request)
+                        .map_err(|error| error.to_string())?;
+                    if !(200..=299).contains(&response.status()) {
+                        continue;
+                    }
+                    for programme in crate::live::parse_xmltv(response.body()).unwrap_or_default() {
+                        epg_titles
+                            .entry(programme.channel_id)
+                            .or_insert(programme.title);
+                    }
+                }
+                if !epg_titles.is_empty() {
+                    for channel in &mut channels {
+                        if let Some(epg_id) = channel.epg_id.as_deref() {
+                            channel.epg_now = epg_titles.get(epg_id).cloned();
+                        }
                     }
                 }
                 items = ui::live_items(channels);
@@ -2557,17 +2603,98 @@ impl Backend {
                 title = if favorites { "收藏" } else { "观看历史" }.into();
             }
             Command::Setting { key, value } => {
+                let mut notice = None;
                 if key == "history_num" {
                     let index = value.as_u64().ok_or("历史保留设置无效")?;
                     self.user
                         .set_history_retention(index)
                         .map_err(|error| error.to_string())?;
+                } else if key == "backup_now" {
+                    let backup_dir = self.directory.join("backups");
+                    std::fs::create_dir_all(&backup_dir).map_err(|error| error.to_string())?;
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_err(|error| error.to_string())?
+                        .as_secs();
+                    let path = backup_dir.join(format!("tvbox-rust-{stamp}.json"));
+                    self.user
+                        .export_backup(&path)
+                        .map_err(|error| error.to_string())?;
+                    notice = Some(format!("备份已保存: {}", path.display()));
+                } else if key == "migrate_legacy" {
+                    let report = self
+                        .user
+                        .import_legacy_directory(&self.directory)
+                        .map_err(|error| error.to_string())?;
+                    notice = Some(format!(
+                        "迁移完成: 历史 {} · 收藏 {} · 设置 {}",
+                        report.history_imported,
+                        report.favorites_imported,
+                        report.settings_imported
+                    ));
+                } else if key == "restore_backup" {
+                    let backup_dir = self.directory.join("backups");
+                    let mut backups = std::fs::read_dir(&backup_dir)
+                        .map_err(|error| error.to_string())?
+                        .filter_map(Result::ok)
+                        .filter(|entry| {
+                            entry.path().extension().and_then(|ext| ext.to_str()) == Some("json")
+                        })
+                        .collect::<Vec<_>>();
+                    backups.sort_by_key(|entry| {
+                        entry
+                            .metadata()
+                            .and_then(|metadata| metadata.modified())
+                            .ok()
+                    });
+                    let path = backups
+                        .last()
+                        .map(|entry| entry.path())
+                        .ok_or("没有可恢复的备份")?;
+                    let report = self
+                        .user
+                        .restore_backup(&path)
+                        .map_err(|error| error.to_string())?;
+                    notice = Some(format!(
+                        "已恢复备份: 历史 {} · 收藏 {} · 设置 {}",
+                        report.history_imported,
+                        report.favorites_imported,
+                        report.settings_imported
+                    ));
+                } else if key == "clear_history" {
+                    self.user
+                        .clear_history()
+                        .map_err(|error| error.to_string())?;
+                    notice = Some("观看历史已清空".into());
+                } else if key == "clear_favorites" {
+                    self.user
+                        .clear_favorites()
+                        .map_err(|error| error.to_string())?;
+                    notice = Some("收藏已清空".into());
+                } else if key == "clear_caches" {
+                    for name in ["rust-jar-cache", "rust-dex-cache", "rust-python"] {
+                        let path = self.directory.join(name);
+                        if path.is_dir() {
+                            std::fs::remove_dir_all(&path).map_err(|error| error.to_string())?;
+                        }
+                    }
+                    notice = Some("播放与脚本缓存已清理".into());
                 } else {
                     self.user
                         .set_setting(&key, value)
                         .map_err(|error| error.to_string())?;
                 }
-                return self.run(generation, Command::Settings, token);
+                let mut event = self.run(generation, Command::Settings, token)?;
+                if let Some(notice) = notice {
+                    if let Event::Items { message, .. } = &mut event {
+                        *message = if message.is_empty() {
+                            notice
+                        } else {
+                            format!("{notice}\n{message}")
+                        };
+                    }
+                }
+                return Ok(event);
             }
             Command::Settings => {
                 page = Page::Settings;
@@ -2601,6 +2728,44 @@ impl Backend {
                     .as_deref()
                     .map(|value| value.chars().take(160).collect::<String>())
                     .unwrap_or_else(|| "未配置".into());
+                let play_scale = self
+                    .user
+                    .setting("play_scale")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_u64())
+                    .filter(|value| *value < 6)
+                    .unwrap_or(0);
+                let play_scale_labels = ["默认", "16:9", "4:3", "填充", "原始", "裁剪"];
+                let show_preview = self
+                    .user
+                    .setting("show_preview")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(true);
+                let m3u8_pure = self
+                    .user
+                    .setting("m3u8_pure")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                let fast_search = self
+                    .user
+                    .setting("fast_search")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                let multi_line = self
+                    .user
+                    .setting("multi_line")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                let debug = self
+                    .user
+                    .setting("debug")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
                 items = {
                     let items = vec![
                         item(
@@ -2658,6 +2823,102 @@ impl Backend {
                                 kind: crate::ui_form::FormKind::WebDav,
                                 active: 0,
                                 value: None,
+                            },
+                        ),
+                        item(
+                            "播放比例",
+                            play_scale_labels[play_scale as usize],
+                            ui::Action::Setting {
+                                key: "play_scale".into(),
+                                value: Value::from((play_scale + 1) % 6),
+                            },
+                        ),
+                        item(
+                            "详情预览",
+                            if show_preview { "开启" } else { "关闭" },
+                            ui::Action::Setting {
+                                key: "show_preview".into(),
+                                value: Value::Bool(!show_preview),
+                            },
+                        ),
+                        item(
+                            "M3U8 净化",
+                            if m3u8_pure { "开启" } else { "关闭" },
+                            ui::Action::Setting {
+                                key: "m3u8_pure".into(),
+                                value: Value::Bool(!m3u8_pure),
+                            },
+                        ),
+                        item(
+                            "快速搜索",
+                            if fast_search { "开启" } else { "关闭" },
+                            ui::Action::Setting {
+                                key: "fast_search".into(),
+                                value: Value::Bool(!fast_search),
+                            },
+                        ),
+                        item(
+                            "多线路显示",
+                            if multi_line { "开启" } else { "关闭" },
+                            ui::Action::Setting {
+                                key: "multi_line".into(),
+                                value: Value::Bool(!multi_line),
+                            },
+                        ),
+                        item(
+                            "调试日志",
+                            if debug { "开启" } else { "关闭" },
+                            ui::Action::Setting {
+                                key: "debug".into(),
+                                value: Value::Bool(!debug),
+                            },
+                        ),
+                        item(
+                            "立即备份",
+                            "保存设置、历史和收藏",
+                            ui::Action::Setting {
+                                key: "backup_now".into(),
+                                value: Value::Bool(true),
+                            },
+                        ),
+                        item(
+                            "迁移旧数据",
+                            "导入目录中的 TVBox JSON 导出",
+                            ui::Action::Setting {
+                                key: "migrate_legacy".into(),
+                                value: Value::Bool(true),
+                            },
+                        ),
+                        item(
+                            "恢复最近备份",
+                            "恢复 backups 目录中的最新快照",
+                            ui::Action::Setting {
+                                key: "restore_backup".into(),
+                                value: Value::Bool(true),
+                            },
+                        ),
+                        item(
+                            "清空观看历史",
+                            "删除所有已保存的播放记录",
+                            ui::Action::Setting {
+                                key: "clear_history".into(),
+                                value: Value::Bool(true),
+                            },
+                        ),
+                        item(
+                            "清空收藏",
+                            "删除所有收藏项目",
+                            ui::Action::Setting {
+                                key: "clear_favorites".into(),
+                                value: Value::Bool(true),
+                            },
+                        ),
+                        item(
+                            "清理播放缓存",
+                            "删除 Rust 播放、脚本和 Python 缓存",
+                            ui::Action::Setting {
+                                key: "clear_caches".into(),
+                                value: Value::Bool(true),
                             },
                         ),
                     ];

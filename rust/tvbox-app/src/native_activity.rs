@@ -203,6 +203,168 @@ struct ClipboardBridge {
     vm: Arc<jni::JavaVM>,
     activity: jni::objects::GlobalRef,
 }
+
+fn sqlite_text(
+    env: &mut jni::JNIEnv<'_>,
+    object: jni::objects::JObject<'_>,
+) -> jni::errors::Result<String> {
+    if object.is_null() {
+        return Ok(String::new());
+    }
+    Ok(env
+        .get_string(&jni::objects::JString::from(object))?
+        .to_string_lossy()
+        .into_owned())
+}
+
+/// Read the legacy Room database through Android's own SQLite implementation
+/// and leave a bounded JSON export for the Rust storage importer. Keeping the
+/// query on the framework side avoids shipping a second SQLite engine into the
+/// APK and works with both the v1/v3 schemas used by TVBox.
+fn migrate_legacy_sqlite(vm: Option<&Arc<jni::JavaVM>>, directory: &std::path::Path) {
+    let Some(vm) = vm else { return };
+    let database_root = directory.parent().unwrap_or(directory).join("databases");
+    let database = [
+        database_root.join("tvbox.v3.db"),
+        database_root.join("tvbox.db"),
+        directory.join("databases/tvbox.v3.db"),
+        directory.join("databases/tvbox.db"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file());
+    let Some(database) = database else { return };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    let result = env.with_local_frame(256, |env| -> jni::errors::Result<Option<String>> {
+        let database_class = env.find_class("android/database/sqlite/SQLiteDatabase")?;
+        let path = env.new_string(database.to_string_lossy().as_ref())?;
+        let null = jni::objects::JObject::null();
+        let database = env
+            .call_static_method(
+                database_class,
+                "openDatabase",
+                "(Ljava/lang/String;Landroid/database/sqlite/SQLiteDatabase$CursorFactory;I)Landroid/database/sqlite/SQLiteDatabase;",
+                &[
+                    jni::objects::JValue::Object(path.as_ref()),
+                    jni::objects::JValue::Object(&null),
+                    jni::objects::JValue::Int(1),
+                ],
+            )?
+            .l()?;
+        if database.is_null() {
+            return Ok(None);
+        }
+        let query = env.new_string(
+            "SELECT sourceKey,vodId,updateTime,dataJson FROM vodRecord ORDER BY updateTime DESC LIMIT 4096",
+        )?;
+        let cursor = env
+            .call_method(
+                &database,
+                "rawQuery",
+                "(Ljava/lang/String;[Ljava/lang/String;)Landroid/database/Cursor;",
+                &[
+                    jni::objects::JValue::Object(query.as_ref()),
+                    jni::objects::JValue::Object(&null),
+                ],
+            )?
+            .l()?;
+        let mut history = Vec::new();
+        let mut favorites = Vec::new();
+        while env.call_method(&cursor, "moveToNext", "()Z", &[])?.z()? {
+            let source = env
+                .call_method(&cursor, "getString", "(I)Ljava/lang/String;", &[jni::objects::JValue::Int(0)])?
+                .l()?;
+            let id = env
+                .call_method(&cursor, "getString", "(I)Ljava/lang/String;", &[jni::objects::JValue::Int(1)])?
+                .l()?;
+            let updated = env
+                .call_method(&cursor, "getLong", "(I)J", &[jni::objects::JValue::Int(2)])?
+                .j()?;
+            let data = env
+                .call_method(&cursor, "getString", "(I)Ljava/lang/String;", &[jni::objects::JValue::Int(3)])?
+                .l()?;
+            let source = sqlite_text(env, source)?;
+            let id = sqlite_text(env, id)?;
+            let data = sqlite_text(env, data)?;
+            if source.is_empty() || id.is_empty() || data.len() > 256 * 1024 {
+                continue;
+            }
+            let mut record = serde_json::from_str::<serde_json::Value>(&data)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            if !record.is_object() {
+                record = serde_json::json!({});
+            }
+            let object = record.as_object_mut().expect("object created");
+            object.insert("source".into(), serde_json::Value::String(source));
+            object.insert("id".into(), serde_json::Value::String(id));
+            object.insert(
+                "updated_at_ms".into(),
+                serde_json::Value::from(updated.max(0) as u64),
+            );
+            history.push(record);
+        }
+        let _ = env.call_method(&cursor, "close", "()V", &[]);
+        // v1/v2 databases kept favorites in a separate table. Older builds
+        // without that table simply raise a SQLite exception, which is cleared
+        // and treated as an empty collection.
+        if let Ok(collect_query) = env.new_string(
+            "SELECT sourceKey,vodId,updateTime,name,pic FROM vodCollect ORDER BY updateTime DESC LIMIT 4096",
+        ) {
+            let collect_result = env.call_method(
+                &database,
+                "rawQuery",
+                "(Ljava/lang/String;[Ljava/lang/String;)Landroid/database/Cursor;",
+                &[
+                    jni::objects::JValue::Object(collect_query.as_ref()),
+                    jni::objects::JValue::Object(&null),
+                ],
+            );
+            if let Ok(collect) = collect_result.and_then(|value| value.l()) {
+                while env.call_method(&collect, "moveToNext", "()Z", &[])?.z()? {
+                    let source = env.call_method(&collect, "getString", "(I)Ljava/lang/String;", &[jni::objects::JValue::Int(0)])?.l()?;
+                    let id = env.call_method(&collect, "getString", "(I)Ljava/lang/String;", &[jni::objects::JValue::Int(1)])?.l()?;
+                    let updated = env.call_method(&collect, "getLong", "(I)J", &[jni::objects::JValue::Int(2)])?.j()?;
+                    let title = env.call_method(&collect, "getString", "(I)Ljava/lang/String;", &[jni::objects::JValue::Int(3)])?.l()?;
+                    let poster = env.call_method(&collect, "getString", "(I)Ljava/lang/String;", &[jni::objects::JValue::Int(4)])?.l()?;
+                    let source = sqlite_text(env, source)?;
+                    let id = sqlite_text(env, id)?;
+                    if source.is_empty() || id.is_empty() {
+                        continue;
+                    }
+                    favorites.push(serde_json::json!({
+                        "source": source,
+                        "id": id,
+                        "title": sqlite_text(env, title)?,
+                        "poster": sqlite_text(env, poster)?,
+                        "position_ms": 0,
+                        "duration_ms": 0,
+                        "updated_at_ms": updated.max(0) as u64,
+                    }));
+                }
+                let _ = env.call_method(&collect, "close", "()V", &[]);
+            } else if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+        }
+        let _ = env.call_method(&database, "close", "()V", &[]);
+        if history.is_empty() && favorites.is_empty() {
+            return Ok(None);
+        }
+        let value = serde_json::json!({"history": history, "favorites": favorites});
+        let bytes = serde_json::to_vec(&value).unwrap_or_default();
+        if bytes.len() > 8 * 1024 * 1024 {
+            return Ok(None);
+        }
+        Ok(String::from_utf8(bytes).ok())
+    });
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    if let Ok(Some(json)) = result {
+        let _ = std::fs::write(directory.join("tvbox-sqlite-export.json"), json);
+    }
+}
 impl ClipboardBridge {
     fn new(
         vm: Arc<jni::JavaVM>,
@@ -700,6 +862,10 @@ impl ActivityState {
             ("继续", MediaAction::Resume),
             ("后退 30 秒", MediaAction::SeekBy(-30_000_000)),
             ("快进 30 秒", MediaAction::SeekBy(30_000_000)),
+            ("速度 0.5x", MediaAction::SetSpeed(500)),
+            ("速度 1x", MediaAction::SetSpeed(1000)),
+            ("速度 1.5x", MediaAction::SetSpeed(1500)),
+            ("速度 2x", MediaAction::SetSpeed(2000)),
             ("停止", MediaAction::Stop),
         ]
         .into_iter()
@@ -926,10 +1092,13 @@ impl ActivityState {
                     position_us: snapshot.position_us.saturating_add(delta).max(0),
                 }
             }
+            MediaAction::SetSpeed(speed_milli) => SessionCommand::SetSpeed(speed_milli),
             MediaAction::Stop => SessionCommand::Release,
         };
         if let Err(error) = media.command(command) {
             self.ui.player_status(format!("播放命令失败: {error:?}"));
+        } else if let MediaAction::SetSpeed(speed_milli) = action {
+            self.ui.player_speed(speed_milli);
         }
     }
     fn poll_media(&mut self) -> bool {
@@ -2367,6 +2536,7 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
                 .to_string_lossy()
                 .into_owned(),
         );
+        migrate_legacy_sqlite(vm.as_ref(), &directory);
         let platform = (|| -> Result<tvbox_compat::JarPlatform, String> {
             let vm = vm
                 .as_ref()

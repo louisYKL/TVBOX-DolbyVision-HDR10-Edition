@@ -51,6 +51,7 @@ pub enum MediaAction {
     Toggle,
     SeekBy(i64),
     SeekTo(i64),
+    SetSpeed(u32),
     Stop,
 }
 #[derive(Clone)]
@@ -248,7 +249,8 @@ impl Action {
                         .fold(0usize, usize::saturating_add),
                 )
                 .saturating_add(channel.logo.as_ref().map_or(0, String::capacity))
-                .saturating_add(channel.epg_id.as_ref().map_or(0, String::capacity)),
+                .saturating_add(channel.epg_id.as_ref().map_or(0, String::capacity))
+                .saturating_add(channel.epg_now.as_ref().map_or(0, String::capacity)),
             _ => 0,
         })
     }
@@ -1634,6 +1636,11 @@ impl UiController {
             hud.hdr_badge = hdr;
         }
     }
+    pub fn player_speed(&mut self, speed_milli: u32) {
+        if let SceneKind::Player(hud) = &mut self.current.kind {
+            hud.speed_label = format!("x{:.2}", speed_milli as f32 / 1000.0);
+        }
+    }
     pub fn player_hud(&mut self, hud: PlayerHud) {
         if self.current.page == Page::Player {
             self.current.kind = SceneKind::Player(Box::new(hud));
@@ -2553,6 +2560,7 @@ pub fn live_items(channels: Vec<crate::live::Channel>) -> Vec<Item> {
         .map(|(n, channel)| {
             let title = display(&channel.name);
             let group = display(&channel.group);
+            let epg_now = channel.epg_now.clone();
             let mut entry = item(
                 title,
                 CardStyle::LiveChannel,
@@ -2561,7 +2569,10 @@ pub fn live_items(channels: Vec<crate::live::Channel>) -> Vec<Item> {
                     number: n + 1,
                 },
             );
-            entry.card.subtitle = group;
+            entry.card.subtitle = epg_now
+                .as_deref()
+                .map(|program| format!("{group} · {program}"))
+                .unwrap_or(group);
             entry.card.badge = Some((n + 1).to_string());
             entry
         })
@@ -3217,6 +3228,7 @@ mod tests {
                 urls: vec!["https://a/1".into(), "https://a/2".into()],
                 logo: None,
                 epg_id: None,
+                epg_now: None,
             },
             crate::live::Channel {
                 name: "二台".into(),
@@ -3224,6 +3236,7 @@ mod tests {
                 urls: vec!["https://b/1".into()],
                 logo: None,
                 epg_id: None,
+                epg_now: None,
             },
         ];
         let entries = live_items(channels);

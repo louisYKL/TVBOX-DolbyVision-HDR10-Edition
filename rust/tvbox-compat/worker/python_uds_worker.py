@@ -164,6 +164,7 @@ class Response:
         if type(data) is not dict or type(data.get("status")) is not int or not 100 <= data["status"] <= 599:
             raise ProtocolError("HTTP host must return status/headers/body_base64")
         self.status_code = data["status"]
+        self.status = self.status_code
         self.headers = data.get("headers")
         if type(self.headers) is not dict or not all(type(k) is str and type(v) is str for k, v in self.headers.items()):
             raise ProtocolError("invalid HTTP headers")
@@ -184,6 +185,22 @@ class Response:
     def text(self):
         return self.content.decode(self.encoding, errors="replace")
 
+    @property
+    def ok(self):
+        return self.status_code < 400
+
+    @property
+    def reason(self):
+        return _STATUS_REASONS.get(self.status_code, "")
+
+    def iter_lines(self, chunk_size=512, decode_unicode=False):
+        if type(chunk_size) is not int or chunk_size <= 0:
+            raise UnsupportedSdk("requests.Response.iter_lines chunk_size must be positive")
+        if type(decode_unicode) is not bool:
+            raise UnsupportedSdk("requests.Response.iter_lines decode_unicode must be boolean")
+        for line in self.content.splitlines():
+            yield line.decode(self.encoding, errors="replace") if decode_unicode else line
+
     def json(self):
         return _decode(self.content)
 
@@ -193,6 +210,15 @@ class Response:
 
     def __getattr__(self, name):
         raise UnsupportedSdk("requests.Response." + name + " is not implemented")
+
+
+_STATUS_REASONS = {
+    200: "OK", 201: "Created", 202: "Accepted", 204: "No Content",
+    301: "Moved Permanently", 302: "Found", 304: "Not Modified",
+    400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
+    404: "Not Found", 408: "Request Timeout", 429: "Too Many Requests",
+    500: "Internal Server Error", 502: "Bad Gateway", 503: "Service Unavailable",
+}
 
 
 def _http(method, url, params=None, data=None, json=None, headers=None, cookies=None,

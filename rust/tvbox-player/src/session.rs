@@ -119,6 +119,9 @@ pub enum SessionCommand {
     Seek {
         position_us: i64,
     },
+    /// Change playback speed in thousandths, bounded to a useful media range.
+    /// The clock is re-anchored so changing speed never jumps the position.
+    SetSpeed(u32),
     SetDisplayHdrTypes(u32),
     Release,
 }
@@ -230,6 +233,7 @@ struct MediaClock {
     position_us: i64,
     anchor: Instant,
     running: bool,
+    speed_milli: u32,
 }
 #[cfg(any(target_os = "android", test))]
 impl MediaClock {
@@ -238,12 +242,16 @@ impl MediaClock {
             position_us: 0,
             anchor: now,
             running: false,
+            speed_milli: 1000,
         }
     }
     fn position(&self, now: Instant) -> i64 {
         let elapsed = if self.running {
             now.saturating_duration_since(self.anchor)
                 .as_micros()
+                .saturating_mul(self.speed_milli as u128)
+                .checked_div(1000)
+                .unwrap_or(u128::MAX)
                 .min(i64::MAX as u128) as i64
         } else {
             0
@@ -258,6 +266,11 @@ impl MediaClock {
     fn seek(&mut self, position_us: i64, now: Instant) {
         self.position_us = position_us;
         self.anchor = now;
+    }
+    fn set_speed(&mut self, speed_milli: u32, now: Instant) {
+        self.position_us = self.position(now);
+        self.anchor = now;
+        self.speed_milli = speed_milli;
     }
 }
 
@@ -330,6 +343,12 @@ impl Control {
                 self.state = SessionState::Seeking;
                 self.clock.set_running(false, now);
                 self.clock.seek(position_us, now);
+            }
+            SessionCommand::SetSpeed(speed_milli) => {
+                if !(250..=4000).contains(&speed_milli) {
+                    return Err(SessionError::InvalidConfig);
+                }
+                self.clock.set_speed(speed_milli, now);
             }
             SessionCommand::SetDisplayHdrTypes(types) => {
                 self.display_types = types;
@@ -2701,6 +2720,24 @@ mod tests {
         clock.set_running(false, now + Duration::from_secs(102));
         clock.seek(500, now + Duration::from_secs(102));
         assert_eq!(clock.position(now + Duration::from_secs(103)), 500);
+    }
+    #[test]
+    fn changing_speed_reanchors_without_jumping_and_rejects_extremes() {
+        let now = Instant::now();
+        let mut control = Control::new(&SessionConfig::default(), now);
+        control.apply(SessionCommand::Play, now).unwrap();
+        control.owners_ready(now);
+        control
+            .apply(SessionCommand::SetSpeed(2000), now + Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            control.clock.position(now + Duration::from_secs(3)),
+            4_000_000
+        );
+        assert_eq!(
+            control.apply(SessionCommand::SetSpeed(100), now),
+            Err(SessionError::InvalidConfig)
+        );
     }
     #[test]
     fn byte_budget_bounds_held_and_queued_storage_not_only_packet_count() {

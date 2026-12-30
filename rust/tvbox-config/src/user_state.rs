@@ -3,11 +3,24 @@
 //! worker, not its render thread. Legacy Room/Hawk import is a separate migration.
 
 use crate::store::{JsonStore, StoreError};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::fs;
+use std::io::{Read, Write};
 use std::path::Path;
 
 pub const MAX_LIBRARY_ENTRIES: usize = 4096;
 pub const MAX_LIBRARY_PAGE: usize = 100;
+const MAX_BACKUP_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationReport {
+    pub history_imported: usize,
+    pub favorites_imported: usize,
+    pub settings_imported: usize,
+    pub active_source_imported: bool,
+    pub skipped_records: usize,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LibraryRecord {
@@ -113,6 +126,41 @@ impl UserStateStore {
     pub fn set_setting(&self, key: &str, value: Value) -> Result<(), StoreError> {
         self.set_settings(vec![(key.to_owned(), value)])
     }
+    /// Return whether the Rust state document already exists. This is used to
+    /// make legacy imports one time and never overwrite an active state.
+    pub fn has_data(&self) -> Result<bool, StoreError> {
+        Ok(self.store.read()?.is_some())
+    }
+    /// Seed the settings that the legacy application exposes. Existing user
+    /// values win, so this is safe to call at every startup.
+    pub fn ensure_defaults(&self) -> Result<(), StoreError> {
+        self.store.update(|document| {
+            let root = root(document)?;
+            let settings = root
+                .entry("settings".to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            let settings = settings
+                .as_object_mut()
+                .ok_or(StoreError::InvalidDocument)?;
+            let defaults = [
+                ("history_num", Value::from(0)),
+                ("downmix", Value::Bool(true)),
+                ("show_preview", Value::Bool(true)),
+                ("m3u8_pure", Value::Bool(false)),
+                ("fast_search", Value::Bool(false)),
+                ("multi_line", Value::Bool(false)),
+                ("play_scale", Value::from(0)),
+                ("play_render", Value::from(1)),
+                ("audio_passthrough", Value::Bool(false)),
+                ("DEFAULT_LOAD_LIVE", Value::Bool(false)),
+                ("debug", Value::Bool(false)),
+            ];
+            for (key, value) in defaults {
+                settings.entry(key.to_owned()).or_insert(value);
+            }
+            Ok(())
+        })
+    }
     /// Related keys (e.g. Rust and legacy live URL aliases) publish together.
     pub fn set_settings(&self, values: Vec<(String, Value)>) -> Result<(), StoreError> {
         if values.iter().any(|(key, _)| !valid_key(key)) {
@@ -153,6 +201,142 @@ impl UserStateStore {
                 .and_then(Value::as_str)
                 .map(str::to_string)
         }))
+    }
+
+    /// Write a self contained, versioned backup. The destination is replaced
+    /// from a synced temporary file and is bounded so malformed input cannot
+    /// exhaust memory.
+    pub fn export_backup(&self, destination: impl AsRef<Path>) -> Result<(), StoreError> {
+        let document = self
+            .store
+            .read()?
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        let backup = serde_json::json!({
+            "format": "tvbox-rust-backup",
+            "version": 1,
+            "state": document,
+        });
+        write_bounded_json(destination.as_ref(), &backup)
+    }
+
+    /// Restore a backup produced by `export_backup`, or a compatible legacy
+    /// JSON export. Validation happens before the atomic store update.
+    pub fn restore_backup(&self, source: impl AsRef<Path>) -> Result<MigrationReport, StoreError> {
+        let value = read_bounded_json(source.as_ref())?;
+        let mut state = value.get("state").cloned().unwrap_or(value);
+        if let Some(object) = state.as_object_mut() {
+            object.insert("schema_version".into(), Value::from(1));
+        }
+        let report = validate_and_report(&state)?;
+        self.store.write(&state)?;
+        Ok(report)
+    }
+
+    /// Import the JSON representation emitted by older TVBox tools. Legacy
+    /// names such as `key`, `vod_id`, `name`, `pic`, `playIndex` and
+    /// `playFlag` are accepted and mapped to the Rust state model.
+    pub fn import_legacy_json(
+        &self,
+        source: impl AsRef<Path>,
+    ) -> Result<MigrationReport, StoreError> {
+        let value = read_bounded_json(source.as_ref())?;
+        let mut report = MigrationReport::default();
+        let mut history = Vec::new();
+        let mut favorites = Vec::new();
+        let mut settings = Vec::new();
+        let mut active_source = None;
+        collect_legacy(
+            &value,
+            &mut history,
+            &mut favorites,
+            &mut settings,
+            &mut active_source,
+            &mut report,
+        );
+        self.store.update(|document| {
+            let root = root(document)?;
+            {
+                let history_values = entries(root, "history")?;
+                for record in history {
+                    if let Ok(record) = record {
+                        history_values.retain(|item| {
+                            item["source"].as_str() != Some(record.source.as_str())
+                                || item["id"].as_str() != Some(record.id.as_str())
+                        });
+                        history_values.insert(0, Value::Object(record.fields()));
+                        report.history_imported += 1;
+                    } else {
+                        report.skipped_records += 1;
+                    }
+                }
+                history_values.truncate(MAX_LIBRARY_ENTRIES);
+            }
+            {
+                let favorite_values = entries(root, "favorites")?;
+                for record in favorites {
+                    if let Ok(record) = record {
+                        if !favorite_values.iter().any(|item| {
+                            item["source"].as_str() == Some(record.source.as_str())
+                                && item["id"].as_str() == Some(record.id.as_str())
+                        }) {
+                            favorite_values.push(Value::Object(record.fields()));
+                            report.favorites_imported += 1;
+                        }
+                    } else {
+                        report.skipped_records += 1;
+                    }
+                }
+                favorite_values.truncate(MAX_LIBRARY_ENTRIES);
+            }
+            if !settings.is_empty() {
+                let target = root
+                    .entry("settings")
+                    .or_insert_with(|| Value::Object(Map::new()));
+                let target = target.as_object_mut().ok_or(StoreError::InvalidDocument)?;
+                for (key, value) in settings.drain(..) {
+                    if valid_key(&key) {
+                        target.insert(key, value);
+                        report.settings_imported += 1;
+                    }
+                }
+            }
+            if let Some(source) = active_source.take() {
+                if valid_key(&source) {
+                    root.insert("active_source".into(), Value::String(source));
+                    report.active_source_imported = true;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(report)
+    }
+    /// Import the first valid JSON export found in an application directory.
+    /// The Rust state is never replaced after it has been created.
+    pub fn import_legacy_directory(
+        &self,
+        directory: impl AsRef<Path>,
+    ) -> Result<MigrationReport, StoreError> {
+        if self.has_data()? {
+            return Ok(MigrationReport::default());
+        }
+        const CANDIDATES: &[&str] = &[
+            "tvbox-user-state.json",
+            "tvbox-sqlite-export.json",
+            "tvbox-state.json",
+            "tvbox.json",
+            "user_state.json",
+            "settings.json",
+            "backup.json",
+        ];
+        for name in CANDIDATES {
+            let path = directory.as_ref().join(name);
+            if path.is_file() {
+                if let Ok(report) = self.import_legacy_json(&path) {
+                    return Ok(report);
+                }
+            }
+        }
+        Ok(MigrationReport::default())
     }
     pub fn history(&self, source: &str, id: &str) -> Result<Option<LibraryRecord>, StoreError> {
         self.lookup("history", source, id)
@@ -303,6 +487,18 @@ impl UserStateStore {
     pub fn remove_favorite(&self, source: &str, id: &str) -> Result<bool, StoreError> {
         self.remove("favorites", source, id)
     }
+    pub fn clear_history(&self) -> Result<(), StoreError> {
+        self.store.update(|document| {
+            entries(root(document)?, "history")?.clear();
+            Ok(())
+        })
+    }
+    pub fn clear_favorites(&self) -> Result<(), StoreError> {
+        self.store.update(|document| {
+            entries(root(document)?, "favorites")?.clear();
+            Ok(())
+        })
+    }
     fn remove(&self, collection: &str, source: &str, id: &str) -> Result<bool, StoreError> {
         if !valid_key(source) || !valid_key(id) {
             return Err(StoreError::InvalidName);
@@ -360,6 +556,177 @@ impl UserStateStore {
             .map(LibraryRecord::from_value)
             .collect()
     }
+}
+
+fn read_bounded_json(path: &Path) -> Result<Value, StoreError> {
+    let mut file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take((MAX_BACKUP_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_BACKUP_BYTES {
+        return Err(StoreError::TooLarge);
+    }
+    serde_json::from_slice(&bytes).map_err(StoreError::Json)
+}
+
+fn write_bounded_json(path: &Path, value: &Value) -> Result<(), StoreError> {
+    let parent = path.parent().ok_or(StoreError::InvalidName)?;
+    fs::create_dir_all(parent)?;
+    let mut bytes = Vec::new();
+    serde_json::to_writer(&mut bytes, value).map_err(StoreError::Json)?;
+    if bytes.len() > MAX_BACKUP_BYTES {
+        return Err(StoreError::TooLarge);
+    }
+    let temporary = parent.join(format!(
+        ".{}.part-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("backup"),
+        std::process::id()
+    ));
+    {
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    fs::rename(&temporary, path)?;
+    Ok(())
+}
+
+fn validate_and_report(state: &Value) -> Result<MigrationReport, StoreError> {
+    let object = state.as_object().ok_or(StoreError::InvalidDocument)?;
+    if let Some(version) = object.get("schema_version") {
+        if version.as_u64() != Some(1) {
+            return Err(StoreError::InvalidDocument);
+        }
+    }
+    let mut report = MigrationReport::default();
+    for name in ["history", "favorites"] {
+        if let Some(items) = object.get(name) {
+            let items = items.as_array().ok_or(StoreError::InvalidDocument)?;
+            if items.len() > MAX_LIBRARY_ENTRIES {
+                return Err(StoreError::TooLarge);
+            }
+            for item in items {
+                LibraryRecord::from_value(item)?;
+            }
+            if name == "history" {
+                report.history_imported = items.len();
+            } else {
+                report.favorites_imported = items.len();
+            }
+        }
+    }
+    if let Some(settings) = object.get("settings") {
+        report.settings_imported = settings
+            .as_object()
+            .ok_or(StoreError::InvalidDocument)?
+            .len();
+    }
+    report.active_source_imported = object.get("active_source").is_some();
+    Ok(report)
+}
+
+fn collect_legacy(
+    value: &Value,
+    history: &mut Vec<Result<LibraryRecord, StoreError>>,
+    favorites: &mut Vec<Result<LibraryRecord, StoreError>>,
+    settings: &mut Vec<(String, Value)>,
+    active_source: &mut Option<String>,
+    report: &mut MigrationReport,
+) {
+    let Some(object) = value.as_object() else {
+        return;
+    };
+    if let Some(source) = object
+        .get("active_source")
+        .or_else(|| object.get("currentSource"))
+        .and_then(Value::as_str)
+    {
+        *active_source = Some(source.to_string());
+    }
+    if let Some(values) = object.get("settings").and_then(Value::as_object) {
+        settings.extend(
+            values
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
+    // Hawk exports are frequently a flat object. Preserve the known TVBox
+    // preference keys and leave crawler payloads untouched.
+    const FLAT_SETTINGS: &[(&str, &str)] = &[
+        ("API_URL", "api_url"),
+        ("LIVE_API_URL", "live_api_url"),
+        ("HOME_API", "home_api"),
+        ("DEFAULT_PARSE", "default_parse"),
+        ("PLAY_TYPE", "play_type"),
+        ("PLAY_RENDER", "play_render"),
+        ("PLAY_SCALE", "play_scale"),
+        ("PLAYER_AUDIO_PASSTHROUGH", "audio_passthrough"),
+        ("HISTORY_NUM", "history_num"),
+        ("DEFAULT_LOAD_LIVE", "DEFAULT_LOAD_LIVE"),
+        ("SHOW_PREVIEW", "show_preview"),
+        ("DOH_URL", "doh_url"),
+        ("DOH_JSON", "doh_json"),
+        ("EPG_URL", "epg_url"),
+        ("LIVE_PLAY_TYPE", "live_play_type"),
+        ("LIVE_GROUP_INDEX", "live_group_index"),
+        ("M3U8_PURE", "m3u8_pure"),
+        ("SEARCH_VIEW", "search_view"),
+        ("FAST_SEARCH", "fast_search"),
+        ("MULTI_LINE", "multi_line"),
+        ("WALLPAPER", "wallpaper"),
+        ("DEBUG", "debug"),
+    ];
+    for (legacy, current) in FLAT_SETTINGS {
+        if let Some(value) = object.get(*legacy) {
+            settings.push(((*current).to_owned(), value.clone()));
+        }
+    }
+    for key in ["history", "vodRecord", "records"] {
+        if let Some(values) = object.get(key).and_then(Value::as_array) {
+            history.extend(values.iter().map(parse_legacy_record));
+        }
+    }
+    for key in ["favorites", "collect", "vodCollect"] {
+        if let Some(values) = object.get(key).and_then(Value::as_array) {
+            favorites.extend(values.iter().map(parse_legacy_record));
+        }
+    }
+    if object.get("schema_version").is_none()
+        && object.get("history").is_none()
+        && object.get("favorites").is_none()
+    {
+        report.skipped_records += 1;
+    }
+}
+
+fn parse_legacy_record(value: &Value) -> Result<LibraryRecord, StoreError> {
+    let text = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| value.get(*key).and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string()
+    };
+    let number = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| value.get(*key).and_then(Value::as_u64))
+            .unwrap_or(0)
+    };
+    let record = LibraryRecord {
+        source: text(&["source", "key", "sourceKey"]),
+        id: text(&["id", "vod_id", "vodId"]),
+        title: text(&["title", "name", "vod_name"]),
+        poster: text(&["poster", "pic", "vod_pic"]),
+        position_ms: number(&["position_ms", "playIndex", "play_index"]),
+        duration_ms: number(&["duration_ms", "duration", "playFlag"]),
+        updated_at_ms: number(&["updated_at_ms", "updateTime", "updatedAt"]),
+    };
+    record.validate().map(|_| record)
 }
 
 #[cfg(test)]
@@ -501,6 +868,85 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].id, "3");
         assert_eq!(history[1].id, "2");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn backup_round_trip_and_legacy_field_mapping() {
+        let directory = directory();
+        let state = UserStateStore::open(&directory).unwrap();
+        state.record_history(record("source", "old", 123)).unwrap();
+        let backup = directory.join("backup.json");
+        state.export_backup(&backup).unwrap();
+        let restored_dir = directory.join("restored");
+        let restored = UserStateStore::open(&restored_dir).unwrap();
+        let report = restored.restore_backup(&backup).unwrap();
+        assert_eq!(report.history_imported, 1);
+        assert_eq!(
+            restored
+                .history("source", "old")
+                .unwrap()
+                .unwrap()
+                .position_ms,
+            123
+        );
+
+        let legacy = directory.join("legacy.json");
+        std::fs::write(
+            &legacy,
+            serde_json::json!({
+                "currentSource": "legacy-source",
+                "history": [{"key":"legacy-source", "vod_id":"v1", "name":"Title", "pic":"poster", "playIndex": 77}],
+                "collect": [{"source":"legacy-source", "id":"v2", "title":"Saved", "poster":""}],
+                "settings": {"history_num": 2}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let report = restored.import_legacy_json(&legacy).unwrap();
+        assert_eq!(report.history_imported, 1);
+        assert_eq!(report.favorites_imported, 1);
+        assert_eq!(
+            restored.active_source().unwrap().as_deref(),
+            Some("legacy-source")
+        );
+        assert_eq!(
+            restored
+                .history("legacy-source", "v1")
+                .unwrap()
+                .unwrap()
+                .position_ms,
+            77
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn legacy_directory_imports_flat_hawk_export_once() {
+        let directory = directory();
+        std::fs::write(
+            directory.join("tvbox.json"),
+            serde_json::json!({
+                "API_URL": "https://example.test/api",
+                "LIVE_API_URL": "https://example.test/live",
+                "HISTORY_NUM": 2,
+                "history": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let state = UserStateStore::open(&directory).unwrap();
+        let report = state.import_legacy_directory(&directory).unwrap();
+        assert_eq!(report.settings_imported, 3);
+        assert_eq!(
+            state.setting("api_url").unwrap(),
+            Some(Value::String("https://example.test/api".into()))
+        );
+        assert_eq!(state.setting("history_num").unwrap(), Some(Value::from(2)));
+        assert_eq!(
+            state.import_legacy_directory(&directory).unwrap(),
+            MigrationReport::default()
+        );
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

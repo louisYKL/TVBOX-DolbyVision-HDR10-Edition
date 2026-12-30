@@ -36,8 +36,8 @@
 | 订阅 `ApiDialog` / `ApiHistoryDialog` | 双输入联合弹窗、独立明确确认、远程同时填两份草稿；Enter/输入完成只结束编辑；历史选中标记/独立删除/六行分页、选中项保护、持久化回执及父表单草稿恢复有回归；直播历史选择只保存别名、不起播、不重排 | QR/权限；原接口非空字段最终对照；旧 scheme/local/clan/加密/缓存/回退、实际视觉与交互 |
 | 远程字段输入 | 原网页五字段表单与资源；五份独立内存草稿、UTF-16 64K 上限、实际 UI 填入回执，`saved:false`；访问码只存在浏览器内存 | 浏览器/设备实际交互、原 TV 确认流程；远程填入上限与手动持久化 URL/凭据限制分开验收，不把填入称为保存 |
 | 本地 HTTP 文件管理 | 原网页资源和安全文本节点/闭包文件行；已接入有界 root-relative 列表、目录优先排序、隐藏项排除、二进制读取、目录创建标记、文件/目录删除、multipart 上传、canonical containment 和 1 MiB 请求预算 | 外部存储权限/根目录与原设备路径、ZIP 安全解压/上传大文件分块、完整原页面/设备验收 |
-| 备份/恢复 `BackupDialog` | 尚未迁移 | 时间戳备份目录、原 SQLite+Hawk/Hawk2/key、恢复/重启和新旧状态一致 |
-| 旧存储迁移 | JSON 原子存储基础，不是旧库导入 | `tvbox.v3.db`、Hawk/key、源作用域历史/收藏、playFlag/playIndex/playNote/playerCfg/reverseSort 与设置映射 |
+| 备份/恢复 `BackupDialog` | Rust 设置、历史和收藏支持有界时间戳备份、恢复最近快照 | 原 BackupDialog 视觉/重启流程、Hawk/Hawk2/key 全量打包、设备恢复验收 |
+| 旧存储迁移 | Android 启动时通过系统 SQLite 读取 `vodRecord`/`vodCollect`，生成有界 JSON 并导入；旧 JSON/Hawk 导出字段映射已接入 | Hawk/Hawk2/key 加密值、playFlag/playIndex/playNote/playerCfg/reverseSort 全字段映射、跨版本真实数据库验收 |
 | JS/Python/JAR 源 | 引擎/宿主/池/代理基础有主机测试 | 原内置资产/脚本/API、真实有授权 fixtures、缓存/取消/故障、完整源运行对照 |
 
 ## 设置完整清单
@@ -62,7 +62,7 @@
 - Android：同一轮 ARM32/ARM64 release Rust 检查通过，日志无编译警告。**尚不证明链接、安装或 GLSL/图片实际工作。** 原 shader 文本仍须由实际 OpenGL ES 驱动编译和显示验收。
 - 定向 JS 检查：原管理页面 script.js 的 Node 语法检查通过；不等于浏览器、上传/文件操作或设备交互验收。
 - 最新日志：`E:\tools\toolscache\tvbox\rust-parity-{host,armeabi-v7a,arm64-v8a}-20261230-215407-f21bbc01.log`。测试使用 E 盘现有缓存并离线锁定依赖；QR、clipboard、GET push 和文件管理核心均已在三目标检查中验证。
-- 现有发布 APK：此前 0.3.16 包，非本轮恢复包。打包/ELF/签名通过不等于旧版一致性。
+- 当前工作树已提升到 0.3.17 版本号，但尚未生成可发布 APK。打包/ELF/签名通过不等于旧版一致性。
 - 实际原版/Rust 截图、启动导航、播放、迁移/备份、HDR/性能：未完成验收。
 
 验收必须保存工具/版本、ABI/API/设备、源和媒体 fixture、步骤、期望/实际结果、截图/日志；输出全部放在 E 盘工具缓存/产物目录，不含私密源凭据。
