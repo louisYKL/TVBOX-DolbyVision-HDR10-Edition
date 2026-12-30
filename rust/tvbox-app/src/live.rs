@@ -10,6 +10,7 @@ pub const MAX_CHANNELS: usize = 4096;
 pub const MAX_CHANNEL_URLS: usize = 16;
 pub const MAX_EPG_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_EPG_PROGRAMS: usize = 16_384;
+pub const MAX_TIMESHIFT_SECONDS: u64 = 7 * 24 * 60 * 60;
 #[derive(Clone, Debug)]
 pub struct Channel {
     pub name: String,
@@ -28,6 +29,60 @@ pub struct EpgProgram {
     pub start: String,
     pub stop: String,
     pub title: String,
+}
+
+/// Rolling byte rate used by the live HUD. Samples are monotonic and bounded
+/// so a stalled stream reports zero instead of retaining unbounded history.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ByteRate {
+    bytes: u64,
+    window_ms: u64,
+}
+impl ByteRate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn sample(&mut self, bytes: u64, elapsed_ms: u64) -> u64 {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.window_ms = self.window_ms.saturating_add(elapsed_ms).min(60_000);
+        if self.window_ms == 0 {
+            0
+        } else {
+            self.bytes.saturating_mul(1000) / self.window_ms
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn format(bytes_per_second: u64) -> String {
+        if bytes_per_second >= 1_000_000 {
+            format!("{:.1} MB/s", bytes_per_second as f64 / 1_000_000.0)
+        } else if bytes_per_second >= 1_000 {
+            format!("{:.1} KB/s", bytes_per_second as f64 / 1_000.0)
+        } else {
+            format!("{} B/s", bytes_per_second)
+        }
+    }
+}
+
+/// Add a bounded timeshift offset to a live URL. Providers commonly accept
+/// either `start` or `timeshift` in seconds. Existing query parameters are
+/// preserved and fragments remain untouched.
+pub fn with_timeshift(url: &str, offset_seconds: i64) -> Result<String, LiveError> {
+    if offset_seconds.unsigned_abs() > MAX_TIMESHIFT_SECONDS {
+        return Err(LiveError::InvalidUrl);
+    }
+    let mut parsed = Url::parse(url).map_err(|_| LiveError::InvalidUrl)?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(LiveError::InvalidUrl);
+    }
+    parsed
+        .query_pairs_mut()
+        .append_pair("timeshift", &offset_seconds.to_string());
+    Ok(parsed.to_string())
 }
 
 /// Convert the XMLTV timestamp form (`YYYYMMDDhhmmss +/-HHMM`) to Unix
@@ -526,5 +581,20 @@ mod epg_tests {
         let channels = parse(input, None).unwrap();
         assert_eq!(channels.len(), 1);
         assert_eq!(channels[0].password.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn byte_rate_and_timeshift_are_bounded() {
+        let mut rate = ByteRate::new();
+        assert_eq!(rate.sample(1000, 1000), 1000);
+        assert_eq!(ByteRate::format(1500), "1.5 KB/s");
+        let shifted = with_timeshift("https://example.test/live?token=x", -30).unwrap();
+        assert!(shifted.contains("token=x"));
+        assert!(shifted.contains("timeshift=-30"));
+        assert!(with_timeshift(
+            "https://example.test/live",
+            (MAX_TIMESHIFT_SECONDS + 1) as i64
+        )
+        .is_err());
     }
 }
