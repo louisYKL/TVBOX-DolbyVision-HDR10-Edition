@@ -187,7 +187,7 @@ impl UserStateStore {
                 ("history_num", Value::from(0)),
                 ("search_view", Value::from(0)),
                 ("home_rec", Value::from(0)),
-                ("home_rec_style", Value::from(0)),
+                ("home_rec_style", Value::Bool(false)),
                 ("live_play_type", Value::from(0)),
                 ("live_group_index", Value::from(0)),
                 ("live_channel_reverse", Value::Bool(false)),
@@ -216,6 +216,30 @@ impl UserStateStore {
             ];
             for (key, value) in defaults {
                 settings.entry(key.to_owned()).or_insert(value);
+            }
+            // Hawk and SharedPreferences exports commonly encode booleans as
+            // 0/1 numbers. Normalize those legacy values once so every
+            // runtime consumer sees the same JSON boolean representation.
+            for key in [
+                "parse_webview",
+                "home_rec_style",
+                "live_channel_reverse",
+                "live_cross_group",
+                "live_show_net_speed",
+                "live_show_time",
+                "downmix",
+                "show_preview",
+                "fast_search",
+                "multi_line",
+                "audio_passthrough",
+                "DEFAULT_LOAD_LIVE",
+                "debug",
+            ] {
+                if let Some(value) = settings.get_mut(key) {
+                    if let Some(number) = value.as_u64() {
+                        *value = Value::Bool(number != 0);
+                    }
+                }
             }
             Ok(())
         })
@@ -875,6 +899,21 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn ensure_defaults_normalizes_numeric_boolean_exports() {
+        let directory = directory();
+        let state = UserStateStore::open(&directory).unwrap();
+        state
+            .set_setting("home_rec_style", Value::from(1))
+            .unwrap();
+        state
+            .set_setting("parse_webview", Value::from(0))
+            .unwrap();
+        state.ensure_defaults().unwrap();
+        assert_eq!(state.setting("home_rec_style").unwrap(), Some(Value::Bool(true)));
+        assert_eq!(state.setting("parse_webview").unwrap(), Some(Value::Bool(false)));
     }
     fn record(source: &str, id: &str, position: u64) -> LibraryRecord {
         LibraryRecord {
