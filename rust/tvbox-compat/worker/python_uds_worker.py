@@ -289,6 +289,40 @@ def _post(url, data=None, json=None, **kwargs):
     return _http("POST", url, data=data, json=json, **kwargs)
 
 
+class Session:
+    """Bounded requests.Session compatibility for sources that reuse headers.
+
+    Connections remain owned by the Rust host.  The session only carries the
+    requests level defaults that are commonly used by Spider implementations.
+    """
+    def __init__(self):
+        self.headers = {}
+        self.cookies = {}
+
+    def request(self, method, url, **kwargs):
+        headers = dict(self.headers)
+        headers.update(kwargs.pop("headers", {}) or {})
+        cookies = dict(self.cookies)
+        cookies.update(kwargs.pop("cookies", {}) or {})
+        return _http(method, url, headers=headers, cookies=cookies, **kwargs)
+
+    def get(self, url, **kwargs):
+        return self.request("GET", url, **kwargs)
+
+    def post(self, url, data=None, json=None, **kwargs):
+        return self.request("POST", url, data=data, json=json, **kwargs)
+
+    def close(self):
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+        return False
+
+
 class DomNode:
     def __init__(self, content):
         if type(content) is not str:
@@ -502,7 +536,7 @@ def _install_sdk():
         def getPort(self):
             raise UnsupportedSdk("localProxy TCP port is unsupported; use Rust host cache/proxy")
     base.localProxy = module("base.localProxy", Proxy=Proxy)
-    module("requests", get=_get, post=_post, request=_http, Response=Response)
+    module("requests", get=_get, post=_post, request=_http, Session=Session, Response=Response)
     lxml = module("lxml")
     lxml.__path__ = []
     lxml.etree = module("lxml.etree", HTML=DomNode)
