@@ -44,8 +44,17 @@ impl ByteRate {
     }
 
     pub fn sample(&mut self, bytes: u64, elapsed_ms: u64) -> u64 {
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.window_ms = self.window_ms.saturating_add(elapsed_ms).min(60_000);
+        // Keep the accumulator bounded to the most recent minute. The old
+        // implementation clamped only `window_ms`, so a long lived stream
+        // kept adding bytes while dividing by 60 seconds and eventually
+        // reported an ever increasing rate.
+        if self.window_ms.saturating_add(elapsed_ms) > 60_000 {
+            self.bytes = bytes;
+            self.window_ms = elapsed_ms.min(60_000);
+        } else {
+            self.bytes = self.bytes.saturating_add(bytes);
+            self.window_ms = self.window_ms.saturating_add(elapsed_ms);
+        }
         if self.window_ms == 0 {
             0
         } else {
@@ -594,6 +603,9 @@ mod epg_tests {
     #[test]
     fn byte_rate_and_timeshift_are_bounded() {
         let mut rate = ByteRate::new();
+        assert_eq!(rate.sample(1000, 1000), 1000);
+        // Samples older than one minute must not keep inflating the rate.
+        assert_eq!(rate.sample(60_000, 60_000), 1000);
         assert_eq!(rate.sample(1000, 1000), 1000);
         assert_eq!(ByteRate::format(1500), "1.5 KB/s");
         let shifted = with_timeshift("https://example.test/live?token=x", -30).unwrap();
