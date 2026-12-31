@@ -19,6 +19,7 @@ url = "=2.4.1"
 encoding_rs = "0.8"
 getrandom = "0.2"
 sha1 = "=0.10.6"
+md4 = "=0.11.0"
 jni = { version = "=0.21.1", default-features = false }
 scraper = { version = "=0.24.0", default-features = false }
 html5ever = "=0.35.0"

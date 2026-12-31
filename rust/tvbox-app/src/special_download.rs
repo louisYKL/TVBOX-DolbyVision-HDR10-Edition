@@ -5,6 +5,7 @@
 //! in Rust without loading Java or a vendor JNI library.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use md4::{Digest as Md4Digest, Md4};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -67,6 +68,8 @@ pub struct Ed2kMeta {
     pub name: String,
     pub size: u64,
     pub hash: [u8; 16],
+    pub sources: Vec<SocketAddr>,
+    pub source_names: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -491,10 +494,8 @@ pub fn resolve_special(
         ));
     }
     if lower.starts_with("ed2k:") {
-        let _ = parse_ed2k(&target)?;
-        return Err(DownloadParseError::Invalid(
-            "ed2k download engine is unavailable",
-        ));
+        let meta = parse_ed2k(&target)?;
+        return download_ed2k(meta, cache_dir, token);
     }
     if lower.ends_with(".torrent") || lower.contains(".torrent?") {
         let request = Request::builder(&target)
@@ -928,6 +929,381 @@ fn download_torrent(
     })
 }
 
+const ED2K_PART_SIZE: u64 = 9_728_000;
+const ED2K_BLOCK_SIZE: u64 = 184_320;
+const ED2K_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+fn ed2k_packet(protocol: u8, opcode: u8, payload: &[u8]) -> Result<Vec<u8>, DownloadParseError> {
+    let length = payload
+        .len()
+        .checked_add(1)
+        .ok_or(DownloadParseError::Oversized)?;
+    let length = u32::try_from(length).map_err(|_| DownloadParseError::Oversized)?;
+    let mut packet = Vec::with_capacity(payload.len() + 6);
+    packet.push(protocol);
+    packet.extend_from_slice(&length.to_le_bytes());
+    packet.push(opcode);
+    packet.extend_from_slice(payload);
+    Ok(packet)
+}
+
+fn read_ed2k_frame(stream: &mut TcpStream) -> Result<(u8, u8, Vec<u8>), DownloadParseError> {
+    let mut header = [0u8; 5];
+    stream
+        .read_exact(&mut header)
+        .map_err(|_| DownloadParseError::Invalid("ed2k peer frame header failed"))?;
+    let length = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
+    if !(1..=ED2K_MAX_FRAME_BYTES).contains(&length) {
+        return Err(DownloadParseError::Invalid("ed2k peer frame is oversized"));
+    }
+    let mut body = vec![0u8; length];
+    stream
+        .read_exact(&mut body)
+        .map_err(|_| DownloadParseError::Invalid("ed2k peer frame body failed"))?;
+    Ok((header[0], body[0], body[1..].to_vec()))
+}
+
+fn ed2k_hello(stream: &mut TcpStream, file_hash: [u8; 16]) -> Result<(), DownloadParseError> {
+    let mut user_hash = [0u8; 16];
+    getrandom::getrandom(&mut user_hash)
+        .map_err(|_| DownloadParseError::Invalid("ed2k identity unavailable"))?;
+    let mut payload = Vec::with_capacity(40);
+    payload.push(16); // eD2K protocol version
+    payload.extend_from_slice(&user_hash);
+    payload.extend_from_slice(&0x0100_007fu32.to_le_bytes()); // loopback client id
+    payload.extend_from_slice(&4662u16.to_le_bytes());
+    payload.extend_from_slice(&0u32.to_le_bytes()); // no optional hello tags
+    payload.extend_from_slice(&0u32.to_le_bytes()); // server address
+    payload.extend_from_slice(&0u16.to_le_bytes());
+    stream
+        .write_all(&ed2k_packet(0xe3, 0x01, &payload)?)
+        .map_err(|_| DownloadParseError::Invalid("ed2k hello failed"))?;
+    for _ in 0..8 {
+        let (protocol, opcode, body) = read_ed2k_frame(stream)?;
+        if protocol != 0xe3 && protocol != 0xc5 && protocol != 0xd4 {
+            continue;
+        }
+        match opcode {
+            0x4c => return Ok(()),               // OP_HELLOANSWER
+            0x4d if body.len() >= 4 => continue, // OP_CHANGECLIENTID
+            0x01 => continue,                    // some peers send their hello first
+            _ => {}
+        }
+    }
+    let _ = file_hash;
+    Err(DownloadParseError::Invalid("ed2k hello answer unavailable"))
+}
+
+fn merge_ed2k_interval(intervals: &mut Vec<(u64, u64)>, start: u64, end: u64) -> u64 {
+    if end <= start {
+        return intervals.iter().map(|(left, right)| right - left).sum();
+    }
+    intervals.push((start, end));
+    intervals.sort_unstable_by_key(|(left, _)| *left);
+    let mut merged = Vec::with_capacity(intervals.len());
+    for (left, right) in intervals.drain(..) {
+        if let Some((_, previous_right)) = merged.last_mut() {
+            if left <= *previous_right {
+                *previous_right = (*previous_right).max(right);
+                continue;
+            }
+        }
+        merged.push((left, right));
+    }
+    let covered = merged.iter().map(|(left, right)| right - left).sum();
+    *intervals = merged;
+    covered
+}
+
+fn request_ed2k_range(
+    stream: &mut TcpStream,
+    hash: [u8; 16],
+    start: u64,
+    end: u64,
+    output: &mut std::fs::File,
+    token: &CancellationToken,
+) -> Result<(), DownloadParseError> {
+    if end <= start || end - start > ED2K_BLOCK_SIZE || end > u64::from(u32::MAX) {
+        return Err(DownloadParseError::Invalid("ed2k range is out of bounds"));
+    }
+    let mut payload = Vec::with_capacity(40);
+    payload.extend_from_slice(&hash);
+    payload.extend_from_slice(&(start as u32).to_le_bytes());
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(&(end as u32).to_le_bytes());
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    stream
+        .write_all(&ed2k_packet(0xe3, 0x47, &payload)?)
+        .map_err(|_| DownloadParseError::Invalid("ed2k part request failed"))?;
+
+    let expected = (end - start) as usize;
+    let mut data = vec![0u8; expected];
+    let mut intervals = Vec::new();
+    while merge_ed2k_interval(&mut intervals, 0, 0) < end - start {
+        token
+            .check()
+            .map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
+        let (protocol, opcode, body) = read_ed2k_frame(stream)?;
+        if protocol != 0xe3 && protocol != 0xc5 && protocol != 0xd4 {
+            continue;
+        }
+        if opcode == 0x48 {
+            return Err(DownloadParseError::Invalid("ed2k peer has no file"));
+        }
+        if opcode != 0x46 && opcode != 0xa2 {
+            continue;
+        }
+        let header = if opcode == 0xa2 { 32 } else { 24 };
+        if body.len() < header || body[..16] != hash {
+            continue;
+        }
+        let (part_start, part_end) = if opcode == 0xa2 {
+            (
+                u64::from_le_bytes(body[16..24].try_into().unwrap()),
+                u64::from_le_bytes(body[24..32].try_into().unwrap()),
+            )
+        } else {
+            (
+                u64::from(u32::from_le_bytes(body[16..20].try_into().unwrap())),
+                u64::from(u32::from_le_bytes(body[20..24].try_into().unwrap())),
+            )
+        };
+        if part_end <= part_start || part_start >= end || part_end <= start {
+            continue;
+        }
+        let bytes = &body[header..];
+        if bytes.len() as u64 != part_end - part_start {
+            continue;
+        }
+        let copy_start = part_start.max(start);
+        let copy_end = part_end.min(end);
+        let source_offset = (copy_start - part_start) as usize;
+        let destination_offset = (copy_start - start) as usize;
+        let copy_len = (copy_end - copy_start) as usize;
+        data[destination_offset..destination_offset + copy_len]
+            .copy_from_slice(&bytes[source_offset..source_offset + copy_len]);
+        let covered = merge_ed2k_interval(&mut intervals, copy_start - start, copy_end - start);
+        if covered >= end - start {
+            use std::io::{Seek, SeekFrom};
+            output
+                .seek(SeekFrom::Start(start))
+                .and_then(|_| output.write_all(&data))
+                .map_err(|_| DownloadParseError::Invalid("ed2k cache write failed"))?;
+            return Ok(());
+        }
+    }
+    Err(DownloadParseError::Invalid("ed2k part incomplete"))
+}
+
+fn start_ed2k_file(stream: &mut TcpStream, hash: [u8; 16]) -> Result<(), DownloadParseError> {
+    stream
+        .write_all(&ed2k_packet(0xe3, 0x58, &hash)?)
+        .map_err(|_| DownloadParseError::Invalid("ed2k filename request failed"))?;
+    let mut filename_accepted = false;
+    for _ in 0..8 {
+        let (protocol, opcode, body) = read_ed2k_frame(stream)?;
+        if protocol != 0xe3 && protocol != 0xc5 && protocol != 0xd4 {
+            continue;
+        }
+        match opcode {
+            0x59 if body.len() >= 16 && body[..16] == hash => {
+                filename_accepted = true;
+                break;
+            }
+            0x48 => return Err(DownloadParseError::Invalid("ed2k peer has no file")),
+            0x4c => continue,
+            _ => continue,
+        }
+    }
+    if !filename_accepted {
+        return Err(DownloadParseError::Invalid(
+            "ed2k filename request rejected",
+        ));
+    }
+    stream
+        .write_all(&ed2k_packet(0xe3, 0x54, &hash)?)
+        .map_err(|_| DownloadParseError::Invalid("ed2k upload request failed"))?;
+    for _ in 0..8 {
+        let (protocol, opcode, body) = read_ed2k_frame(stream)?;
+        if protocol != 0xe3 && protocol != 0xc5 && protocol != 0xd4 {
+            continue;
+        }
+        match opcode {
+            0x55 => return Ok(()), // OP_ACCEPTUPLOADREQ
+            0x46 | 0xa2 if body.len() >= 16 && body[..16] == hash => return Ok(()),
+            0x48 => return Err(DownloadParseError::Invalid("ed2k peer has no file")),
+            _ => continue,
+        }
+    }
+    Err(DownloadParseError::Invalid("ed2k upload request rejected"))
+}
+
+fn download_ed2k_from_peer(
+    source: SocketAddr,
+    meta: &Ed2kMeta,
+    temporary: &Path,
+    token: &CancellationToken,
+) -> Result<(), DownloadParseError> {
+    let mut stream = TcpStream::connect_timeout(&source, std::time::Duration::from_secs(8))
+        .map_err(|_| DownloadParseError::Invalid("ed2k peer connection failed"))?;
+    let timeout = std::time::Duration::from_secs(8);
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream.set_write_timeout(Some(timeout)).ok();
+    ed2k_hello(&mut stream, meta.hash)?;
+    start_ed2k_file(&mut stream, meta.hash)?;
+    let mut output = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(temporary)
+        .map_err(|_| DownloadParseError::Invalid("ed2k cache write failed"))?;
+    output
+        .set_len(meta.size)
+        .map_err(|_| DownloadParseError::Invalid("ed2k cache resize failed"))?;
+    let mut offset = 0u64;
+    while offset < meta.size {
+        token
+            .check()
+            .map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
+        let end = (offset + ED2K_BLOCK_SIZE).min(meta.size);
+        request_ed2k_range(&mut stream, meta.hash, offset, end, &mut output, token)?;
+        offset = end;
+    }
+    output
+        .sync_all()
+        .map_err(|_| DownloadParseError::Invalid("ed2k cache flush failed"))?;
+    Ok(())
+}
+
+fn ed2k_file_hash(
+    path: &Path,
+    size: u64,
+    token: &CancellationToken,
+) -> Result<[u8; 16], DownloadParseError> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|_| DownloadParseError::Invalid("ed2k cache read failed"))?;
+    let mut remaining = size;
+    let mut part_hashes = Vec::new();
+    while remaining > 0 || part_hashes.is_empty() {
+        let part_len = remaining.min(ED2K_PART_SIZE);
+        let mut hasher = Md4::new();
+        let mut left = part_len;
+        let mut buffer = vec![0u8; 64 * 1024];
+        while left > 0 {
+            token
+                .check()
+                .map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
+            let read_len = (left as usize).min(buffer.len());
+            let read = file
+                .read(&mut buffer[..read_len])
+                .map_err(|_| DownloadParseError::Invalid("ed2k cache read failed"))?;
+            if read == 0 {
+                return Err(DownloadParseError::Invalid("ed2k cache is truncated"));
+            }
+            hasher.update(&buffer[..read]);
+            left -= read as u64;
+        }
+        part_hashes.push(hasher.finalize().into());
+        remaining -= part_len;
+    }
+    if part_hashes.len() == 1 {
+        return Ok(part_hashes[0]);
+    }
+    let mut hasher = Md4::new();
+    for hash in part_hashes {
+        hasher.update(hash);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn download_ed2k(
+    meta: Ed2kMeta,
+    cache_dir: &Path,
+    token: CancellationToken,
+) -> Result<SpecialResolution, DownloadParseError> {
+    if meta.sources.is_empty() && meta.source_names.is_empty() {
+        return Err(DownloadParseError::Invalid(
+            "ed2k link has no direct peer source",
+        ));
+    }
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|_| DownloadParseError::Invalid("cache unavailable"))?;
+    let safe_name = meta
+        .name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || ".-_".contains(character) {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let path = cache_dir.join(if safe_name.is_empty() {
+        "ed2k-download.bin"
+    } else {
+        &safe_name
+    });
+    if path.exists()
+        && std::fs::metadata(&path)
+            .map(|metadata| metadata.len() == meta.size)
+            .unwrap_or(false)
+        && ed2k_file_hash(&path, meta.size, &token)
+            .map(|hash| hash == meta.hash)
+            .unwrap_or(false)
+    {
+        return Ok(SpecialResolution {
+            local_path: path,
+            label: meta.name,
+        });
+    }
+    let temporary = path.with_extension("ed2k.part");
+    let mut last_error = None;
+    let mut sources = meta.sources.clone();
+    for source in meta.source_names.iter().take(64) {
+        if let Ok(addresses) = source.to_socket_addrs() {
+            for address in addresses {
+                if !sources.contains(&address) {
+                    sources.push(address);
+                }
+                if sources.len() >= 64 {
+                    break;
+                }
+            }
+        }
+        if sources.len() >= 64 {
+            break;
+        }
+    }
+    for source in sources.into_iter().take(16) {
+        token
+            .check()
+            .map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
+        let _ = std::fs::remove_file(&temporary);
+        match download_ed2k_from_peer(source, &meta, &temporary, &token).and_then(|_| {
+            let actual = ed2k_file_hash(&temporary, meta.size, &token)?;
+            if actual != meta.hash {
+                return Err(DownloadParseError::Invalid("ed2k file hash mismatch"));
+            }
+            Ok(())
+        }) {
+            Ok(()) => {
+                std::fs::rename(&temporary, &path)
+                    .map_err(|_| DownloadParseError::Invalid("ed2k cache commit failed"))?;
+                return Ok(SpecialResolution {
+                    local_path: path,
+                    label: meta.name,
+                });
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or(DownloadParseError::Invalid("ed2k peer unavailable")))
+}
+
 fn download_piece_from_peer(
     peer: SocketAddr,
     info_hash: [u8; 20],
@@ -1127,7 +1503,7 @@ pub fn parse_ed2k(value: &str) -> Result<Ed2kMeta, DownloadParseError> {
         return Err(DownloadParseError::Invalid("not an ed2k file URL"));
     }
     let fields: Vec<_> = value.split('|').collect();
-    if fields.len() < 6 || fields[0] != "ed2k://" || fields[1] != "file" || fields[5] != "/" {
+    if fields.len() < 6 || fields[0] != "ed2k://" || fields[1] != "file" {
         return Err(DownloadParseError::Invalid("malformed ed2k file URL"));
     }
     let name = percent_decode(fields[2])?;
@@ -1136,7 +1512,54 @@ pub fn parse_ed2k(value: &str) -> Result<Ed2kMeta, DownloadParseError> {
     }
     let size = fields[3].parse().map_err(|_| DownloadParseError::Number)?;
     let hash = decode_hex::<16>(fields[4])?;
-    Ok(Ed2kMeta { name, size, hash })
+    let mut sources = Vec::new();
+    let mut terminated = false;
+    for field in fields.iter().skip(5) {
+        if *field == "/" {
+            terminated = true;
+            break;
+        }
+        if let Some(list) = field.strip_prefix("sources,") {
+            for source in list.split(',').take(64) {
+                if let Ok(address) = source.parse::<SocketAddr>() {
+                    if address.port() != 0 && !sources.contains(&address) {
+                        sources.push(address);
+                    }
+                }
+            }
+        } else if let Some(server) = field.strip_prefix("s=") {
+            if let Ok(address) = server.parse::<SocketAddr>() {
+                if address.port() != 0 && !sources.contains(&address) {
+                    sources.push(address);
+                }
+            }
+        }
+    }
+    if !terminated {
+        return Err(DownloadParseError::Invalid("malformed ed2k file URL"));
+    }
+    Ok(Ed2kMeta {
+        name,
+        size,
+        hash,
+        sources,
+        source_names: fields
+            .iter()
+            .skip(5)
+            .take_while(|field| **field != "/")
+            .filter_map(|field| field.strip_prefix("sources,"))
+            .flat_map(|list| list.split(',').take(64))
+            .filter(|source| source.parse::<SocketAddr>().is_err())
+            .map(|source| {
+                if source.contains(':') {
+                    source.to_owned()
+                } else {
+                    format!("{source}:4662")
+                }
+            })
+            .take(64)
+            .collect(),
+    })
 }
 
 pub fn parse_torrent(input: &[u8]) -> Result<TorrentMeta, DownloadParseError> {
@@ -1536,11 +1959,19 @@ mod tests {
     #[test]
     fn parses_ed2k_file_link() {
         let parsed =
-            parse_ed2k("ed2k://|file|movie%20one.mkv|42|000102030405060708090a0b0c0d0e0f|/")
+            parse_ed2k("ed2k://|file|movie%20one.mkv|42|000102030405060708090a0b0c0d0e0f|sources,127.0.0.1:4662,peer.example|s=192.0.2.1:4662|/")
                 .unwrap();
         assert_eq!(parsed.name, "movie one.mkv");
         assert_eq!(parsed.size, 42);
         assert_eq!(parsed.hash[15], 15);
+        assert_eq!(
+            parsed.sources,
+            vec![
+                "127.0.0.1:4662".parse().unwrap(),
+                "192.0.2.1:4662".parse().unwrap()
+            ]
+        );
+        assert_eq!(parsed.source_names, vec!["peer.example:4662"]);
     }
 
     #[test]
