@@ -1924,6 +1924,26 @@ mod tests {
         assert!(JarReference::parse("a\n").is_err());
     }
     #[test]
+    fn verifier_errors_are_redacted_and_dex_paths_are_digest_scoped() {
+        assert_eq!(
+            sanitize_java_error("java.lang.VerifyError: /data/user/0/app/rust-dex-cache/a.dex"),
+            "JAR 字节码校验失败"
+        );
+        assert_eq!(
+            sanitize_java_error("NoClassDefFoundError: /private/module.jar"),
+            "JAR 依赖类缺失"
+        );
+        let root = std::env::temp_dir().join(format!(
+            "tvbox-jar-optimized-{}",
+            STAGING_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let a = artifact_optimized_directory(&root, "0123456789abcdef0123456789abcdef").unwrap();
+        let b = artifact_optimized_directory(&root, "fedcba9876543210fedcba9876543210").unwrap();
+        assert_ne!(a, b);
+        assert!(a.ends_with("0123456789abcdef0123456789abcdef"));
+        let _ = fs::remove_dir_all(root);
+    }
+    #[test]
     fn category_values_do_not_destroy_nested_json() {
         assert_eq!(
             ext_value(&serde_json::json!({"x":[1,true]})).unwrap(),
