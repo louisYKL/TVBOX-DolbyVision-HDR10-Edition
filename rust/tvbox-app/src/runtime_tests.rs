@@ -223,6 +223,48 @@ fn legacy_config_envelopes_are_unwrapped_before_subscription_parse() {
 }
 
 #[test]
+fn navigation_subscription_page_follows_clipboard_config_url() {
+    let server = LocalServer::bind("127.0.0.1:0", 1, 4, |request: &LocalRequest| {
+        if request.path == "/nav" {
+            LocalResponse::ok_text(br#"<div data-clipboard-text="/config.json"></div>"#.to_vec())
+        } else {
+            LocalResponse::ok_json(
+                br#"{"sites":[{"key":"fixture-source","name":"fixture","type":1,"api":"https://example.test/api"}]}"#
+                    .to_vec(),
+            )
+        }
+    })
+    .unwrap();
+    let port = server.local_addr().port();
+    let directory = TestDirectory::new();
+    let mut backend = directory.backend();
+    let url = format!("http://127.0.0.1:{port}/nav");
+    let candidate = format!("http://127.0.0.1:{port}/config.json");
+    let html = format!(r#"<div data-clipboard-text="{candidate}"></div>"#);
+    // Keep the fixture's URL dynamic while exercising the same attribute used
+    // by the public navigation page.
+    assert_eq!(
+        navigation_candidates(html.as_bytes(), &url),
+        vec![candidate.clone()]
+    );
+    let event = backend
+        .run(
+            102,
+            Command::Subscription { url: url.clone() },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(matches!(
+        event,
+        Event::Items {
+            generation: 102,
+            ..
+        }
+    ));
+    assert_eq!(backend.configuration.read().unwrap().unwrap()["url"], url);
+}
+
+#[test]
 fn startup_fetches_builtin_subscription_when_runtime_state_is_empty() {
     let server = LocalServer::bind("127.0.0.1:0", 1, 4, |_request: &LocalRequest| {
         LocalResponse::ok_json(

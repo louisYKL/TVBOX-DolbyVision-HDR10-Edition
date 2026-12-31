@@ -152,6 +152,106 @@ fn legacy_config_content(
     }
     Ok(content)
 }
+
+/// Navigation pages used by several public TVBox addresses keep the actual
+/// configuration URLs in `data-clipboard-text` attributes. Extract only those
+/// bounded attributes and validate every candidate as an HTTP(S) URL. Generic
+/// links, scripts and inline text are intentionally ignored.
+fn navigation_candidates(input: &[u8], base_url: &str) -> Vec<String> {
+    const MAX_CANDIDATES: usize = 8;
+    let Ok(document) = std::str::from_utf8(input) else {
+        return Vec::new();
+    };
+    if document.len() > MAX_WRAPPED_CONFIG_BYTES {
+        return Vec::new();
+    }
+    let base = url::Url::parse(base_url).ok();
+    let mut candidates = Vec::new();
+    for (prefix, quote) in [
+        ("data-clipboard-text=\"", '"'),
+        ("data-clipboard-text='", '\''),
+    ] {
+        for (index, _) in document.match_indices(prefix) {
+            let rest = &document[index + prefix.len()..];
+            let Some(end) = rest.find(quote) else {
+                continue;
+            };
+            let raw = &rest[..end];
+            let value = raw
+                .replace("&amp;", "&")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">");
+            let value = value.trim();
+            let resolved = url::Url::parse(value)
+                .ok()
+                .or_else(|| base.as_ref().and_then(|base| base.join(value).ok()));
+            let Some(resolved) = resolved else {
+                continue;
+            };
+            if !matches!(resolved.scheme(), "http" | "https") {
+                continue;
+            }
+            let candidate = resolved.to_string();
+            let Ok(candidate) = tvbox_network::ValidatedUrl::new(&candidate) else {
+                continue;
+            };
+            let candidate = candidate.as_str().to_owned();
+            if candidate == base_url || candidates.iter().any(|item| item == &candidate) {
+                continue;
+            }
+            candidates.push(candidate);
+            if candidates.len() == MAX_CANDIDATES {
+                return candidates;
+            }
+        }
+    }
+    candidates
+}
+
+fn fetch_subscription(
+    url: &str,
+    http: &ReqwestTransport,
+    token: &CancellationToken,
+) -> Result<(String, Subscription), String> {
+    const MAX_ATTEMPTS: usize = 9;
+    let mut attempts = vec![url.to_owned()];
+    let mut index = 0;
+    let mut last_error = "订阅无效".to_owned();
+    while index < attempts.len() && index < MAX_ATTEMPTS {
+        if token.is_cancelled() {
+            return Err("请求已取消".into());
+        }
+        let candidate = attempts[index].clone();
+        index += 1;
+        let (request_url, config_key) = legacy_config_url(&candidate)?;
+        let request = Request::builder(&request_url)
+            .map_err(|error| error.to_string())?
+            .max_response_body_bytes(tvbox_config::MAX_DOCUMENT)
+            .cancellation_token(network_token(token))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = NetworkClient::new(http.clone())
+            .execute(request)
+            .map_err(|error| error.to_string())?;
+        if !(200..=299).contains(&response.status()) {
+            last_error = format!("订阅返回 HTTP {}", response.status());
+            continue;
+        }
+        let body = legacy_config_content(response.body(), config_key.as_deref(), token)?;
+        match Subscription::parse(&request_url, &body) {
+            Ok(subscription) => return Ok((request_url, subscription)),
+            Err(error) => {
+                last_error = format!("订阅无效: {error:?}");
+                if index == 1 && config_key.is_none() {
+                    attempts.extend(navigation_candidates(&body, &request_url));
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
 #[derive(Clone)]
 pub enum Command {
     Startup,
@@ -3287,22 +3387,7 @@ impl Backend {
                     });
                 }
                 self.remember_history("api_history", &url, 30)?;
-                let (request_url, config_key) = legacy_config_url(&url)?;
-                let request = Request::builder(&request_url)
-                    .map_err(|error| error.to_string())?
-                    .max_response_body_bytes(tvbox_config::MAX_DOCUMENT)
-                    .cancellation_token(network_token(token))
-                    .build()
-                    .map_err(|error| error.to_string())?;
-                let response = NetworkClient::new(self.http.clone())
-                    .execute(request)
-                    .map_err(|error| error.to_string())?;
-                if !(200..=299).contains(&response.status()) {
-                    return Err(format!("订阅返回 HTTP {}", response.status()));
-                }
-                let body = legacy_config_content(response.body(), config_key.as_deref(), token)?;
-                let subscription = Subscription::parse(&request_url, &body)
-                    .map_err(|error| format!("订阅无效: {error:?}"))?;
+                let (_, subscription) = fetch_subscription(&url, &self.http, token)?;
                 if token.is_cancelled() {
                     return Err("请求已取消".into());
                 }
