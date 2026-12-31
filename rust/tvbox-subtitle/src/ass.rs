@@ -1294,6 +1294,11 @@ fn parse_vector_path(value: &str) -> Result<VectorPath, AssError> {
                         current.push(first);
                     }
                 }
+                if current.len() >= 2 {
+                    total_points = total_points.saturating_add(current.len());
+                    polygons.push(std::mem::take(&mut current));
+                }
+                command = None;
                 continue;
             }
             continue;
