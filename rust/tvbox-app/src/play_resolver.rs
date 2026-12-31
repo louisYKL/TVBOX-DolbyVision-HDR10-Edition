@@ -14,6 +14,7 @@ pub const MAX_SPECIAL_PLAYBACK_URL_BYTES: usize = 8 * 1024 * 1024;
 pub enum PlaybackScheme {
     Http,
     Https,
+    File,
     Ftp,
     Data,
     Rtsp,
@@ -36,6 +37,7 @@ impl fmt::Display for PlaybackScheme {
         f.write_str(match self {
             Self::Http => "http",
             Self::Https => "https",
+            Self::File => "file",
             Self::Ftp => "ftp",
             Self::Data => "data",
             Self::Rtsp => "rtsp",
@@ -63,6 +65,9 @@ pub fn classify_playback_url(value: &str) -> PlaybackScheme {
     if lower.starts_with("data:") {
         return PlaybackScheme::Data;
     }
+    if lower.ends_with(".torrent") || lower.contains(".torrent?") {
+        return PlaybackScheme::Torrent;
+    }
     let scheme = lower
         .split_once("://")
         .or_else(|| lower.split_once(':'))
@@ -71,6 +76,7 @@ pub fn classify_playback_url(value: &str) -> PlaybackScheme {
     match scheme {
         "http" => PlaybackScheme::Http,
         "https" => PlaybackScheme::Https,
+        "file" => PlaybackScheme::File,
         "ftp" => PlaybackScheme::Ftp,
         "rtsp" => PlaybackScheme::Rtsp,
         "rtsps" => PlaybackScheme::Rtsps,
@@ -83,7 +89,6 @@ pub fn classify_playback_url(value: &str) -> PlaybackScheme {
         "magnet" => PlaybackScheme::Magnet,
         "thunder" | "thunderx" => PlaybackScheme::Thunder,
         "ed2k" => PlaybackScheme::Ed2k,
-        _ if lower.ends_with(".torrent") || lower.contains(".torrent?") => PlaybackScheme::Torrent,
         _ => PlaybackScheme::Unsupported,
     }
 }
@@ -101,6 +106,15 @@ pub fn validate_special_playback_url(value: &str) -> Result<PlaybackScheme, &'st
         | PlaybackScheme::Udp
         | PlaybackScheme::Tcp
         | PlaybackScheme::Rtp => Ok(scheme),
+        PlaybackScheme::File => {
+            let parsed = url::Url::parse(value).map_err(|_| "invalid file URL")?;
+            if parsed.host_str().is_some_and(|host| !host.is_empty())
+                || parsed.path().is_empty()
+            {
+                return Err("file URL must be a local path");
+            }
+            Ok(scheme)
+        }
         PlaybackScheme::Ftp => {
             let parsed = url::Url::parse(value).map_err(|_| "invalid ftp URL")?;
             let authority = value
@@ -473,7 +487,13 @@ mod tests {
             classify_playback_url("https://media.example/movie.mp4"),
             PlaybackScheme::Https
         );
+        assert_eq!(
+            classify_playback_url("file:///tmp/movie.mkv"),
+            PlaybackScheme::File
+        );
         assert!(validate_special_playback_url("ftp://media.example/movie.mkv").is_ok());
+        assert!(validate_special_playback_url("file:///tmp/movie.mkv").is_ok());
+        assert!(validate_special_playback_url("file://remote/movie.mkv").is_err());
         assert_eq!(
             validate_special_playback_url("magnet:?xt=urn:btih:abc"),
             Err("download scheme requires the Thunder SDK")
