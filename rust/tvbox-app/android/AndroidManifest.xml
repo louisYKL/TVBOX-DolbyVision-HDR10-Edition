@@ -34,7 +34,6 @@
 
         <activity
             android:name="android.app.NativeActivity"
-            android:colorMode="hdr"
             android:configChanges="orientation|keyboardHidden|screenSize|uiMode"
             android:exported="true"
             android:label="@string/app_name"
