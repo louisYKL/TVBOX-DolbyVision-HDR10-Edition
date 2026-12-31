@@ -486,11 +486,9 @@ pub fn resolve_special(
         if !meta.trackers.is_empty() {
             return download_magnet(meta, cache_dir, http, token);
         }
-        return Err(if meta.trackers.is_empty() {
-            DownloadParseError::Invalid("magnet has no usable HTTP/UDP tracker")
-        } else {
-            DownloadParseError::Invalid("magnet metadata download engine is unavailable")
-        });
+        return Err(DownloadParseError::Invalid(
+            "magnet has no usable HTTP/UDP tracker",
+        ));
     }
     if lower.starts_with("ed2k:") {
         let _ = parse_ed2k(&target)?;
