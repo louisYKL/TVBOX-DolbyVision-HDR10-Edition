@@ -19,7 +19,7 @@
 - 当前图片路径：Rust 有界下载和缓存，调用 Android 系统 `BitmapFactory` 解码 JPEG/PNG/WebP，兼容 API 29；不依赖 SDK 中不存在的 FFmpeg 图片解码器。
 - 当前脚本兼容：QuickJS 内置旧版常用 `lib` 模块，Python/Pyramid 通过受限 UDS worker 调用 Rust 网络、DOM、缓存、加密和代理宿主。旧设置别名、海报输入预校验和低内存线程预算已纳入主机回归。
 - 播放页提供 Assrt 字幕搜索、详情文件列表和安全下载。ASS 的淡入淡出、移动、卡拉 OK、模糊、矩形裁剪、常见 `\\t` 变换、vector drawing 和 `\\org` 原点旋转进入有界 GPU 字幕绘制路径。复杂 vector 洞、多数未知覆盖标签仍明确报告兼容状态。
-- FTP 与有界 data URL 通过 FFmpeg direct protocol 播放。Thunder URL 会解码后走有界 HTTP 下载，magnet 支持 BEP9 元数据和 HTTP tracker，单文件与选定文件的 torrent 通过 Rust peer wire 下载并做 SHA-1 校验。ed2k、UDP/IPv6 tracker 和无法取得元数据的多文件任务会返回明确错误。
+- FTP 与有界 data URL 通过 FFmpeg direct protocol 播放。Thunder URL 会解码后走有界 HTTP 下载，magnet 支持 BEP9 元数据和 HTTP/UDP tracker，单文件与选定文件的 torrent 通过 Rust peer wire 下载并做 SHA-1 校验。ed2k 和无法取得元数据或 peer 的任务会返回明确错误。
 - 0.3.20 的主机回归和 ARM32/ARM64 条件编译检查已通过。设备安装与媒体源验证由维护者在获取 APK 后执行。
 
 详见 [PARITY.md](PARITY.md)。本版本的静态源码和双 ABI 检查已完成，设备安装与媒体源验收由维护者在下载后执行。

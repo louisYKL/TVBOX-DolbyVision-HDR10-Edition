@@ -2,11 +2,11 @@
 
 基线：Git `c78a174` 的原应用；目标是完整复现 UI、设计、交互、存储和功能，不是相似入口的替代版。更新于 2026-12-31。
 
-**0.3.20 源码审计：主机与交叉编译通过，发布条件未满足。** 当前 Rust 页面、运行时、存储、播放器和兼容宿主均有入口。ed2k、UDP/IPv6 tracker、复杂 ASS vector 洞，以及设备画面对照、真实媒体源和性能记录仍未完成，因此不能把此提交或其 APK 宣称为与旧版 100% 等价。
+**0.3.20 源码审计：主机与交叉编译通过，发布条件未满足。** 当前 Rust 页面、运行时、存储、播放器和兼容宿主均有入口。ed2k、复杂 ASS vector 洞，以及设备画面对照、真实媒体源和性能记录仍未完成，因此不能把此提交或其 APK 宣称为与旧版 100% 等价。
 
 本轮源码已补充并通过主机回归的项目包括内嵌音频/字幕轨选择与进度保留、受控视频 producer 比例几何、直播时移按钮和有界多档时移窗口、网络速率 HUD、DoH A/AAAA 解析缓存、订阅壁纸的有界下载与 GPU 背景合成、MX/Reex/Just Player Intent 入口、增量内嵌字幕轨追加、立体声下混设置消费者、以及历史/收藏长按删除。ARM32/ARM64 只完成 Rust 条件编译检查，仍不代表 Android 链接、安装或设备行为验收。
 
-Thunder URL、BEP9 magnet 元数据、HTTP tracker、单文件 torrent 和多文件 torrent 的选定媒体文件已经进入 Rust 下载路径，并执行 peer wire 分块请求和 SHA-1 校验。ed2k、UDP/IPv6 tracker、复杂失败恢复和复杂 ASS vector 洞仍未完成，代码对这些输入返回显式错误或兼容状态，不伪造成功。
+Thunder URL、BEP9 magnet 元数据、HTTP/UDP tracker、IPv4/IPv6 peer、单文件 torrent 和多文件 torrent 的选定媒体文件已经进入 Rust 下载路径，并执行 peer wire 分块请求和 SHA-1 校验。ed2k、复杂失败恢复和复杂 ASS vector 洞仍未完成，代码对这些输入返回显式错误或兼容状态，不伪造成功。
 
 ## 视觉与输入
 

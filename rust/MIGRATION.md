@@ -4,7 +4,7 @@
 
 ## 结论
 
-**0.3.20 Rust 重构候选源码已完成主机审计。** 旧版对照来自 Git `c78a174`，当前代码覆盖 Rust 页面、运行时、播放、直播、存储迁移和兼容宿主。ed2k、UDP/IPv6 tracker、部分 peer/metadata 失败路径和复杂 ASS vector 洞仍有明确兼容边界，未达到“所有旧版功能均已完成”的发布条件。详细清单见 [PARITY.md](../PARITY.md)。
+**0.3.20 Rust 重构候选源码已完成主机审计。** 旧版对照来自 Git `c78a174`，当前代码覆盖 Rust 页面、运行时、播放、直播、存储迁移和兼容宿主。ed2k、部分 peer/metadata 失败路径和复杂 ASS vector 洞仍有明确兼容边界，未达到“所有旧版功能均已完成”的发布条件。详细清单见 [PARITY.md](../PARITY.md)。
 
 此前“完成 100% Rust 重构”和“所有性能优化完成”的声明已在本地文档中撤回。删除旧应用代码不是移植功能；`hasCode=false`、0 DEX、编译和签名通过不是功能验收。
 
@@ -50,7 +50,7 @@
 
 当前仍未关闭的源码缺口如下：
 
-- Thunder URL、BEP9 magnet 元数据、HTTP tracker、单文件 torrent 和多文件 torrent 的选定媒体文件已进入纯 Rust 下载路径，执行 peer wire 分块请求和 SHA-1 校验。ed2k、UDP/IPv6 tracker、复杂失败恢复和部分 peer 行为仍未实现。
+- Thunder URL、BEP9 magnet 元数据、HTTP/UDP tracker、IPv4/IPv6 peer、单文件 torrent 和多文件 torrent 的选定媒体文件已进入纯 Rust 下载路径，执行 peer wire 分块请求和 SHA-1 校验。ed2k、复杂失败恢复和部分 peer 行为仍未实现。
 - ASS 常见 vector drawing、`\\t` 样式变换和 `\\org`/frx/fry/frz GPU 变换已进入绘制管线，复杂 vector 洞规则与未知覆盖标签仍有边界。
 - 设备安装、真实媒体、GLSL 驱动、视觉和性能验收尚未执行。
 

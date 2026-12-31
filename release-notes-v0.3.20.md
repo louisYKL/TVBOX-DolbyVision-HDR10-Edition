@@ -21,5 +21,5 @@
 
 - 本版本没有启动模拟器或真机。主机 workspace 测试、Rust ARM32/ARM64 条件编译、APK/ELF/签名和资源静态检查分别记录在构建日志中。
 - FTP 与有界 data URL 由 FFmpeg direct protocol 处理。
-- Thunder URL 已解码并通过有界 HTTP 下载。magnet 已支持 BEP9 `ut_metadata` 元数据分片和 HTTP tracker，torrent 已支持 HTTP tracker、peer wire、分块请求和 SHA-1 校验，单文件与多文件任务中的选定媒体文件会写入本地缓存。ed2k、UDP/IPv6 tracker 和无法取得元数据或 peer 的任务仍返回明确错误。
+- Thunder URL 已解码并通过有界 HTTP 下载。magnet 已支持 BEP9 `ut_metadata` 元数据分片和 HTTP/UDP tracker，torrent 已支持 HTTP/UDP tracker、IPv4/IPv6 peer wire、分块请求和 SHA-1 校验，单文件与多文件任务中的选定媒体文件会写入本地缓存。ed2k 和无法取得元数据或 peer 的任务仍返回明确错误。
 - ASS 的 motion、fade、clip、blur、karaoke、常见 `\t`、vector drawing 和 `\org`/frx/fry/frz 变换已进入有界 GPU 绘制。复杂 vector 洞和未知覆盖标签仍通过兼容状态报告边界。

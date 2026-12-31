@@ -8,7 +8,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use tvbox_network::{CancellationToken, NetworkClient, RedirectPolicy, Request, ReqwestTransport};
 use url::Url;
@@ -103,8 +103,7 @@ pub fn parse_compact_tracker_peers(body: &[u8]) -> Result<Vec<SocketAddr>, Downl
 }
 
 /// Query one HTTP tracker for compact peers. This is a bounded metadata step
-/// that can feed a future piece scheduler. UDP trackers and the BitTorrent
-/// peer wire protocol are intentionally outside this helper.
+/// used by the Rust piece scheduler. UDP trackers use the sibling query path.
 pub fn query_http_tracker(
     tracker: &str,
     info_hash: [u8; 20],
@@ -154,11 +153,141 @@ pub fn query_http_tracker(
     parse_compact_tracker_peers(response.body())
 }
 
-/// Resolve a special URL only when a safe local artifact already exists.
-/// Network torrent peer and ed2k downloading require a complete protocol
-/// engine and are deliberately reported as unsupported rather than claiming
-/// a download succeeded. Thunder URLs are decoded and ordinary HTTP targets
-/// are fetched with the bounded shared transport.
+fn query_udp_tracker(
+    tracker: &str,
+    info_hash: [u8; 20],
+    peer_id: [u8; 20],
+    token: CancellationToken,
+) -> Result<Vec<SocketAddr>, DownloadParseError> {
+    let url =
+        Url::parse(tracker).map_err(|_| DownloadParseError::Invalid("invalid UDP tracker URL"))?;
+    if url.scheme() != "udp" {
+        return Err(DownloadParseError::Invalid("tracker is not UDP"));
+    }
+    let host = url
+        .host_str()
+        .ok_or(DownloadParseError::Invalid("UDP tracker has no host"))?;
+    let port = url.port().unwrap_or(80);
+    let mut addresses = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| DownloadParseError::Invalid("UDP tracker DNS failed"))?;
+    let address = addresses
+        .next()
+        .ok_or(DownloadParseError::Invalid("UDP tracker has no address"))?;
+    let bind = if address.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let socket = UdpSocket::bind(bind)
+        .map_err(|_| DownloadParseError::Invalid("UDP tracker bind failed"))?;
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(8)))
+        .ok();
+    socket
+        .set_write_timeout(Some(std::time::Duration::from_secs(8)))
+        .ok();
+    let transaction = (std::process::id() as u32)
+        ^ (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.subsec_nanos())
+            .unwrap_or(0));
+    let mut connect = Vec::with_capacity(16);
+    connect.extend_from_slice(&0x41727101980u64.to_be_bytes());
+    connect.extend_from_slice(&0u32.to_be_bytes());
+    connect.extend_from_slice(&transaction.to_be_bytes());
+    socket
+        .send_to(&connect, address)
+        .map_err(|_| DownloadParseError::Invalid("UDP tracker connect failed"))?;
+    let mut response = [0u8; 2048];
+    let (received, _) = socket
+        .recv_from(&mut response)
+        .map_err(|_| DownloadParseError::Invalid("UDP tracker connect timeout"))?;
+    if received < 16
+        || u32::from_be_bytes(response[..4].try_into().unwrap()) != 0
+        || u32::from_be_bytes(response[4..8].try_into().unwrap()) != transaction
+    {
+        return Err(DownloadParseError::Invalid(
+            "invalid UDP tracker connect response",
+        ));
+    }
+    let connection_id = &response[8..16];
+    token
+        .check()
+        .map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
+    let mut announce = Vec::with_capacity(98);
+    announce.extend_from_slice(connection_id);
+    announce.extend_from_slice(&1u32.to_be_bytes());
+    announce.extend_from_slice(&transaction.to_be_bytes());
+    announce.extend_from_slice(&info_hash);
+    announce.extend_from_slice(&peer_id);
+    announce.extend_from_slice(&0u64.to_be_bytes());
+    announce.extend_from_slice(&0xffff_ffff_ffff_ffffu64.to_be_bytes());
+    announce.extend_from_slice(&0u64.to_be_bytes());
+    announce.extend_from_slice(&0u32.to_be_bytes());
+    announce.extend_from_slice(&transaction.to_be_bytes());
+    announce.extend_from_slice(&50i32.to_be_bytes());
+    announce.extend_from_slice(&6881u16.to_be_bytes());
+    socket
+        .send_to(&announce, address)
+        .map_err(|_| DownloadParseError::Invalid("UDP tracker announce failed"))?;
+    let (received, _) = socket
+        .recv_from(&mut response)
+        .map_err(|_| DownloadParseError::Invalid("UDP tracker announce timeout"))?;
+    if received < 20
+        || u32::from_be_bytes(response[..4].try_into().unwrap()) != 1
+        || u32::from_be_bytes(response[4..8].try_into().unwrap()) != transaction
+    {
+        return Err(DownloadParseError::Invalid(
+            "invalid UDP tracker announce response",
+        ));
+    }
+    let peers = &response[20..received];
+    if peers.len() % if address.is_ipv6() { 18 } else { 6 } != 0 {
+        return Err(DownloadParseError::Invalid("invalid UDP tracker peers"));
+    }
+    let mut output = Vec::new();
+    if address.is_ipv6() {
+        for chunk in peers.chunks_exact(18) {
+            let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&chunk[..16]).unwrap());
+            let port = u16::from_be_bytes(<[u8; 2]>::try_from(&chunk[16..]).unwrap());
+            if port != 0 {
+                output.push(SocketAddr::new(IpAddr::V6(ip), port));
+            }
+        }
+    } else {
+        for chunk in peers.chunks_exact(6) {
+            let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+            let port = u16::from_be_bytes([chunk[4], chunk[5]]);
+            if port != 0 {
+                output.push(SocketAddr::new(IpAddr::V4(ip), port));
+            }
+        }
+    }
+    Ok(output)
+}
+
+fn query_tracker(
+    tracker: &str,
+    info_hash: [u8; 20],
+    peer_id: [u8; 20],
+    http: &ReqwestTransport,
+    token: CancellationToken,
+) -> Result<Vec<SocketAddr>, DownloadParseError> {
+    match Url::parse(tracker)
+        .map_err(|_| DownloadParseError::Invalid("invalid tracker URL"))?
+        .scheme()
+    {
+        "http" | "https" => query_http_tracker(tracker, info_hash, peer_id, http, token),
+        "udp" => query_udp_tracker(tracker, info_hash, peer_id, token),
+        _ => Err(DownloadParseError::Invalid("unsupported tracker scheme")),
+    }
+}
+
+/// Resolve a special URL through bounded Rust download paths. Thunder URLs are
+/// decoded, torrent and magnet metadata are verified, and ordinary HTTP/FTP
+/// targets are fetched with the shared transport. ed2k remains explicit when
+/// its server or Kad source cannot be resolved.
 pub fn resolve_special(
     value: &str,
     cache_dir: &Path,
@@ -343,11 +472,7 @@ fn download_magnet(
     peer_id[9..20].copy_from_slice(&std::process::id().to_be_bytes().repeat(3)[..11]);
     let mut peers = Vec::new();
     for tracker in meta.trackers.iter().take(32) {
-        if !tracker.starts_with("http://") && !tracker.starts_with("https://") {
-            continue;
-        }
-        if let Ok(found) = query_http_tracker(tracker, meta.info_hash, peer_id, http, token.clone())
-        {
+        if let Ok(found) = query_tracker(tracker, meta.info_hash, peer_id, http, token.clone()) {
             for peer in found {
                 if peers.len() >= 64 {
                     break;
@@ -571,11 +696,7 @@ fn download_torrent(
         .unwrap_or_default();
     peer_id[13..20].copy_from_slice(&now[9..16]);
     for tracker in meta.announce.iter().take(32) {
-        if !tracker.starts_with("http://") && !tracker.starts_with("https://") {
-            continue;
-        }
-        if let Ok(found) = query_http_tracker(tracker, meta.info_hash, peer_id, http, token.clone())
-        {
+        if let Ok(found) = query_tracker(tracker, meta.info_hash, peer_id, http, token.clone()) {
             for peer in found {
                 if !peers.contains(&peer) {
                     peers.push(peer);
