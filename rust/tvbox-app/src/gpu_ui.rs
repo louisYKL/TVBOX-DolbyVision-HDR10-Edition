@@ -31,8 +31,8 @@
 //! clipping, fade, blur, karaoke, common `\\t` style transforms, bounded
 //! vector paths and `\\org` centered rotation are evaluated in Rust and
 //! submitted through the GPU caption pass. `frx`/`fry` use a bounded 2-axis
-//! perspective approximation. Complex vector holes and unsupported override
-//! tags remain reported through `cue.unsupported`.
+//! perspective approximation. Unsupported override tags remain reported
+//! through `cue.unsupported`.
 //! PGS preserves premultiplied RGBA/source/destination/window placement, with
 //! <=8 MiB borrowed pixels/frame and reusable 256x256 GL/staging tiles (256 KiB
 //! each). Tiles are copied/uploaded again when painting; no full bitmap clone,
@@ -3337,61 +3337,77 @@ mod android {
         fn quad(&self, rect: Rect, color: [f32; 4], textured: bool, uv_w: f32, uv_h: f32) {
             self.raw_quad(rect, color, i32::from(textured), uv_w, uv_h, 0.0);
         }
-        fn triangulate_ass_polygon(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
-            if points.len() < 3 || points.len() > 1024 {
-                return Vec::new();
-            }
-            let area = points
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let q = points[(i + 1) % points.len()];
-                    p[0] * q[1] - q[0] * p[1]
-                })
-                .sum::<f32>();
-            if !area.is_finite() || area.abs() < 1e-5 {
-                return Vec::new();
-            }
-            let ccw = area > 0.0;
-            let mut indices: Vec<usize> = (0..points.len()).collect();
-            let mut result = Vec::with_capacity((points.len() - 2) * 3);
-            let cross = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
-                (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-            };
-            let inside = |p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
-                let ab = cross(a, b, p);
-                let bc = cross(b, c, p);
-                let ca = cross(c, a, p);
-                let eps = 1e-5;
-                (ab >= -eps && bc >= -eps && ca >= -eps) || (ab <= eps && bc <= eps && ca <= eps)
-            };
-            let mut guard = 0usize;
-            while indices.len() > 2 && guard < points.len() * points.len() {
-                guard += 1;
-                let mut clipped = false;
-                for i in 0..indices.len() {
-                    let ia = indices[(i + indices.len() - 1) % indices.len()];
-                    let ib = indices[i];
-                    let ic = indices[(i + 1) % indices.len()];
-                    let turn = cross(points[ia], points[ib], points[ic]);
-                    if (ccw && turn <= 1e-5) || (!ccw && turn >= -1e-5) {
-                        continue;
+        /// Fill ASS contours with the even odd rule. Building trapezoids
+        /// between consecutive vertex scanlines handles concave contours and
+        /// holes without relying on winding direction or a convex fan.
+        fn triangulate_ass_contours(contours: &[Vec<[f32; 2]>]) -> Vec<[f32; 2]> {
+            let mut levels = Vec::new();
+            for contour in contours {
+                for point in contour {
+                    if point[0].is_finite() && point[1].is_finite() {
+                        levels.push(point[1]);
                     }
-                    if indices.iter().any(|&candidate| {
-                        candidate != ia
-                            && candidate != ib
-                            && candidate != ic
-                            && inside(points[candidate], points[ia], points[ib], points[ic])
-                    }) {
-                        continue;
-                    }
-                    result.extend_from_slice(&[points[ia], points[ib], points[ic]]);
-                    indices.remove(i);
-                    clipped = true;
-                    break;
                 }
-                if !clipped {
-                    return Vec::new();
+            }
+            levels.sort_by(|a, b| a.total_cmp(b));
+            levels.dedup_by(|a, b| (*a - *b).abs() <= 1e-5);
+            if levels.len() < 2 || levels.len() > 4096 {
+                return Vec::new();
+            }
+            let intersections = |y: f32| {
+                let mut values = Vec::new();
+                for contour in contours {
+                    if contour.len() < 3 {
+                        continue;
+                    }
+                    for index in 0..contour.len() {
+                        let a = contour[index];
+                        let b = contour[(index + 1) % contour.len()];
+                        if (a[1] <= y && b[1] > y) || (b[1] <= y && a[1] > y) {
+                            let denominator = b[1] - a[1];
+                            if denominator.abs() > 1e-6 {
+                                let t = (y - a[1]) / denominator;
+                                let x = a[0] + (b[0] - a[0]) * t;
+                                if x.is_finite() {
+                                    values.push(x);
+                                }
+                            }
+                        }
+                    }
+                }
+                values.sort_by(|a, b| a.total_cmp(b));
+                values
+            };
+            let mut result = Vec::new();
+            for band in levels.windows(2) {
+                let y0 = band[0];
+                let y1 = band[1];
+                if y1 - y0 <= 1e-5 {
+                    continue;
+                }
+                let epsilon = (y1 - y0) * 1e-4;
+                let top = intersections(y0 + epsilon);
+                let bottom = intersections(y1 - epsilon);
+                let pair_count = top.len().min(bottom.len()) / 2;
+                for pair in 0..pair_count {
+                    let left_top = top[pair * 2];
+                    let right_top = top[pair * 2 + 1];
+                    let left_bottom = bottom[pair * 2];
+                    let right_bottom = bottom[pair * 2 + 1];
+                    if right_top - left_top <= 1e-5 && right_bottom - left_bottom <= 1e-5 {
+                        continue;
+                    }
+                    result.extend_from_slice(&[
+                        [left_top, y0],
+                        [right_top, y0],
+                        [right_bottom, y1],
+                        [left_top, y0],
+                        [right_bottom, y1],
+                        [left_bottom, y1],
+                    ]);
+                    if result.len() > 1_000_000 {
+                        return Vec::new();
+                    }
                 }
             }
             result
@@ -3412,12 +3428,12 @@ mod android {
                 color.b as f32 / 255.0,
                 color.a as f32 / 255.0 * opacity,
             ];
-            let mut points = Vec::with_capacity(4096);
+            let mut contours = Vec::with_capacity(path.polygons.len().min(256));
             for polygon in path.polygons.iter().take(256) {
                 if polygon.len() < 3 {
                     continue;
                 }
-                points.clear();
+                let mut points = Vec::with_capacity(polygon.len().min(4096));
                 for point in polygon.iter().take(4096) {
                     let x = video.x + point.x * scale[0] + offset[0];
                     let y = video.y + point.y * scale[1] + offset[1];
@@ -3432,73 +3448,74 @@ mod android {
                 if points.len() < 3 {
                     continue;
                 }
-                let min_x = points
-                    .iter()
-                    .map(|point| point[0])
-                    .fold(f32::INFINITY, f32::min);
-                let max_x = points
-                    .iter()
-                    .map(|point| point[0])
-                    .fold(f32::NEG_INFINITY, f32::max);
-                let min_y = points
-                    .iter()
-                    .map(|point| point[1])
-                    .fold(f32::INFINITY, f32::min);
-                let max_y = points
-                    .iter()
-                    .map(|point| point[1])
-                    .fold(f32::NEG_INFINITY, f32::max);
-                if max_x <= min_x || max_y <= min_y {
-                    continue;
-                }
-                let triangles = Self::triangulate_ass_polygon(&points);
-                if triangles.is_empty() {
-                    continue;
-                }
-                let vertices: Vec<[f32; 2]> = triangles
-                    .iter()
-                    .map(|point| {
-                        [
-                            (point[0] - min_x) / (max_x - min_x),
-                            (point[1] - min_y) / (max_y - min_y),
-                        ]
-                    })
-                    .collect();
-                unsafe {
-                    glBindBuffer(0x8892, self.quad);
-                    glBufferData(
-                        0x8892,
-                        (vertices.len() * std::mem::size_of::<[f32; 2]>()) as isize,
-                        vertices.as_ptr().cast(),
-                        0x88E4,
-                    );
-                    glUniform4f(
-                        self.uniforms.rect,
-                        min_x,
-                        min_y,
-                        max_x - min_x,
-                        max_y - min_y,
-                    );
-                    glUniform4f(self.uniforms.color, rgba[0], rgba[1], rgba[2], rgba[3]);
-                    glUniform2f(self.uniforms.uv, 1.0, 1.0);
-                    glUniform1i(self.uniforms.textured, 0);
-                    glUniform1f(self.uniforms.slant, 0.0);
-                    glUniform4f(self.uniforms.effect, 0.0, 0.0, 0.0, 0.0);
-                    glUniform4f(self.uniforms.clip, 0.0, 0.0, 0.0, 0.0);
-                    glUniform4f(
-                        self.uniforms.transform,
-                        self.caption_transform[0],
-                        self.caption_transform[1],
-                        self.caption_transform[2],
-                        self.caption_transform[3],
-                    );
-                    glUniform2f(
-                        self.uniforms.origin,
-                        self.caption_origin[0],
-                        self.caption_origin[1],
-                    );
-                    glDrawArrays(0x0004, 0, vertices.len() as i32);
-                }
+                contours.push(points);
+            }
+            let triangles = Self::triangulate_ass_contours(&contours);
+            if triangles.is_empty() {
+                return Ok(());
+            }
+            let min_x = triangles
+                .iter()
+                .map(|point| point[0])
+                .fold(f32::INFINITY, f32::min);
+            let max_x = triangles
+                .iter()
+                .map(|point| point[0])
+                .fold(f32::NEG_INFINITY, f32::max);
+            let min_y = triangles
+                .iter()
+                .map(|point| point[1])
+                .fold(f32::INFINITY, f32::min);
+            let max_y = triangles
+                .iter()
+                .map(|point| point[1])
+                .fold(f32::NEG_INFINITY, f32::max);
+            if max_x <= min_x || max_y <= min_y {
+                return Ok(());
+            }
+            let vertices: Vec<[f32; 2]> = triangles
+                .iter()
+                .map(|point| {
+                    [
+                        (point[0] - min_x) / (max_x - min_x),
+                        (point[1] - min_y) / (max_y - min_y),
+                    ]
+                })
+                .collect();
+            unsafe {
+                glBindBuffer(0x8892, self.quad);
+                glBufferData(
+                    0x8892,
+                    (vertices.len() * std::mem::size_of::<[f32; 2]>()) as isize,
+                    vertices.as_ptr().cast(),
+                    0x88E4,
+                );
+                glUniform4f(
+                    self.uniforms.rect,
+                    min_x,
+                    min_y,
+                    max_x - min_x,
+                    max_y - min_y,
+                );
+                glUniform4f(self.uniforms.color, rgba[0], rgba[1], rgba[2], rgba[3]);
+                glUniform2f(self.uniforms.uv, 1.0, 1.0);
+                glUniform1i(self.uniforms.textured, 0);
+                glUniform1f(self.uniforms.slant, 0.0);
+                glUniform4f(self.uniforms.effect, 0.0, 0.0, 0.0, 0.0);
+                glUniform4f(self.uniforms.clip, 0.0, 0.0, 0.0, 0.0);
+                glUniform4f(
+                    self.uniforms.transform,
+                    self.caption_transform[0],
+                    self.caption_transform[1],
+                    self.caption_transform[2],
+                    self.caption_transform[3],
+                );
+                glUniform2f(
+                    self.uniforms.origin,
+                    self.caption_origin[0],
+                    self.caption_origin[1],
+                );
+                glDrawArrays(0x0004, 0, vertices.len() as i32);
             }
             let quad: [f32; 12] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
             unsafe {
