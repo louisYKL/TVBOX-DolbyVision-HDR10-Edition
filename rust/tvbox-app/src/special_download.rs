@@ -1203,6 +1203,58 @@ fn download_ed2k_from_peer(
     Ok(())
 }
 
+/// Ask one reachable eD2k peer for additional sources for this file. The
+/// exchange is best effort and uses the bounded OP_REQUESTSOURCES2 wire form.
+fn query_ed2k_peer_sources(
+    source: SocketAddr,
+    meta: &Ed2kMeta,
+    token: &CancellationToken,
+) -> Result<Vec<SocketAddr>, DownloadParseError> {
+    let mut stream = TcpStream::connect_timeout(&source, std::time::Duration::from_secs(8))
+        .map_err(|_| DownloadParseError::Invalid("ed2k source exchange connection failed"))?;
+    let timeout = std::time::Duration::from_secs(8);
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream.set_write_timeout(Some(timeout)).ok();
+    ed2k_hello(&mut stream, meta.hash)?;
+    let mut payload = Vec::with_capacity(20);
+    payload.extend_from_slice(&1u16.to_le_bytes());
+    payload.extend_from_slice(&0u16.to_le_bytes());
+    payload.extend_from_slice(&meta.hash);
+    stream
+        .write_all(&ed2k_packet(0xc5, 0x21, &payload)?)
+        .map_err(|_| DownloadParseError::Invalid("ed2k source exchange request failed"))?;
+    for _ in 0..8 {
+        token
+            .check()
+            .map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
+        let (protocol, opcode, body) = read_ed2k_frame(&mut stream)?;
+        if protocol != 0xe3 && protocol != 0xc5 && protocol != 0xd4 {
+            continue;
+        }
+        if opcode != 0x22 || body.len() < 18 || body[..16] != meta.hash {
+            continue;
+        }
+        let count = usize::from(u16::from_le_bytes(body[16..18].try_into().unwrap())).min(64);
+        let mut cursor = &body[18..];
+        let mut output = Vec::with_capacity(count);
+        for _ in 0..count {
+            if cursor.len() < 6 {
+                break;
+            }
+            let address = SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::from(cursor[..4].try_into().unwrap())),
+                u16::from_le_bytes(cursor[4..6].try_into().unwrap()),
+            );
+            cursor = &cursor[6..];
+            if address.port() != 0 && !output.contains(&address) && address != source {
+                output.push(address);
+            }
+        }
+        return Ok(output);
+    }
+    Err(DownloadParseError::Invalid("ed2k source exchange unavailable"))
+}
+
 fn ed2k_file_hash(
     path: &Path,
     size: u64,
@@ -1422,6 +1474,25 @@ fn download_ed2k(
                     if sources.len() >= 64 {
                         break;
                     }
+                }
+            }
+        }
+        if sources.len() >= 64 {
+            break;
+        }
+    }
+    let initial_sources = sources.iter().copied().take(4).collect::<Vec<_>>();
+    for source in initial_sources {
+        token
+            .check()
+            .map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
+        if let Ok(found) = query_ed2k_peer_sources(source, &meta, &token) {
+            for discovered in found {
+                if !sources.contains(&discovered) {
+                    sources.push(discovered);
+                }
+                if sources.len() >= 64 {
+                    break;
                 }
             }
         }
@@ -1662,6 +1733,9 @@ pub fn parse_ed2k(value: &str) -> Result<Ed2kMeta, DownloadParseError> {
         return Err(DownloadParseError::Invalid("invalid ed2k file name"));
     }
     let size = fields[3].parse().map_err(|_| DownloadParseError::Number)?;
+    if size == 0 || size > 128 * 1024 * 1024 * 1024 {
+        return Err(DownloadParseError::Invalid("ed2k file size is out of range"));
+    }
     let hash = decode_hex::<16>(fields[4])?;
     let mut sources = Vec::new();
     let mut server_names = Vec::new();
@@ -1680,13 +1754,24 @@ pub fn parse_ed2k(value: &str) -> Result<Ed2kMeta, DownloadParseError> {
                 }
             }
         } else if let Some(server) = field.strip_prefix("s=") {
-            if !server.is_empty() && server_names.len() < 8 {
-                let endpoint = if server.contains(':') {
+            let server = server.trim();
+            if !server.is_empty()
+                && server.len() <= 255
+                && !server
+                    .bytes()
+                    .any(|byte| byte.is_ascii_control() || byte == b'|' || byte == b'\0')
+                && server_names.len() < 8
+            {
+                let endpoint = if server.parse::<SocketAddr>().is_ok() {
+                    server.to_owned()
+                } else if server.starts_with('[') && server.ends_with(']') {
+                    format!("{server}:4661")
+                } else if server.contains(':') {
                     server.to_owned()
                 } else {
                     format!("{server}:4661")
                 };
-                if endpoint.to_socket_addrs().is_ok() && !server_names.contains(&endpoint) {
+                if !server_names.contains(&endpoint) {
                     server_names.push(endpoint);
                 }
             }
