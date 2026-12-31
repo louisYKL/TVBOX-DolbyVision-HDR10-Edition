@@ -81,6 +81,58 @@ pub fn parse_compact_tracker_peers(body: &[u8]) -> Result<Vec<SocketAddr>, Downl
     Ok(output)
 }
 
+/// Query one HTTP tracker for compact peers. This is a bounded metadata step
+/// that can feed a future piece scheduler. UDP trackers and the BitTorrent
+/// peer wire protocol are intentionally outside this helper.
+pub fn query_http_tracker(
+    tracker: &str,
+    info_hash: [u8; 20],
+    peer_id: [u8; 20],
+    http: &ReqwestTransport,
+    token: CancellationToken,
+) -> Result<Vec<SocketAddr>, DownloadParseError> {
+    let tracker = Url::parse(tracker)
+        .map_err(|_| DownloadParseError::Invalid("invalid tracker URL"))?;
+    if tracker.scheme() != "http" && tracker.scheme() != "https" {
+        return Err(DownloadParseError::Invalid("tracker is not HTTP"));
+    }
+    let mut target = tracker;
+    let query = [
+        ("info_hash", info_hash.to_vec()),
+        ("peer_id", peer_id.to_vec()),
+        ("port", b"6881".to_vec()),
+        ("uploaded", b"0".to_vec()),
+        ("downloaded", b"0".to_vec()),
+        ("left", b"0".to_vec()),
+        ("compact", b"1".to_vec()),
+        ("numwant", b"50".to_vec()),
+    ];
+    let encoded = query
+        .iter()
+        .map(|(key, value)| {
+            let value = url::form_urlencoded::byte_serialize(value).collect::<String>();
+            format!("{key}={value}")
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    target.set_query(Some(&encoded));
+    let request = Request::builder(target.as_str())
+        .map_err(|_| DownloadParseError::Invalid("invalid tracker request"))?
+        .max_response_body_bytes(256 * 1024)
+        .redirect_policy(RedirectPolicy::limited(2))
+        .cancellation_token(token)
+        .build()
+        .map_err(|_| DownloadParseError::Invalid("invalid tracker request"))?;
+    let mut client = NetworkClient::new(http.clone());
+    let response = client
+        .execute(request)
+        .map_err(|_| DownloadParseError::Invalid("tracker request failed"))?;
+    if !(200..=299).contains(&response.status()) {
+        return Err(DownloadParseError::Invalid("tracker returned an error"));
+    }
+    parse_compact_tracker_peers(response.body())
+}
+
 /// Resolve a special URL only when a safe local artifact already exists.
 /// Network torrent peer and ed2k downloading require a complete protocol
 /// engine and are deliberately reported as unsupported rather than claiming
@@ -615,7 +667,7 @@ mod tests {
 
     #[test]
     fn parses_bounded_compact_tracker_peers() {
-        let body = b"d5:peers6:\x7f\x00\x00\x01\x1a\xe1ee";
+        let body = b"d5:peers6:\x7f\x00\x00\x01\x1a\xe1e";
         let peers = parse_compact_tracker_peers(body).unwrap();
         assert_eq!(peers, vec!["127.0.0.1:6881".parse().unwrap()]);
     }
