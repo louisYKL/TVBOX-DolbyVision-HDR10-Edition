@@ -2995,6 +2995,15 @@ impl ActivityState {
                 self.request(runtime::Command::SearchAll { keyword });
             }
             Action::Setting { key, value } => {
+                if key == "wallpaper_refresh" {
+                    if let Some(url) = self.ui.wallpaper_url().map(str::to_owned) {
+                        if let Some(posters) = &self.posters {
+                            posters.invalidate(&url);
+                        }
+                    }
+                    self.request(runtime::Command::Settings);
+                    return;
+                }
                 self.request(runtime::Command::Setting { key, value })
             }
             Action::Refresh => {

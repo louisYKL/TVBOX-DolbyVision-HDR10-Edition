@@ -177,6 +177,20 @@ impl PosterCache {
             state.failed.clear();
         }
     }
+    /// Drop one decoded wallpaper/poster so the next redraw fetches it again.
+    /// Pending work is left owned by its worker, while a queued duplicate is
+    /// avoided until that worker releases the pending marker.
+    pub fn invalidate(&self, url: &str) {
+        let Ok(mut state) = self.shared.state.lock() else {
+            return;
+        };
+        state.entries.remove(url);
+        state.order.retain(|key| key != url);
+        state.failed.remove(url);
+        if !state.pending.contains(url) && state.enqueue(url) {
+            self.shared.ready.notify_one();
+        }
+    }
     pub fn cancel(&self) {
         // The mutex closes the check/wait race: a worker cannot miss the notify
         // between observing cancellation=false and entering Condvar::wait.

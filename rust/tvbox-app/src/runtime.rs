@@ -4626,15 +4626,23 @@ impl Backend {
                             ui::Action::RemoteSearch,
                         ),
                         item(
-                            "壁纸",
+                            if wallpaper.is_empty() { "壁纸" } else { "换张壁纸" },
                             if wallpaper.is_empty() {
                                 "订阅壁纸未设置"
                             } else {
-                                "已设置（点击重置）"
+                                "重新下载当前订阅壁纸"
                             },
                             ui::Action::Setting {
-                                key: "wallpaper".into(),
-                                value: Value::String(String::new()),
+                                key: if wallpaper.is_empty() {
+                                    "wallpaper".into()
+                                } else {
+                                    "wallpaper_refresh".into()
+                                },
+                                value: Value::String(if wallpaper.is_empty() {
+                                    String::new()
+                                } else {
+                                    wallpaper.clone()
+                                }),
                             },
                         ),
                         item(
@@ -4759,6 +4767,16 @@ impl Backend {
                             )),
                         ),
                     ];
+                    if !wallpaper.is_empty() {
+                        items.push(item(
+                            "重置壁纸",
+                            "恢复默认背景样式",
+                            ui::Action::Setting {
+                                key: "wallpaper".into(),
+                                value: Value::String(String::new()),
+                            },
+                        ));
+                    }
                     // Expose each bounded backup bundle so the legacy backup dialog's
                     // restore and delete actions remain available without a separate
                     // Android view. Names are treated as opaque directory components.
