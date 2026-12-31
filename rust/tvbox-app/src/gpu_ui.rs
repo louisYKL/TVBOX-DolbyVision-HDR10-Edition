@@ -348,7 +348,10 @@ mod android {
     };
     use std::thread::{self, ThreadId};
     use tvbox_subtitle::{
-        ass::{AssEffects, ClipRect, Layout as AssLayout, Margins, StyledRun, TextStyle},
+        ass::{
+            AssEffects, AssTransform, ClipRect, Layout as AssLayout, Margins, StyledRun, TextStyle,
+            VectorPath,
+        },
         StringArena,
     };
 
@@ -889,10 +892,13 @@ mod android {
         rotation: [f32; 2],
         blur: f32,
         inverse_clip: bool,
+        transform: Option<AssTransform>,
+        transform_progress: f32,
+        vector: Option<&'a VectorPath>,
     }
 
     #[derive(Clone, Copy, Debug, Default)]
-    struct CaptionEffects {
+    struct CaptionEffects<'a> {
         opacity: f32,
         offset: [f32; 2],
         clip: Option<Rect>,
@@ -900,6 +906,62 @@ mod android {
         rotation: [f32; 2],
         blur: f32,
         inverse_clip: bool,
+        transform: Option<AssTransform>,
+        transform_progress: f32,
+        vector: Option<&'a VectorPath>,
+    }
+
+    fn interpolate_style(from: TextStyle, to: TextStyle, progress: f32) -> TextStyle {
+        let mix = |a: f32, b: f32| a + (b - a) * progress;
+        let channel = |a: u8, b: u8| mix(a as f32, b as f32).round().clamp(0.0, 255.0) as u8;
+        let rgba = |a: tvbox_subtitle::ass::Rgba, b: tvbox_subtitle::ass::Rgba| {
+            tvbox_subtitle::ass::Rgba {
+                r: channel(a.r, b.r),
+                g: channel(a.g, b.g),
+                b: channel(a.b, b.b),
+                a: channel(a.a, b.a),
+            }
+        };
+        TextStyle {
+            font: if progress < 0.5 { from.font } else { to.font },
+            font_size: Some(mix(
+                from.font_size.unwrap_or(20.0),
+                to.font_size.unwrap_or(20.0),
+            )),
+            primary: rgba(from.primary, to.primary),
+            secondary: rgba(from.secondary, to.secondary),
+            outline: rgba(from.outline, to.outline),
+            background: rgba(from.background, to.background),
+            bold: if progress < 0.5 { from.bold } else { to.bold },
+            italic: if progress < 0.5 {
+                from.italic
+            } else {
+                to.italic
+            },
+            underline: if progress < 0.5 {
+                from.underline
+            } else {
+                to.underline
+            },
+            strikeout: if progress < 0.5 {
+                from.strikeout
+            } else {
+                to.strikeout
+            },
+            scale_x: mix(from.scale_x, to.scale_x),
+            scale_y: mix(from.scale_y, to.scale_y),
+            spacing: mix(from.spacing, to.spacing),
+            rotation_z: mix(from.rotation_z, to.rotation_z),
+            border_x: mix(from.border_x, to.border_x),
+            border_y: mix(from.border_y, to.border_y),
+            shadow_x: mix(from.shadow_x, to.shadow_x),
+            shadow_y: mix(from.shadow_y, to.shadow_y),
+            border_style: if progress < 0.5 {
+                from.border_style
+            } else {
+                to.border_style
+            },
+        }
     }
 
     fn effect_alpha(effects: &AssEffects, elapsed: u64, duration: u64) -> f32 {
@@ -942,7 +1004,7 @@ mod android {
         video: Rect,
         res_x: u32,
         res_y: u32,
-    ) -> CaptionEffects {
+    ) -> CaptionEffects<'_> {
         let duration = end_ms.saturating_sub(start_ms).max(1);
         let elapsed = position_ms.saturating_sub(start_ms).min(duration);
         let opacity = effect_alpha(effects, elapsed, duration);
@@ -980,6 +1042,22 @@ mod android {
             .sum();
         let karaoke_progress =
             (karaoke_total > 0).then(|| (elapsed as f32 / karaoke_total as f32).clamp(0.0, 1.0));
+        let transform_progress = effects.transform.map_or(1.0, |transform| {
+            let start = u64::from(transform.start_ms);
+            let end = if transform.end_ms == u32::MAX {
+                duration
+            } else {
+                u64::from(transform.end_ms).min(duration)
+            };
+            let progress = if end <= start {
+                f32::from(elapsed >= end)
+            } else {
+                elapsed.saturating_sub(start) as f32 / (end - start) as f32
+            };
+            progress
+                .clamp(0.0, 1.0)
+                .powf(transform.acceleration.max(0.01))
+        });
         CaptionEffects {
             opacity,
             offset,
@@ -991,6 +1069,9 @@ mod android {
             ],
             blur: effects.blur.clamp(0.0, 8.0),
             inverse_clip: effects.inverse_clip,
+            transform: effects.transform,
+            transform_progress,
+            vector: effects.vector.as_ref(),
         }
     }
     struct DisplayState {
@@ -2649,6 +2730,9 @@ mod android {
                                 rotation: [0.0, 0.0],
                                 blur: 0.0,
                                 inverse_clip: false,
+                                transform: None,
+                                transform_progress: 1.0,
+                                vector: None,
                             },
                             &mut budget,
                         )? + 4.0;
@@ -2696,6 +2780,9 @@ mod android {
                                 rotation: effects.rotation,
                                 blur: effects.blur,
                                 inverse_clip: effects.inverse_clip,
+                                transform: effects.transform,
+                                transform_progress: effects.transform_progress,
+                                vector: effects.vector,
                             },
                             &mut budget,
                         )?;
@@ -2895,6 +2982,10 @@ mod android {
                         style = run.style;
                     }
                 }
+                if let Some(transform) = spec.transform {
+                    style =
+                        interpolate_style(transform.from, transform.to, spec.transform_progress);
+                }
                 style.bold |= markup[0] != 0;
                 style.italic |= markup[1] != 0;
                 style.underline |= markup[2] != 0;
@@ -3043,6 +3134,16 @@ mod android {
             } else {
                 paint_clip
             });
+            if let Some(vector) = spec.vector {
+                self.draw_vectors(
+                    vector,
+                    vector.style.primary,
+                    spec.video,
+                    spec.scale,
+                    spec.offset,
+                    spec.opacity,
+                )?;
+            }
             unsafe {
                 glBindTexture(TEXTURE, self.glyph_texture);
             }
@@ -3211,6 +3312,169 @@ mod android {
         }
         fn quad(&self, rect: Rect, color: [f32; 4], textured: bool, uv_w: f32, uv_h: f32) {
             self.raw_quad(rect, color, i32::from(textured), uv_w, uv_h, 0.0);
+        }
+        fn triangulate_ass_polygon(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
+            if points.len() < 3 || points.len() > 1024 {
+                return Vec::new();
+            }
+            let area = points
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let q = points[(i + 1) % points.len()];
+                    p[0] * q[1] - q[0] * p[1]
+                })
+                .sum::<f32>();
+            if !area.is_finite() || area.abs() < 1e-5 {
+                return Vec::new();
+            }
+            let ccw = area > 0.0;
+            let mut indices: Vec<usize> = (0..points.len()).collect();
+            let mut result = Vec::with_capacity((points.len() - 2) * 3);
+            let cross = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
+                (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            };
+            let inside = |p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
+                let ab = cross(a, b, p);
+                let bc = cross(b, c, p);
+                let ca = cross(c, a, p);
+                let eps = 1e-5;
+                (ab >= -eps && bc >= -eps && ca >= -eps) || (ab <= eps && bc <= eps && ca <= eps)
+            };
+            let mut guard = 0usize;
+            while indices.len() > 2 && guard < points.len() * points.len() {
+                guard += 1;
+                let mut clipped = false;
+                for i in 0..indices.len() {
+                    let ia = indices[(i + indices.len() - 1) % indices.len()];
+                    let ib = indices[i];
+                    let ic = indices[(i + 1) % indices.len()];
+                    let turn = cross(points[ia], points[ib], points[ic]);
+                    if (ccw && turn <= 1e-5) || (!ccw && turn >= -1e-5) {
+                        continue;
+                    }
+                    if indices.iter().any(|&candidate| {
+                        candidate != ia
+                            && candidate != ib
+                            && candidate != ic
+                            && inside(points[candidate], points[ia], points[ib], points[ic])
+                    }) {
+                        continue;
+                    }
+                    result.extend_from_slice(&[points[ia], points[ib], points[ic]]);
+                    indices.remove(i);
+                    clipped = true;
+                    break;
+                }
+                if !clipped {
+                    return Vec::new();
+                }
+            }
+            result
+        }
+
+        fn draw_vectors(
+            &self,
+            path: &VectorPath,
+            color: tvbox_subtitle::ass::Rgba,
+            video: Rect,
+            scale: [f32; 2],
+            offset: [f32; 2],
+            opacity: f32,
+        ) -> Result<(), UiError> {
+            let rgba = [
+                color.r as f32 / 255.0,
+                color.g as f32 / 255.0,
+                color.b as f32 / 255.0,
+                color.a as f32 / 255.0 * opacity,
+            ];
+            let mut points = Vec::with_capacity(4096);
+            for polygon in path.polygons.iter().take(256) {
+                if polygon.len() < 3 {
+                    continue;
+                }
+                points.clear();
+                for point in polygon.iter().take(4096) {
+                    let x = video.x + point.x * scale[0] + offset[0];
+                    let y = video.y + point.y * scale[1] + offset[1];
+                    if !x.is_finite() || !y.is_finite() {
+                        return Err(UiError::Subtitle("invalid ASS vector point"));
+                    }
+                    points.push([x, y]);
+                }
+                if points.len() > 1 && points.first() == points.last() {
+                    points.pop();
+                }
+                if points.len() < 3 {
+                    continue;
+                }
+                let min_x = points
+                    .iter()
+                    .map(|point| point[0])
+                    .fold(f32::INFINITY, f32::min);
+                let max_x = points
+                    .iter()
+                    .map(|point| point[0])
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let min_y = points
+                    .iter()
+                    .map(|point| point[1])
+                    .fold(f32::INFINITY, f32::min);
+                let max_y = points
+                    .iter()
+                    .map(|point| point[1])
+                    .fold(f32::NEG_INFINITY, f32::max);
+                if max_x <= min_x || max_y <= min_y {
+                    continue;
+                }
+                let triangles = triangulate_ass_polygon(&points);
+                if triangles.is_empty() {
+                    continue;
+                }
+                let vertices: Vec<[f32; 2]> = triangles
+                    .iter()
+                    .map(|point| {
+                        [
+                            (point[0] - min_x) / (max_x - min_x),
+                            (point[1] - min_y) / (max_y - min_y),
+                        ]
+                    })
+                    .collect();
+                unsafe {
+                    glBindBuffer(0x8892, self.quad);
+                    glBufferData(
+                        0x8892,
+                        (vertices.len() * std::mem::size_of::<[f32; 2]>()) as isize,
+                        vertices.as_ptr().cast(),
+                        0x88E4,
+                    );
+                    glUniform4f(
+                        self.uniforms.rect,
+                        min_x,
+                        min_y,
+                        max_x - min_x,
+                        max_y - min_y,
+                    );
+                    glUniform4f(self.uniforms.color, rgba[0], rgba[1], rgba[2], rgba[3]);
+                    glUniform2f(self.uniforms.uv, 1.0, 1.0);
+                    glUniform1i(self.uniforms.textured, 0);
+                    glUniform1f(self.uniforms.slant, 0.0);
+                    glUniform4f(self.uniforms.effect, 0.0, 0.0, 0.0, 0.0);
+                    glUniform4f(self.uniforms.clip, 0.0, 0.0, 0.0, 0.0);
+                    glDrawArrays(0x0004, 0, vertices.len() as i32);
+                }
+            }
+            let quad: [f32; 12] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
+            unsafe {
+                glBindBuffer(0x8892, self.quad);
+                glBufferData(
+                    0x8892,
+                    std::mem::size_of_val(&quad) as isize,
+                    quad.as_ptr().cast(),
+                    0x88E4,
+                );
+            }
+            Ok(())
         }
         fn raw_quad(
             &self,
