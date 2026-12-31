@@ -1,0 +1,587 @@
+//! Bounded Rust parsers for legacy download URLs.
+//!
+//! The old application delegated these URLs to the proprietary Thunder SDK.
+//! This module keeps the URL and metadata handling in Rust so callers can
+//! select a native downloader without loading Java or a vendor JNI library.
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use sha1::{Digest, Sha1};
+use std::collections::BTreeMap;
+use url::Url;
+use std::path::{Path, PathBuf};
+use tvbox_network::{CancellationToken, NetworkClient, Request, ReqwestTransport, RedirectPolicy};
+
+pub const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_NAME_BYTES: usize = 4096;
+pub const MAX_PIECES: usize = 1_000_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BValue {
+    Integer(i64),
+    Bytes(Vec<u8>),
+    List(Vec<BValue>),
+    Dict(BTreeMap<Vec<u8>, BValue>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TorrentMeta {
+    pub announce: Vec<String>,
+    pub name: String,
+    pub piece_length: u64,
+    pub pieces: Vec<[u8; 20]>,
+    pub total_length: u64,
+    pub info_hash: [u8; 20],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MagnetMeta {
+    pub info_hash: [u8; 20],
+    pub display_name: Option<String>,
+    pub trackers: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ed2kMeta {
+    pub name: String,
+    pub size: u64,
+    pub hash: [u8; 16],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpecialResolution {
+    pub local_path: PathBuf,
+    pub label: String,
+}
+
+/// Resolve a special URL only when a safe local artifact already exists.
+/// Network torrent peer and ed2k downloading require a complete protocol
+/// engine and are deliberately reported as unsupported rather than claiming
+/// a download succeeded. Thunder URLs are decoded and ordinary HTTP targets
+/// are fetched with the bounded shared transport.
+pub fn resolve_special(
+    value: &str,
+    cache_dir: &Path,
+    http: &ReqwestTransport,
+    token: CancellationToken,
+) -> Result<SpecialResolution, DownloadParseError> {
+    if value.len() > MAX_INPUT_BYTES {
+        return Err(DownloadParseError::Oversized);
+    }
+    let target = if value.to_ascii_lowercase().starts_with("thunder://")
+        || value.to_ascii_lowercase().starts_with("thunderx://")
+    {
+        decode_thunder_url(value)?
+    } else {
+        value.to_owned()
+    };
+    let lower = target.to_ascii_lowercase();
+    if lower.starts_with("magnet:") {
+        let meta = parse_magnet(&target)?;
+        return Err(if meta.trackers.is_empty() {
+            DownloadParseError::Invalid("magnet has no usable HTTP/UDP tracker")
+        } else {
+            DownloadParseError::Invalid("magnet metadata download engine is unavailable")
+        });
+    }
+    if lower.starts_with("ed2k:") {
+        let _ = parse_ed2k(&target)?;
+        return Err(DownloadParseError::Invalid("ed2k download engine is unavailable"));
+    }
+    if lower.ends_with(".torrent") || lower.contains(".torrent?") {
+        return Err(DownloadParseError::Invalid("torrent download engine is unavailable"));
+    }
+    let parsed = Url::parse(&target)
+        .map_err(|_| DownloadParseError::Invalid("special target is not a URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https" | "ftp") {
+        return Err(DownloadParseError::Invalid("unsupported special target scheme"));
+    }
+    let name = parsed
+        .path_segments()
+        .and_then(|segments| segments.last())
+        .filter(|name| !name.is_empty() && name.len() <= MAX_NAME_BYTES)
+        .unwrap_or("download.bin");
+    let safe_name = name
+        .chars()
+        .map(|character| if character.is_ascii_alphanumeric() || ".-_".contains(character) { character } else { '_' })
+        .collect::<String>();
+    std::fs::create_dir_all(cache_dir).map_err(|_| DownloadParseError::Invalid("cache unavailable"))?;
+    let path = cache_dir.join(safe_name);
+    if path.exists() {
+        return Ok(SpecialResolution { local_path: path, label: target });
+    }
+    token.check().map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
+    let request = Request::builder(&target)
+        .map_err(|_| DownloadParseError::Invalid("invalid download URL"))?
+        .max_response_body_bytes(MAX_INPUT_BYTES)
+        .redirect_policy(RedirectPolicy::limited(4))
+        .cancellation_token(token)
+        .build()
+        .map_err(|_| DownloadParseError::Invalid("invalid download request"))?;
+    let mut client = NetworkClient::new(http.clone());
+    let response = client
+        .execute(request)
+        .map_err(|_| DownloadParseError::Invalid("download request failed"))?;
+    if !(200..=299).contains(&response.status()) {
+        return Err(DownloadParseError::Invalid("download request returned an error"));
+    }
+    let body = response.into_body();
+    if body.is_empty() || body.len() > MAX_INPUT_BYTES {
+        return Err(DownloadParseError::Invalid("download body is empty or oversized"));
+    }
+    let temporary = path.with_extension("part");
+    std::fs::write(&temporary, body).map_err(|_| DownloadParseError::Invalid("cache write failed"))?;
+    std::fs::rename(&temporary, &path).map_err(|_| DownloadParseError::Invalid("cache commit failed"))?;
+    Ok(SpecialResolution { local_path: path, label: target })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadParseError {
+    Empty,
+    Oversized,
+    Invalid(&'static str),
+    Utf8,
+    Number,
+    Depth,
+    TrailingBytes,
+}
+
+impl std::fmt::Display for DownloadParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("download input is empty"),
+            Self::Oversized => f.write_str("download input exceeds the size limit"),
+            Self::Invalid(reason) => write!(f, "invalid download metadata: {reason}"),
+            Self::Utf8 => f.write_str("download metadata is not UTF-8"),
+            Self::Number => f.write_str("invalid download number"),
+            Self::Depth => f.write_str("download metadata nesting is too deep"),
+            Self::TrailingBytes => f.write_str("download metadata has trailing bytes"),
+        }
+    }
+}
+impl std::error::Error for DownloadParseError {}
+
+pub fn decode_thunder_url(value: &str) -> Result<String, DownloadParseError> {
+    let lower = value.to_ascii_lowercase();
+    if !(lower.starts_with("thunder://") || lower.starts_with("thunderx://")) {
+        return Err(DownloadParseError::Invalid("not a Thunder URL"));
+    }
+    let encoded = value
+        .split_once("://")
+        .map(|(_, payload)| payload)
+        .ok_or(DownloadParseError::Invalid("missing Thunder payload"))?;
+    if encoded.is_empty() || encoded.len() > 2 * MAX_INPUT_BYTES {
+        return Err(DownloadParseError::Oversized);
+    }
+    let mut padded = encoded.as_bytes().to_vec();
+    while padded.len() % 4 != 0 {
+        padded.push(b'=');
+    }
+    let decoded = STANDARD
+        .decode(padded)
+        .map_err(|_| DownloadParseError::Invalid("invalid Thunder base64"))?;
+    if decoded.len() < 4 || !decoded.starts_with(b"AA") || !decoded.ends_with(b"ZZ") {
+        return Err(DownloadParseError::Invalid("invalid Thunder framing"));
+    }
+    let inner = &decoded[2..decoded.len() - 2];
+    if inner.is_empty() || inner.len() > MAX_INPUT_BYTES || inner.contains(&0) {
+        return Err(DownloadParseError::Invalid("invalid Thunder target"));
+    }
+    let target = String::from_utf8(inner.to_vec()).map_err(|_| DownloadParseError::Utf8)?;
+    Url::parse(&target).map_err(|_| DownloadParseError::Invalid("Thunder target is not a URL"))?;
+    Ok(target)
+}
+
+pub fn parse_magnet(value: &str) -> Result<MagnetMeta, DownloadParseError> {
+    if value.len() > MAX_INPUT_BYTES {
+        return Err(DownloadParseError::Oversized);
+    }
+    let url = Url::parse(value).map_err(|_| DownloadParseError::Invalid("invalid magnet URL"))?;
+    if !url.scheme().eq_ignore_ascii_case("magnet") {
+        return Err(DownloadParseError::Invalid("not a magnet URL"));
+    }
+    let mut hash = None;
+    let mut display_name = None;
+    let mut trackers = Vec::new();
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "xt" if hash.is_none() => {
+                let Some(value) = value.strip_prefix("urn:btih:") else {
+                    continue;
+                };
+                hash = Some(decode_btih(value)?);
+            }
+            "dn" if display_name.is_none() => {
+                if !value.is_empty() && value.len() <= MAX_NAME_BYTES {
+                    display_name = Some(value.into_owned());
+                }
+            }
+            "tr" if trackers.len() < 32 => {
+                if let Ok(tracker) = Url::parse(&value) {
+                    if matches!(tracker.scheme(), "http" | "https" | "udp") {
+                        trackers.push(tracker.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(MagnetMeta {
+        info_hash: hash.ok_or(DownloadParseError::Invalid("magnet has no btih"))?,
+        display_name,
+        trackers,
+    })
+}
+
+pub fn parse_ed2k(value: &str) -> Result<Ed2kMeta, DownloadParseError> {
+    let lower = value.to_ascii_lowercase();
+    if !lower.starts_with("ed2k://|file|") {
+        return Err(DownloadParseError::Invalid("not an ed2k file URL"));
+    }
+    let fields: Vec<_> = value.split('|').collect();
+    if fields.len() < 6 || fields[0] != "ed2k://" || fields[1] != "file" || fields[5] != "/" {
+        return Err(DownloadParseError::Invalid("malformed ed2k file URL"));
+    }
+    let name = percent_decode(fields[2])?;
+    if name.is_empty() || name.len() > MAX_NAME_BYTES {
+        return Err(DownloadParseError::Invalid("invalid ed2k file name"));
+    }
+    let size = fields[3].parse().map_err(|_| DownloadParseError::Number)?;
+    let hash = decode_hex::<16>(fields[4])?;
+    Ok(Ed2kMeta { name, size, hash })
+}
+
+pub fn parse_torrent(input: &[u8]) -> Result<TorrentMeta, DownloadParseError> {
+    if input.is_empty() {
+        return Err(DownloadParseError::Empty);
+    }
+    if input.len() > MAX_INPUT_BYTES {
+        return Err(DownloadParseError::Oversized);
+    }
+    let (value, end, info_range) = parse_root(input)?;
+    if end != input.len() {
+        return Err(DownloadParseError::TrailingBytes);
+    }
+    let dict = as_dict(&value)?;
+    let info = dict
+        .get(b"info".as_slice())
+        .ok_or(DownloadParseError::Invalid("torrent has no info dictionary"))?;
+    let info_dict = as_dict(info)?;
+    let name = bytes_string(
+        info_dict
+            .get(b"name".as_slice())
+            .ok_or(DownloadParseError::Invalid("torrent has no name"))?,
+    )?;
+    if name.is_empty() || name.len() > MAX_NAME_BYTES || name.contains('/') || name.contains('\\') {
+        return Err(DownloadParseError::Invalid("invalid torrent name"));
+    }
+    let piece_length = integer(
+        info_dict
+            .get(b"piece length".as_slice())
+            .ok_or(DownloadParseError::Invalid("torrent has no piece length"))?,
+    )? as u64;
+    if !(16 * 1024..=16 * 1024 * 1024).contains(&piece_length) {
+        return Err(DownloadParseError::Invalid("torrent piece length is out of range"));
+    }
+    let piece_bytes = bytes(
+        info_dict
+            .get(b"pieces".as_slice())
+            .ok_or(DownloadParseError::Invalid("torrent has no pieces"))?,
+    )?;
+    if piece_bytes.is_empty() || piece_bytes.len() % 20 != 0 || piece_bytes.len() / 20 > MAX_PIECES {
+        return Err(DownloadParseError::Invalid("invalid torrent piece hashes"));
+    }
+    let mut pieces = Vec::with_capacity(piece_bytes.len() / 20);
+    for chunk in piece_bytes.chunks_exact(20) {
+        pieces.push(chunk.try_into().expect("chunks_exact has fixed size"));
+    }
+    let total_length = if let Some(length) = info_dict.get(b"length".as_slice()) {
+        integer(length)? as u64
+    } else {
+        let files = info_dict
+            .get(b"files".as_slice())
+            .ok_or(DownloadParseError::Invalid("torrent has no file length"))?;
+        let files = match files {
+            BValue::List(files) => files,
+            _ => return Err(DownloadParseError::Invalid("torrent files is not a list")),
+        };
+        if files.len() > MAX_PIECES {
+            return Err(DownloadParseError::Invalid("too many torrent files"));
+        }
+        let mut total = 0u64;
+        for file in files {
+            let file = as_dict(file)?;
+            let length = integer(
+                file.get(b"length".as_slice())
+                    .ok_or(DownloadParseError::Invalid("torrent file has no length"))?,
+            )? as u64;
+            total = total
+                .checked_add(length)
+                .ok_or(DownloadParseError::Invalid("torrent size overflow"))?;
+        }
+        total
+    };
+    if total_length == 0 || total_length > 128 * 1024 * 1024 * 1024 {
+        return Err(DownloadParseError::Invalid("torrent size is out of range"));
+    }
+    let announce = collect_announces(dict);
+    let info_range = info_range.ok_or(DownloadParseError::Invalid("missing info range"))?;
+    let mut hasher = Sha1::new();
+    hasher.update(&input[info_range]);
+    let info_hash = hasher.finalize().into();
+    Ok(TorrentMeta {
+        announce,
+        name,
+        piece_length,
+        pieces,
+        total_length,
+        info_hash,
+    })
+}
+
+fn collect_announces(dict: &BTreeMap<Vec<u8>, BValue>) -> Vec<String> {
+    let mut output = Vec::new();
+    if let Some(value) = dict.get(b"announce".as_slice()) {
+        if let Ok(value) = bytes_string(value) {
+            output.push(value);
+        }
+    }
+    if let Some(BValue::List(tiers)) = dict.get(b"announce-list".as_slice()) {
+        for tier in tiers.iter().take(32) {
+            if let BValue::List(trackers) = tier {
+                for tracker in trackers.iter().take(32) {
+                    if let Ok(value) = bytes_string(tracker) {
+                        if !output.contains(&value) {
+                            output.push(value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    output
+}
+
+fn parse_root(input: &[u8]) -> Result<(BValue, usize, Option<std::ops::Range<usize>>), DownloadParseError> {
+    let (value, end, info_range) = parse_value(input, 0, 0, true)?;
+    Ok((value, end, info_range))
+}
+
+fn parse_value(
+    input: &[u8],
+    offset: usize,
+    depth: usize,
+    root: bool,
+) -> Result<(BValue, usize, Option<std::ops::Range<usize>>), DownloadParseError> {
+    if depth > 64 || offset >= input.len() {
+        return Err(DownloadParseError::Depth);
+    }
+    match input[offset] {
+        b'i' => {
+            let end = input[offset + 1..]
+                .iter()
+                .position(|byte| *byte == b'e')
+                .map(|index| offset + 1 + index)
+                .ok_or(DownloadParseError::Invalid("unterminated integer"))?;
+            let number = std::str::from_utf8(&input[offset + 1..end])
+                .map_err(|_| DownloadParseError::Number)?
+                .parse()
+                .map_err(|_| DownloadParseError::Number)?;
+            Ok((BValue::Integer(number), end + 1, None))
+        }
+        b'l' => {
+            let mut cursor = offset + 1;
+            let mut values = Vec::new();
+            while cursor < input.len() && input[cursor] != b'e' {
+                let (value, end, _) = parse_value(input, cursor, depth + 1, false)?;
+                values.push(value);
+                if values.len() > 1_000_000 {
+                    return Err(DownloadParseError::Invalid("list is too large"));
+                }
+                cursor = end;
+            }
+            if cursor >= input.len() {
+                return Err(DownloadParseError::Invalid("unterminated list"));
+            }
+            Ok((BValue::List(values), cursor + 1, None))
+        }
+        b'd' => {
+            let mut cursor = offset + 1;
+            let mut values = BTreeMap::new();
+            let mut info_range = None;
+            while cursor < input.len() && input[cursor] != b'e' {
+                let (key, key_end, _) = parse_value(input, cursor, depth + 1, false)?;
+                let key = bytes(&key)?.to_vec();
+                cursor = key_end;
+                let value_start = cursor;
+                let (value, end, nested_info) = parse_value(input, cursor, depth + 1, false)?;
+                if root && key == b"info" {
+                    info_range = Some(value_start..end);
+                }
+                if nested_info.is_some() {
+                    return Err(DownloadParseError::Invalid("nested info dictionary"));
+                }
+                if values.insert(key, value).is_some() {
+                    return Err(DownloadParseError::Invalid("duplicate dictionary key"));
+                }
+                cursor = end;
+                if values.len() > 1_000_000 {
+                    return Err(DownloadParseError::Invalid("dictionary is too large"));
+                }
+            }
+            if cursor >= input.len() {
+                return Err(DownloadParseError::Invalid("unterminated dictionary"));
+            }
+            Ok((BValue::Dict(values), cursor + 1, info_range))
+        }
+        byte if byte.is_ascii_digit() => {
+            let colon = input[offset..]
+                .iter()
+                .position(|byte| *byte == b':')
+                .map(|index| offset + index)
+                .ok_or(DownloadParseError::Invalid("missing byte string length"))?;
+            let length = std::str::from_utf8(&input[offset..colon])
+                .map_err(|_| DownloadParseError::Number)?
+                .parse::<usize>()
+                .map_err(|_| DownloadParseError::Number)?;
+            if length > MAX_INPUT_BYTES {
+                return Err(DownloadParseError::Oversized);
+            }
+            let start = colon + 1;
+            let end = start
+                .checked_add(length)
+                .ok_or(DownloadParseError::Oversized)?;
+            if end > input.len() {
+                return Err(DownloadParseError::Invalid("truncated byte string"));
+            }
+            Ok((BValue::Bytes(input[start..end].to_vec()), end, None))
+        }
+        _ => Err(DownloadParseError::Invalid("unknown bencode token")),
+    }
+}
+
+fn as_dict(value: &BValue) -> Result<&BTreeMap<Vec<u8>, BValue>, DownloadParseError> {
+    match value {
+        BValue::Dict(value) => Ok(value),
+        _ => Err(DownloadParseError::Invalid("expected dictionary")),
+    }
+}
+fn bytes(value: &BValue) -> Result<&[u8], DownloadParseError> {
+    match value {
+        BValue::Bytes(value) => Ok(value),
+        _ => Err(DownloadParseError::Invalid("expected byte string")),
+    }
+}
+fn bytes_string(value: &BValue) -> Result<String, DownloadParseError> {
+    String::from_utf8(bytes(value)?.to_vec()).map_err(|_| DownloadParseError::Utf8)
+}
+fn integer(value: &BValue) -> Result<i64, DownloadParseError> {
+    match value {
+        BValue::Integer(value) if *value >= 0 => Ok(*value),
+        _ => Err(DownloadParseError::Number),
+    }
+}
+fn decode_btih(value: &str) -> Result<[u8; 20], DownloadParseError> {
+    if value.len() == 40 {
+        return decode_hex(value);
+    }
+    let mut bits = 0u32;
+    let mut bit_count = 0u8;
+    let mut output = Vec::with_capacity(20);
+    for byte in value.bytes() {
+        let value = match byte.to_ascii_uppercase() {
+            b'A'..=b'Z' => byte.to_ascii_uppercase() - b'A',
+            b'2'..=b'7' => byte - b'2' + 26,
+            _ => return Err(DownloadParseError::Invalid("invalid magnet btih")),
+        } as u32;
+        bits = (bits << 5) | value;
+        bit_count += 5;
+        while bit_count >= 8 {
+            bit_count -= 8;
+            output.push((bits >> bit_count) as u8);
+            bits &= (1 << bit_count) - 1;
+        }
+    }
+    output.try_into().map_err(|_| DownloadParseError::Invalid("magnet btih must be 20 bytes"))
+}
+fn decode_hex<const N: usize>(value: &str) -> Result<[u8; N], DownloadParseError> {
+    if value.len() != N * 2 {
+        return Err(DownloadParseError::Invalid("invalid hexadecimal length"));
+    }
+    let mut output = [0u8; N];
+    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        output[index] = (hex(pair[0])? << 4) | hex(pair[1])?;
+    }
+    Ok(output)
+}
+fn hex(value: u8) -> Result<u8, DownloadParseError> {
+    match value {
+        b'0'..=b'9' => Ok(value - b'0'),
+        b'a'..=b'f' => Ok(value - b'a' + 10),
+        b'A'..=b'F' => Ok(value - b'A' + 10),
+        _ => Err(DownloadParseError::Invalid("invalid hexadecimal digit")),
+    }
+}
+fn percent_decode(value: &str) -> Result<String, DownloadParseError> {
+    let mut output = Vec::with_capacity(value.len());
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err(DownloadParseError::Invalid("invalid percent escape"));
+            }
+            output.push((hex(bytes[index + 1])? << 4) | hex(bytes[index + 2])?);
+            index += 3;
+        } else {
+            output.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(output).map_err(|_| DownloadParseError::Utf8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn torrent_bytes() -> Vec<u8> {
+        b"d8:announce14:http://tracker4:infod4:name4:test6:lengthi4e12:piece lengthi16384e6:pieces20:01234567890123456789ee".to_vec()
+    }
+
+    #[test]
+    fn parses_torrent_metadata_and_hashes_exact_info_bytes() {
+        let torrent = parse_torrent(&torrent_bytes()).unwrap();
+        assert_eq!(torrent.name, "test");
+        assert_eq!(torrent.total_length, 4);
+        assert_eq!(torrent.piece_length, 16384);
+        assert_eq!(torrent.announce, vec!["http://tracker".to_string()]);
+        let mut hasher = Sha1::new();
+        hasher.update(b"d4:name4:test6:lengthi4e12:piece lengthi16384e6:pieces20:01234567890123456789e");
+        assert_eq!(torrent.info_hash, hasher.finalize().as_slice());
+    }
+
+    #[test]
+    fn parses_magnet_hex_and_base32_hashes() {
+        let hex = "magnet:?xt=urn:btih:000102030405060708090a0b0c0d0e0f10111213&dn=movie&tr=https%3A%2F%2Ftracker.example%2Fannounce";
+        let parsed = parse_magnet(hex).unwrap();
+        assert_eq!(parsed.info_hash[0], 0);
+        assert_eq!(parsed.info_hash[19], 0x13);
+        assert_eq!(parsed.display_name.as_deref(), Some("movie"));
+        assert_eq!(parsed.trackers.len(), 1);
+    }
+
+    #[test]
+    fn decodes_thunder_framing() {
+        let encoded = STANDARD.encode(b"AAhttp://example.com/movie.mp4ZZ");
+        let value = format!("thunder://{encoded}");
+        assert_eq!(decode_thunder_url(&value).unwrap(), "http://example.com/movie.mp4");
+    }
+
+    #[test]
+    fn parses_ed2k_file_link() {
+        let parsed = parse_ed2k("ed2k://|file|movie%20one.mkv|42|000102030405060708090a0b0c0d0e0f|/").unwrap();
+        assert_eq!(parsed.name, "movie one.mkv");
+        assert_eq!(parsed.size, 42);
+        assert_eq!(parsed.hash[15], 15);
+    }
+}

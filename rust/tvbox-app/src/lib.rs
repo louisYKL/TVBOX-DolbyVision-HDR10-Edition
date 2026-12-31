@@ -27,6 +27,7 @@ mod render_worker;
 pub mod renderer;
 pub mod runtime;
 pub mod shell;
+pub mod special_download;
 pub mod subtitle;
 pub mod subtitle_search;
 pub mod ui;

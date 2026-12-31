@@ -1861,6 +1861,7 @@ dependencies = [
  "qrcodegen",
  "quick-xml",
  "scraper",
+ "sha1",
  "serde_json",
  "tvbox-compat",
  "tvbox-config",
