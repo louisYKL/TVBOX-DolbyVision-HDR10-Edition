@@ -160,6 +160,43 @@ pub fn resolve_special(
     let lower = target.to_ascii_lowercase();
     if lower.starts_with("magnet:") {
         let meta = parse_magnet(&target)?;
+        // Some magnet producers include an `xs` direct torrent source. It is
+        // safe to use that source because it is ordinary bounded metainfo and
+        // still goes through the same hash checked peer downloader.
+        if let Ok(magnet_url) = Url::parse(&target) {
+            for (key, value) in magnet_url.query_pairs() {
+                if key != "xs" {
+                    continue;
+                }
+                let source = value.into_owned();
+                let Ok(source_url) = Url::parse(&source) else { continue };
+                if !matches!(source_url.scheme(), "http" | "https") {
+                    continue;
+                }
+                let request = Request::builder(source_url.as_str())
+                    .map_err(|_| DownloadParseError::Invalid("invalid magnet source"))?
+                    .max_response_body_bytes(MAX_INPUT_BYTES)
+                    .redirect_policy(RedirectPolicy::limited(4))
+                    .cancellation_token(token.clone())
+                    .build()
+                    .map_err(|_| DownloadParseError::Invalid("invalid magnet source"))?;
+                let mut client = NetworkClient::new(http.clone());
+                let response = client
+                    .execute(request)
+                    .map_err(|_| DownloadParseError::Invalid("magnet source request failed"))?;
+                if !(200..=299).contains(&response.status()) {
+                    continue;
+                }
+                let torrent = parse_torrent(response.body())?;
+                if torrent.info_hash != meta.info_hash {
+                    return Err(DownloadParseError::Invalid("magnet source hash mismatch"));
+                }
+                return download_torrent(torrent, cache_dir, http, token);
+            }
+        }
+        if !meta.trackers.is_empty() {
+            return download_magnet(meta, cache_dir, http, token);
+        }
         return Err(if meta.trackers.is_empty() {
             DownloadParseError::Invalid("magnet has no usable HTTP/UDP tracker")
         } else {
@@ -273,6 +310,131 @@ pub enum DownloadParseError {
 /// protocol. The implementation is intentionally bounded and sequential so a
 /// malformed peer cannot allocate unbounded state. HTTP trackers are queried
 /// first and each piece is verified against the SHA-1 hash in the metainfo.
+fn download_magnet(
+    meta: MagnetMeta,
+    cache_dir: &Path,
+    http: &ReqwestTransport,
+    token: CancellationToken,
+) -> Result<SpecialResolution, DownloadParseError> {
+    let mut peer_id = [0u8; 20];
+    peer_id[..PEER_ID_PREFIX.len()].copy_from_slice(PEER_ID_PREFIX);
+    peer_id[9..20].copy_from_slice(&std::process::id().to_be_bytes().repeat(3)[..11]);
+    let mut peers = Vec::new();
+    for tracker in meta.trackers.iter().take(32) {
+        if !tracker.starts_with("http://") && !tracker.starts_with("https://") {
+            continue;
+        }
+        if let Ok(found) = query_http_tracker(tracker, meta.info_hash, peer_id, http, token.clone()) {
+            for peer in found {
+                if peers.len() >= 64 { break; }
+                if !peers.contains(&peer) { peers.push(peer); }
+            }
+        }
+        if peers.len() >= 64 { break; }
+    }
+    if peers.is_empty() {
+        return Err(DownloadParseError::Invalid("magnet tracker returned no peers"));
+    }
+    for peer in peers {
+        if let Ok(info) = fetch_magnet_metadata(peer, meta.info_hash, peer_id, token.clone()) {
+            let mut metainfo = Vec::with_capacity(info.len() + 16);
+            metainfo.extend_from_slice(b"d4:info");
+            metainfo.extend_from_slice(&info);
+            metainfo.push(b'e');
+            let torrent = parse_torrent(&metainfo)?;
+            return download_torrent(torrent, cache_dir, http, token);
+        }
+    }
+    Err(DownloadParseError::Invalid("magnet metadata unavailable"))
+}
+
+fn fetch_magnet_metadata(
+    peer: SocketAddr,
+    info_hash: [u8; 20],
+    peer_id: [u8; 20],
+    token: CancellationToken,
+) -> Result<Vec<u8>, DownloadParseError> {
+    let mut stream = TcpStream::connect_timeout(&peer, std::time::Duration::from_secs(8))
+        .map_err(|_| DownloadParseError::Invalid("magnet peer connection failed"))?;
+    let timeout = std::time::Duration::from_secs(8);
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream.set_write_timeout(Some(timeout)).ok();
+    let mut handshake = Vec::with_capacity(68);
+    handshake.push(19);
+    handshake.extend_from_slice(b"BitTorrent protocol");
+    let mut reserved = [0u8; 8];
+    reserved[5] |= 0x10;
+    handshake.extend_from_slice(&reserved);
+    handshake.extend_from_slice(&info_hash);
+    handshake.extend_from_slice(&peer_id);
+    stream.write_all(&handshake).map_err(|_| DownloadParseError::Invalid("magnet handshake failed"))?;
+    let mut response = [0u8; 68];
+    stream.read_exact(&mut response).map_err(|_| DownloadParseError::Invalid("magnet handshake failed"))?;
+    if response[0] != 19 || &response[1..20] != b"BitTorrent protocol" || response[28..48] != info_hash || response[25] & 0x10 == 0 {
+        return Err(DownloadParseError::Invalid("peer has no metadata extension"));
+    }
+    let mut ext_id = None;
+    let mut metadata_size = None;
+    for _ in 0..32 {
+        token.check().map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).map_err(|_| DownloadParseError::Invalid("magnet peer timed out"))?;
+        let length = u32::from_be_bytes(header) as usize;
+        if length == 0 { continue; }
+        if length > 2 * 1024 * 1024 { return Err(DownloadParseError::Invalid("magnet peer message too large")); }
+        let mut message = vec![0u8; length];
+        stream.read_exact(&mut message).map_err(|_| DownloadParseError::Invalid("magnet peer message truncated"))?;
+        if message[0] != 20 { continue; }
+        if message.len() < 2 { continue; }
+        if message[1] == 0 {
+            let (value, end, _) = parse_value(&message[2..], 0, 0, false)?;
+            let dict = as_dict(&value)?;
+            if let Some(BValue::Dict(mapping)) = dict.get(b"m".as_slice()) {
+                if let Some(BValue::Integer(id)) = mapping.get(b"ut_metadata".as_slice()) {
+                    if *id > 0 && *id < 256 { ext_id = Some(*id as u8); }
+                }
+            }
+            if let Some(BValue::Integer(size)) = dict.get(b"metadata_size".as_slice()) {
+                if *size > 0 && (*size as usize) <= MAX_INPUT_BYTES { metadata_size = Some(*size as usize); }
+            }
+            let _ = end;
+            if let (Some(extension), Some(size)) = (ext_id, metadata_size) {
+                let pieces = (size + 16_384 - 1) / 16_384;
+                let mut output = vec![0u8; size];
+                for piece in 0..pieces {
+                    let payload = format!("d8:msg_typei0e5:piecei{piece}ee");
+                    let length = 2 + payload.len();
+                    stream.write_all(&(length as u32).to_be_bytes()).ok();
+                    stream.write_all(&[20, extension]).ok();
+                    stream.write_all(payload.as_bytes()).ok();
+                    loop {
+                        let mut block = [0u8; 4];
+                        stream.read_exact(&mut block).map_err(|_| DownloadParseError::Invalid("magnet metadata timed out"))?;
+                        let n = u32::from_be_bytes(block) as usize;
+                        if n == 0 || n > 2 * 1024 * 1024 { continue; }
+                        let mut data = vec![0u8; n];
+                        stream.read_exact(&mut data).map_err(|_| DownloadParseError::Invalid("magnet metadata truncated"))?;
+                        if data.len() < 2 || data[0] != 20 || data[1] != extension { continue; }
+                        let (header, end, _) = parse_value(&data[2..], 0, 0, false)?;
+                        let header = as_dict(&header)?;
+                        if !matches!(header.get(b"msg_type".as_slice()), Some(BValue::Integer(1))) { continue; }
+                        let start = end + 2;
+                        if start > data.len() { continue; }
+                        let chunk = &data[start..];
+                        let offset = piece * 16_384;
+                        if offset + chunk.len() <= output.len() { output[offset..offset + chunk.len()].copy_from_slice(chunk); }
+                        break;
+                    }
+                }
+                let mut hash = Sha1::new(); hash.update(&output);
+                if hash.finalize().as_slice() == info_hash { return Ok(output); }
+                return Err(DownloadParseError::Invalid("magnet metadata hash mismatch"));
+            }
+        }
+    }
+    Err(DownloadParseError::Invalid("magnet metadata handshake unavailable"))
+}
+
 fn download_torrent(
     meta: TorrentMeta,
     cache_dir: &Path,
@@ -458,7 +620,8 @@ fn download_piece_from_peer(
                 let begin = u32::from_be_bytes(message[5..9].try_into().unwrap()) as usize;
                 if index == piece_index && begin < piece_length {
                     let data = &message[9..];
-                    if begin + data.len() <= piece_length {
+                    let expected = std::cmp::min(16 * 1024, piece_length - begin);
+                    if data.len() == expected && begin + data.len() <= piece_length {
                         let block = begin / (16 * 1024);
                         if !received[block] {
                             piece[begin..begin + data.len()].copy_from_slice(data);
