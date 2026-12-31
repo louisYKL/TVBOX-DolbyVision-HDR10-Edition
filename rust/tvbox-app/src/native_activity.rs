@@ -395,6 +395,19 @@ fn migrate_legacy_hawk(
     activity: *mut c_void,
     directory: &std::path::Path,
 ) {
+    // SharedPreferences live beside the app's files directory. Avoid touching
+    // the Java activity during NativeActivity creation on a fresh install.
+    // Several vendor framework implementations expose an incomplete activity
+    // object at that point and can terminate the process on a preference call.
+    // Existing installations still take the migration path once a legacy file
+    // is present.
+    let preference_root = directory.parent().unwrap_or(directory).join("shared_prefs");
+    let has_legacy_preferences = ["Hawk.xml", "Hawk2.xml", "crypto.KEY_256.xml"]
+        .iter()
+        .any(|name| preference_root.join(name).is_file());
+    if !has_legacy_preferences {
+        return;
+    }
     let Some(vm) = vm else { return };
     if activity.is_null() {
         return;
@@ -4261,7 +4274,11 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
             ui.error(generation, "首页加载任务未启动");
         }
     }
-    let pointer = unsafe { activity_pointer_config(activity) }.unwrap_or_default();
+    // Do not call into ViewConfiguration while NativeActivity is still being
+    // assembled. Some launchers provide a transient or incomplete `clazz`
+    // reference and crash in that JNI path. The pointer tracker has bounded
+    // defaults and is fully usable before the first window callback.
+    let pointer = crate::pointer::PointerTracker::default();
     activity_ref.instance = Box::into_raw(Box::new(ActivityState {
         activity,
         shell,
