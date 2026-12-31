@@ -3994,7 +3994,9 @@ impl Backend {
                     let name = value.as_str().ok_or("备份名称无效")?;
                     if name.is_empty()
                         || name.len() > 128
-                        || name.chars().any(|character| character == '/' || character == '\\')
+                        || name
+                            .chars()
+                            .any(|character| character == '/' || character == '\\')
                         || name == "."
                         || name == ".."
                     {
