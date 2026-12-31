@@ -27,12 +27,12 @@
 //! position, straight-RGBA colors/opacity, synthetic coverage-mask bold, italic
 //! shear, underline/strikeout and bounded approximate outline/shadow/boxes.
 //! Script resolution falls back to 384x288. Auto wrapping is greedy; there is
-//! no ASS collision solver, bidi/complex shaping, embedded fonts or vector
-//! drawing. Motion, clipping, fade, blur and karaoke timing are evaluated in
-//! bounded Rust code and submitted through the GPU caption pass. `frx`/`fry`
-//! use a bounded 2-axis rotation approximation. Full `\\t` transforms,
-//! `\\org` perspective, and ASS vector paths remain reported through
-//! `cue.unsupported` so callers can make the compatibility decision explicit.
+//! no ASS collision solver, bidi/complex shaping or embedded fonts. Motion,
+//! clipping, fade, blur, karaoke, common `\\t` style transforms, bounded
+//! vector paths and `\\org` centered rotation are evaluated in Rust and
+//! submitted through the GPU caption pass. `frx`/`fry` use a bounded 2-axis
+//! perspective approximation. Complex vector holes and unsupported override
+//! tags remain reported through `cue.unsupported`.
 //! PGS preserves premultiplied RGBA/source/destination/window placement, with
 //! <=8 MiB borrowed pixels/frame and reusable 256x256 GL/staging tiles (256 KiB
 //! each). Tiles are copied/uploaded again when painting; no full bitmap clone,
