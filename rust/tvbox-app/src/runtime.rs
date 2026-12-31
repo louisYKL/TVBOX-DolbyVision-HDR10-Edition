@@ -32,6 +32,10 @@ use tvbox_network::{
 
 const COMMAND_CAPACITY: usize = 8;
 const EVENT_CAPACITY: usize = 8;
+/// Built-in sources used on a fresh installation. User supplied values and an
+/// explicit empty value always take precedence over these fallbacks.
+pub const DEFAULT_SUBSCRIPTION_URL: &str = "http://www.饭太硬.cc/tv";
+pub const DEFAULT_LIVE_URL: &str = "http://tvlive.995116.xyz/";
 #[derive(Clone)]
 pub enum Command {
     Startup,
@@ -1117,6 +1121,18 @@ impl Backend {
         Ok(value
             .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
             .filter(|value| !value.is_empty()))
+    }
+    fn live_url_is_unconfigured(&self) -> Result<bool, String> {
+        Ok(self
+            .user
+            .setting("live_url")
+            .map_err(|error| error.to_string())?
+            .is_none()
+            && self
+                .user
+                .setting("live_api_url")
+                .map_err(|error| error.to_string())?
+                .is_none())
     }
     fn save_live_url(&self, url: &str) -> Result<(), String> {
         self.remember_history("live_api_history", url, 30)?;
@@ -2628,6 +2644,37 @@ impl Backend {
                 return Ok(Event::WebDavSaved { generation });
             }
             Command::Startup => {
+                if self.subscription.is_none()
+                    && self
+                        .configuration
+                        .read()
+                        .map_err(|error| error.to_string())?
+                        .is_none()
+                {
+                    let configured = self
+                        .user
+                        .setting("api_url")
+                        .map_err(|error| error.to_string())?
+                        .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
+                        .filter(|value| !value.is_empty());
+                    let url = configured.unwrap_or_else(|| DEFAULT_SUBSCRIPTION_URL.to_owned());
+                    match self.run(generation, Command::Subscription { url }, token) {
+                        Ok(event) => return Ok(event),
+                        Err(error) => {
+                            return Ok(Event::Home {
+                                generation,
+                                data: ui::HomeData {
+                                    source: String::new(),
+                                    name: "影视仓".into(),
+                                    wallpaper: self.wallpaper_url()?,
+                                    categories: Vec::new(),
+                                    recommendations: Vec::new(),
+                                },
+                                message: format!("默认订阅加载失败，请在设置中更换地址: {error}"),
+                            });
+                        }
+                    }
+                }
                 let default_live = self
                     .user
                     .setting("DEFAULT_LOAD_LIVE")
@@ -2955,8 +3002,14 @@ impl Backend {
             Command::Live => {
                 let subscription = self.subscription.as_ref().cloned();
                 let override_url = self.configured_live_url()?;
-                let external =
-                    override_url.map(|url| serde_json::json!([{"name":"自定义直播","url":url}]));
+                let use_builtin_live = self.live_url_is_unconfigured()?;
+                let external = override_url
+                    .map(|url| serde_json::json!([{"name":"自定义直播","url":url}]))
+                    .or_else(|| {
+                        use_builtin_live.then(
+                            || serde_json::json!([{"name":"默认直播","url":DEFAULT_LIVE_URL}]),
+                        )
+                    });
                 let lives = external
                     .as_ref()
                     .or_else(|| {

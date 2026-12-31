@@ -181,6 +181,54 @@ fn legacy_room_source_rows_rehydrate_missing_runtime_urls() {
 }
 
 #[test]
+fn fresh_backend_uses_builtin_live_source_until_user_clears_it() {
+    let directory = TestDirectory::new();
+    let backend = directory.backend();
+    assert!(backend.live_url_is_unconfigured().unwrap());
+    assert!(backend.configured_live_url().unwrap().is_none());
+    drop(backend);
+    let mut backend = directory.backend();
+    backend.save_live_url("").unwrap();
+    assert!(!backend.live_url_is_unconfigured().unwrap());
+    assert!(backend.configured_live_url().unwrap().is_none());
+}
+
+#[test]
+fn startup_fetches_builtin_subscription_when_runtime_state_is_empty() {
+    let server = LocalServer::bind("127.0.0.1:0", 1, 4, |_request: &LocalRequest| {
+        LocalResponse::ok_json(
+            br#"{"sites":[{"key":"fixture-source","name":"fixture","type":1,"api":"https://example.test/api"}]}"#
+                .to_vec(),
+        )
+    })
+    .unwrap();
+    let directory = TestDirectory::new();
+    let mut backend = directory.backend();
+    backend
+        .user
+        .set_setting(
+            "api_url",
+            json!(format!("http://{}/config.json", server.local_addr())),
+        )
+        .unwrap();
+    let event = backend
+        .run(101, Command::Startup, &CancellationToken::new())
+        .unwrap();
+    assert!(matches!(
+        event,
+        Event::Items {
+            generation: 101,
+            page: Page::Sources,
+            ..
+        }
+    ));
+    assert_eq!(
+        backend.configuration.read().unwrap().unwrap()["url"],
+        format!("http://{}/config.json", server.local_addr())
+    );
+}
+
+#[test]
 fn live_aliases_and_history_survive_reopen_without_empty_history_entries() {
     let directory = TestDirectory::new();
     {

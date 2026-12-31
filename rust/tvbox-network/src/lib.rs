@@ -1731,7 +1731,17 @@ fn validate_url(value: &str) -> Result<ValidatedUrl, NetworkError> {
             "URL fragments are not requests".into(),
         ));
     }
-    Ok(ValidatedUrl(value.to_string()))
+    // Keep ordinary URLs byte-for-byte stable. Unicode DNS labels are
+    // canonicalized through the URL crate so the standard HTTP transport can
+    // resolve the resulting ASCII IDNA hostname as well as reqwest can.
+    let canonical = if authority.chars().any(|character| !character.is_ascii()) {
+        url::Url::parse(value)
+            .map_err(|_| NetworkError::InvalidUrl("invalid internationalized URL".into()))?
+            .to_string()
+    } else {
+        value.to_owned()
+    };
+    Ok(ValidatedUrl(canonical))
 }
 
 #[derive(Debug)]
@@ -1782,11 +1792,21 @@ fn parse_authority(authority: &str) -> Result<Authority, NetworkError> {
         }
         None => (authority, None),
     };
-    if host.parse::<Ipv4Addr>().is_err() && !valid_dns_name(host) {
-        return Err(NetworkError::InvalidUrl("invalid host name".into()));
-    }
+    let normalized_host = if host.parse::<Ipv4Addr>().is_ok() {
+        host.to_owned()
+    } else if valid_dns_name(host) {
+        host.to_ascii_lowercase()
+    } else {
+        // `url` applies IDNA2008 conversion and returns the ASCII form used
+        // by HTTP clients. Keep the same strict label checks after conversion
+        // so Unicode support does not widen the accepted hostname grammar.
+        match url::Host::parse(host) {
+            Ok(url::Host::Domain(domain)) if valid_dns_name(&domain) => domain,
+            _ => return Err(NetworkError::InvalidUrl("invalid host name".into())),
+        }
+    };
     Ok(Authority {
-        host: host.to_ascii_lowercase(),
+        host: normalized_host,
         port,
     })
 }
@@ -2089,6 +2109,14 @@ mod tests {
         assert!(ValidatedUrl::new("https://example.com/video.m3u8").is_ok());
         assert!(ValidatedUrl::new("file:///tmp/video").is_err());
         assert!(ValidatedUrl::new("https://user@example.com/video").is_err());
+    }
+
+    #[test]
+    fn validates_idn_http_hosts_and_normalizes_the_origin() {
+        let url = ValidatedUrl::new("http://www.饭太硬.cc/tv").unwrap();
+        let origin = origin(&url).unwrap();
+        assert!(origin.starts_with("http://www.xn--"));
+        assert!(origin.ends_with(":80"));
     }
 
     #[test]
