@@ -21,8 +21,8 @@ const PEER_ID_PREFIX: &[u8; 9] = b"-TV03020-";
 fn is_media_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [
-        ".rmvb", ".avi", ".mkv", ".flv", ".mp4", ".rm", ".vob", ".wmv", ".mov", ".3gp",
-        ".asf", ".mpg", ".mpeg", ".mpe", ".webm", ".ts", ".m4v", ".m2ts",
+        ".rmvb", ".avi", ".mkv", ".flv", ".mp4", ".rm", ".vob", ".wmv", ".mov", ".3gp", ".asf",
+        ".mpg", ".mpeg", ".mpe", ".webm", ".ts", ".m4v", ".m2ts",
     ]
     .iter()
     .any(|suffix| lower.ends_with(suffix))
@@ -527,9 +527,7 @@ fn download_torrent(
         .or_else(|| meta.files.first())
         .ok_or(DownloadParseError::Invalid("torrent has no files"))?;
     if !meta.single_file && meta.files.len() > 4096 {
-        return Err(DownloadParseError::Invalid(
-            "torrent has too many files",
-        ));
+        return Err(DownloadParseError::Invalid("torrent has too many files"));
     }
     std::fs::create_dir_all(cache_dir)
         .map_err(|_| DownloadParseError::Invalid("cache unavailable"))?;
@@ -982,7 +980,11 @@ pub fn parse_torrent(input: &[u8]) -> Result<TorrentMeta, DownloadParseError> {
 fn parse_torrent_file_path(value: &BValue) -> Result<String, DownloadParseError> {
     let parts = match value {
         BValue::List(parts) => parts,
-        _ => return Err(DownloadParseError::Invalid("torrent file path is not a list")),
+        _ => {
+            return Err(DownloadParseError::Invalid(
+                "torrent file path is not a list",
+            ))
+        }
     };
     if parts.is_empty() || parts.len() > 32 {
         return Err(DownloadParseError::Invalid("invalid torrent file path"));
@@ -990,7 +992,12 @@ fn parse_torrent_file_path(value: &BValue) -> Result<String, DownloadParseError>
     let mut output = String::new();
     for part in parts {
         let part = bytes_string(part)?;
-        if part.is_empty() || part == "." || part == ".." || part.contains('/') || part.contains('\\') {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.contains('/')
+            || part.contains('\\')
+        {
             return Err(DownloadParseError::Invalid("unsafe torrent file path"));
         }
         if output.len() + part.len() + 1 > MAX_NAME_BYTES {
