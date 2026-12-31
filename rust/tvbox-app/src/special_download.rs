@@ -1,13 +1,13 @@
 //! Bounded Rust parsers for legacy download URLs.
 //!
-//! The old application delegated these URLs to the proprietary Thunder SDK.
-//! This module keeps the URL and metadata handling in Rust so callers can
-//! select a native downloader without loading Java or a vendor JNI library.
+//! The old application delegated these URLs to a proprietary Thunder SDK.
+//! This module implements the bounded URL, metadata, tracker and peer paths
+//! in Rust without loading Java or a vendor JNI library.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use tvbox_network::{CancellationToken, NetworkClient, RedirectPolicy, Request, ReqwestTransport};
@@ -284,6 +284,131 @@ fn query_tracker(
     }
 }
 
+fn ftp_response(reader: &mut BufReader<TcpStream>) -> Result<String, DownloadParseError> {
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|_| DownloadParseError::Invalid("FTP response failed"))?;
+    if line.len() < 3 {
+        return Err(DownloadParseError::Invalid("invalid FTP response"));
+    }
+    let code = line[..3].to_owned();
+    if line.as_bytes().get(3) == Some(&b'-') {
+        loop {
+            line.clear();
+            reader
+                .read_line(&mut line)
+                .map_err(|_| DownloadParseError::Invalid("FTP multiline response failed"))?;
+            if line.starts_with(&code) && line.as_bytes().get(3) == Some(&b' ') {
+                break;
+            }
+        }
+    }
+    if !code.starts_with('1') && !code.starts_with('2') && !code.starts_with('3') {
+        return Err(DownloadParseError::Invalid("FTP command rejected"));
+    }
+    Ok(line)
+}
+
+fn ftp_download(url: &Url, token: CancellationToken) -> Result<Vec<u8>, DownloadParseError> {
+    let host = url
+        .host_str()
+        .ok_or(DownloadParseError::Invalid("FTP URL has no host"))?;
+    let port = url.port().unwrap_or(21);
+    let address = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| DownloadParseError::Invalid("FTP DNS failed"))?
+        .next()
+        .ok_or(DownloadParseError::Invalid("FTP host has no address"))?;
+    let mut stream = TcpStream::connect_timeout(&address, std::time::Duration::from_secs(8))
+        .map_err(|_| DownloadParseError::Invalid("FTP connection failed"))?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(8)))
+        .ok();
+    stream
+        .set_write_timeout(Some(std::time::Duration::from_secs(8)))
+        .ok();
+    let control = stream
+        .try_clone()
+        .map_err(|_| DownloadParseError::Invalid("FTP control setup failed"))?;
+    let mut reader = BufReader::new(control);
+    let _ = ftp_response(&mut reader)?;
+    let user = if url.username().is_empty() {
+        "anonymous"
+    } else {
+        url.username()
+    };
+    let password = url.password().unwrap_or("tvbox@example.invalid");
+    stream
+        .write_all(format!("USER {user}\r\n").as_bytes())
+        .map_err(|_| DownloadParseError::Invalid("FTP USER failed"))?;
+    let response = ftp_response(&mut reader)?;
+    if response.starts_with("331") {
+        stream
+            .write_all(format!("PASS {password}\r\n").as_bytes())
+            .map_err(|_| DownloadParseError::Invalid("FTP PASS failed"))?;
+        let _ = ftp_response(&mut reader)?;
+    }
+    stream
+        .write_all(b"TYPE I\r\n")
+        .map_err(|_| DownloadParseError::Invalid("FTP TYPE failed"))?;
+    let _ = ftp_response(&mut reader)?;
+    stream
+        .write_all(b"PASV\r\n")
+        .map_err(|_| DownloadParseError::Invalid("FTP PASV failed"))?;
+    let response = ftp_response(&mut reader)?;
+    let values = response
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(body, _)| {
+            body.split(',')
+                .filter_map(|value| value.trim().parse::<u16>().ok())
+                .collect::<Vec<_>>()
+        })
+        .filter(|values| values.len() == 6)
+        .ok_or(DownloadParseError::Invalid("FTP PASV response invalid"))?;
+    let data_address = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(
+            values[0] as u8,
+            values[1] as u8,
+            values[2] as u8,
+            values[3] as u8,
+        )),
+        values[4] * 256 + values[5],
+    );
+    let mut data = TcpStream::connect_timeout(&data_address, std::time::Duration::from_secs(8))
+        .map_err(|_| DownloadParseError::Invalid("FTP data connection failed"))?;
+    data.set_read_timeout(Some(std::time::Duration::from_secs(8)))
+        .ok();
+    let path = percent_decode(url.path())?;
+    stream
+        .write_all(format!("RETR {path}\r\n").as_bytes())
+        .map_err(|_| DownloadParseError::Invalid("FTP RETR failed"))?;
+    let response = ftp_response(&mut reader)?;
+    if !response.starts_with('1') {
+        return Err(DownloadParseError::Invalid("FTP RETR rejected"));
+    }
+    let mut body = Vec::new();
+    let mut buffer = [0u8; 32 * 1024];
+    loop {
+        token
+            .check()
+            .map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
+        let count = data
+            .read(&mut buffer)
+            .map_err(|_| DownloadParseError::Invalid("FTP data read failed"))?;
+        if count == 0 {
+            break;
+        }
+        if body.len().saturating_add(count) > MAX_INPUT_BYTES {
+            return Err(DownloadParseError::Oversized);
+        }
+        body.extend_from_slice(&buffer[..count]);
+    }
+    let _ = ftp_response(&mut reader);
+    Ok(body)
+}
+
 /// Resolve a special URL through bounded Rust download paths. Thunder URLs are
 /// decoded, torrent and magnet metadata are verified, and ordinary HTTP/FTP
 /// targets are fetched with the shared transport. ed2k remains explicit when
@@ -413,6 +538,21 @@ pub fn resolve_special(
     token
         .check()
         .map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
+    if parsed.scheme() == "ftp" {
+        let body = ftp_download(&parsed, token)?;
+        if body.is_empty() {
+            return Err(DownloadParseError::Invalid("FTP body is empty"));
+        }
+        let temporary = path.with_extension("part");
+        std::fs::write(&temporary, body)
+            .map_err(|_| DownloadParseError::Invalid("cache write failed"))?;
+        std::fs::rename(&temporary, &path)
+            .map_err(|_| DownloadParseError::Invalid("cache commit failed"))?;
+        return Ok(SpecialResolution {
+            local_path: path,
+            label: target,
+        });
+    }
     let request = Request::builder(&target)
         .map_err(|_| DownloadParseError::Invalid("invalid download URL"))?
         .max_response_body_bytes(MAX_INPUT_BYTES)

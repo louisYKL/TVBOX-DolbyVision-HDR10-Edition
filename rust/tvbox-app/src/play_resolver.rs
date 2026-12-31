@@ -8,8 +8,9 @@ use std::fmt;
 pub const MAX_SPECIAL_PLAYBACK_URL_BYTES: usize = 8 * 1024 * 1024;
 
 /// Schemes accepted by the native playback dispatcher.  Download protocols
-/// that require the removed vendor Thunder SDK remain classified explicitly so
-/// callers can show a useful error instead of treating them as HTTP URLs.
+/// that require a network downloader remain classified explicitly so callers
+/// can route them to the bounded Rust resolver instead of treating them as
+/// ordinary HTTP URLs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlaybackScheme {
     Http,
@@ -141,10 +142,10 @@ pub fn validate_special_playback_url(value: &str) -> Result<PlaybackScheme, &'st
             }
             Ok(scheme)
         }
-        PlaybackScheme::Magnet
-        | PlaybackScheme::Thunder
-        | PlaybackScheme::Torrent
-        | PlaybackScheme::Ed2k => Err("download scheme requires the Thunder SDK"),
+        PlaybackScheme::Magnet | PlaybackScheme::Thunder | PlaybackScheme::Torrent => {
+            Err("download scheme requires a reachable Rust downloader source")
+        }
+        PlaybackScheme::Ed2k => Err("ed2k download requires a reachable eDonkey source"),
         PlaybackScheme::Unsupported => Err("unsupported playback scheme"),
     }
 }
@@ -494,7 +495,7 @@ mod tests {
         assert!(validate_special_playback_url("file://remote/movie.mkv").is_err());
         assert_eq!(
             validate_special_playback_url("magnet:?xt=urn:btih:abc"),
-            Err("download scheme requires the Thunder SDK")
+            Err("download scheme requires a reachable Rust downloader source")
         );
     }
 
