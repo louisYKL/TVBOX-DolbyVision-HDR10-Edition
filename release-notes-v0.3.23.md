@@ -12,6 +12,8 @@
 
 ## Verification
 
-- Host and ARM32/ARM64 Rust checks pass with locked offline dependencies.
-- The x86_64 emulator cannot install the ARM only APKs because Android reports `INSTALL_FAILED_NO_MATCHING_ABIS`. An ARM64 system image is present but the Windows x86_64 emulator cannot run it. No emulator result is represented as an app pass.
-- Final ARM32 and ARM64 APK verification remains required before release.
+- The complete workspace test run passed with 474 tests and 0 failures using locked offline dependencies. The host log is stored at `E:\tools\toolscache\tvbox\rust-parity-host-20261231-120519-6fcf5f8a.log`.
+- ARM32 and ARM64 release checks passed without compiler warnings. The logs are stored at `E:\tools\toolscache\tvbox\rust-parity-armeabi-v7a-20261231-120519-6fcf5f8a.log` and `E:\tools\toolscache\tvbox\rust-parity-arm64-v8a-20261231-120519-6fcf5f8a.log`.
+- The final APKs contain no DEX files, use the Rust NativeActivity entry, and pass ELF class, architecture, 16 KiB alignment, signature, zip alignment, and manifest checks.
+- APK build artifacts are in `E:\tools\tvbox\artifacts\20261231-120630-d917de1cb3754c67a9f7f32146335ad0`.
+- Device and emulator execution were not used for this release. The Windows x86_64 host cannot run the ARM64 AVD, and the remote ARM adb target remained offline.
