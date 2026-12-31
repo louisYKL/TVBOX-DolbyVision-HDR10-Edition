@@ -12,7 +12,7 @@
 
 ## Verification
 
-- The complete workspace test run passed with 474 tests and 0 failures using locked offline dependencies. The host log is stored at `E:\tools\toolscache\tvbox\rust-parity-host-20261231-120519-6fcf5f8a.log`.
+- The complete workspace test run passed with 477 tests and 0 failures using locked offline dependencies, including 239 `tvbox-app` tests. The host log is stored at `E:\tools\toolscache\tvbox\rust-parity-host-20261231-120519-6fcf5f8a.log`.
 - ARM32 and ARM64 release checks passed without compiler warnings. The logs are stored at `E:\tools\toolscache\tvbox\rust-parity-armeabi-v7a-20261231-120519-6fcf5f8a.log` and `E:\tools\toolscache\tvbox\rust-parity-arm64-v8a-20261231-120519-6fcf5f8a.log`.
 - The final APKs contain no DEX files, use the Rust NativeActivity entry, and pass ELF class, architecture, 16 KiB alignment, signature, zip alignment, and manifest checks.
 - APK build artifacts are in `E:\tools\tvbox\artifacts\20261231-120630-d917de1cb3754c67a9f7f32146335ad0`.
