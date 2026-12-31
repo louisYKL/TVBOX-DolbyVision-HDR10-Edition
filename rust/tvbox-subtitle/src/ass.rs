@@ -183,6 +183,7 @@ pub struct AssTransform {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VectorPath {
     pub polygons: Vec<Vec<Point>>,
+    pub style: TextStyle,
 }
 
 /// These features were not rendered by the legacy C++/TextView ASS engine.
@@ -1123,7 +1124,10 @@ fn parse_text(
     flush(&mut state, &output, runs)?;
     if !state.drawing_text.trim().is_empty() {
         match parse_vector_path(&state.drawing_text) {
-            Ok(path) if !path.polygons.is_empty() => effects.vector = Some(path),
+            Ok(mut path) if !path.polygons.is_empty() => {
+                path.style = state.style;
+                effects.vector = Some(path)
+            }
             _ => unsupported.insert(UnsupportedFeature::VectorDrawing),
         }
     }
@@ -1372,7 +1376,10 @@ fn parse_vector_path(value: &str) -> Result<VectorPath, AssError> {
     if polygons.len() > 256 || total_points > 4096 {
         return Err(AssError::InvalidOverride);
     }
-    Ok(VectorPath { polygons })
+    Ok(VectorPath {
+        polygons,
+        style: TextStyle::default(),
+    })
 }
 
 fn split_transform_args(value: &str) -> Result<Vec<&str>, AssError> {
@@ -1708,7 +1715,6 @@ fn apply_tag(
             } else {
                 effects.rotation_y = angle;
             }
-            unsupported.insert(UnsupportedFeature::Rotation3d)
         }
         "blur" | "be" => {
             effects.blur = positive_n(value)?;
