@@ -4026,7 +4026,12 @@ void main(){
                 ASurfaceTransaction_setBufferTransparency(
                     transaction.0,
                     self.refs.control,
-                    if scene.overlay { 1 } else { 2 },
+                    // NDK enum values are TRANSPARENT=0 and OPAQUE=1. 2 is
+                    // outside the API contract and some SurfaceFlinger
+                    // implementations reject the transaction or abort while
+                    // validating it. Keep the child surface opaque for the
+                    // normal shell and transparent for overlay-only frames.
+                    if scene.overlay { 0 } else { 1 },
                 );
                 ASurfaceTransaction_setBufferAlpha(transaction.0, self.refs.control, 1.0);
                 ASurfaceTransaction_setVisibility(transaction.0, self.refs.control, 1);
