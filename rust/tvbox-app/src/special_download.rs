@@ -7,14 +7,16 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
-use url::Url;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use tvbox_network::{CancellationToken, NetworkClient, Request, ReqwestTransport, RedirectPolicy};
+use tvbox_network::{CancellationToken, NetworkClient, RedirectPolicy, Request, ReqwestTransport};
+use url::Url;
 
 pub const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_NAME_BYTES: usize = 4096;
 pub const MAX_PIECES: usize = 1_000_000;
+const PEER_ID_PREFIX: &[u8; 9] = b"-TV03020-";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BValue {
@@ -32,6 +34,7 @@ pub struct TorrentMeta {
     pub pieces: Vec<[u8; 20]>,
     pub total_length: u64,
     pub info_hash: [u8; 20],
+    pub single_file: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,8 +94,8 @@ pub fn query_http_tracker(
     http: &ReqwestTransport,
     token: CancellationToken,
 ) -> Result<Vec<SocketAddr>, DownloadParseError> {
-    let tracker = Url::parse(tracker)
-        .map_err(|_| DownloadParseError::Invalid("invalid tracker URL"))?;
+    let tracker =
+        Url::parse(tracker).map_err(|_| DownloadParseError::Invalid("invalid tracker URL"))?;
     if tracker.scheme() != "http" && tracker.scheme() != "https" {
         return Err(DownloadParseError::Invalid("tracker is not HTTP"));
     }
@@ -165,15 +168,35 @@ pub fn resolve_special(
     }
     if lower.starts_with("ed2k:") {
         let _ = parse_ed2k(&target)?;
-        return Err(DownloadParseError::Invalid("ed2k download engine is unavailable"));
+        return Err(DownloadParseError::Invalid(
+            "ed2k download engine is unavailable",
+        ));
     }
     if lower.ends_with(".torrent") || lower.contains(".torrent?") {
-        return Err(DownloadParseError::Invalid("torrent download engine is unavailable"));
+        let request = Request::builder(&target)
+            .map_err(|_| DownloadParseError::Invalid("invalid torrent URL"))?
+            .max_response_body_bytes(MAX_INPUT_BYTES)
+            .redirect_policy(RedirectPolicy::limited(4))
+            .cancellation_token(token.clone())
+            .build()
+            .map_err(|_| DownloadParseError::Invalid("invalid torrent request"))?;
+        let mut client = NetworkClient::new(http.clone());
+        let response = client
+            .execute(request)
+            .map_err(|_| DownloadParseError::Invalid("torrent request failed"))?;
+        if !(200..=299).contains(&response.status()) {
+            return Err(DownloadParseError::Invalid("torrent request returned an error"));
+        }
+        let torrent_bytes = response.into_body();
+        let meta = parse_torrent(&torrent_bytes)?;
+        return download_torrent(meta, cache_dir, http, token);
     }
     let parsed = Url::parse(&target)
         .map_err(|_| DownloadParseError::Invalid("special target is not a URL"))?;
     if !matches!(parsed.scheme(), "http" | "https" | "ftp") {
-        return Err(DownloadParseError::Invalid("unsupported special target scheme"));
+        return Err(DownloadParseError::Invalid(
+            "unsupported special target scheme",
+        ));
     }
     let name = parsed
         .path_segments()
@@ -182,14 +205,26 @@ pub fn resolve_special(
         .unwrap_or("download.bin");
     let safe_name = name
         .chars()
-        .map(|character| if character.is_ascii_alphanumeric() || ".-_".contains(character) { character } else { '_' })
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || ".-_".contains(character) {
+                character
+            } else {
+                '_'
+            }
+        })
         .collect::<String>();
-    std::fs::create_dir_all(cache_dir).map_err(|_| DownloadParseError::Invalid("cache unavailable"))?;
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|_| DownloadParseError::Invalid("cache unavailable"))?;
     let path = cache_dir.join(safe_name);
     if path.exists() {
-        return Ok(SpecialResolution { local_path: path, label: target });
+        return Ok(SpecialResolution {
+            local_path: path,
+            label: target,
+        });
     }
-    token.check().map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
+    token
+        .check()
+        .map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
     let request = Request::builder(&target)
         .map_err(|_| DownloadParseError::Invalid("invalid download URL"))?
         .max_response_body_bytes(MAX_INPUT_BYTES)
@@ -202,16 +237,25 @@ pub fn resolve_special(
         .execute(request)
         .map_err(|_| DownloadParseError::Invalid("download request failed"))?;
     if !(200..=299).contains(&response.status()) {
-        return Err(DownloadParseError::Invalid("download request returned an error"));
+        return Err(DownloadParseError::Invalid(
+            "download request returned an error",
+        ));
     }
     let body = response.into_body();
     if body.is_empty() || body.len() > MAX_INPUT_BYTES {
-        return Err(DownloadParseError::Invalid("download body is empty or oversized"));
+        return Err(DownloadParseError::Invalid(
+            "download body is empty or oversized",
+        ));
     }
     let temporary = path.with_extension("part");
-    std::fs::write(&temporary, body).map_err(|_| DownloadParseError::Invalid("cache write failed"))?;
-    std::fs::rename(&temporary, &path).map_err(|_| DownloadParseError::Invalid("cache commit failed"))?;
-    Ok(SpecialResolution { local_path: path, label: target })
+    std::fs::write(&temporary, body)
+        .map_err(|_| DownloadParseError::Invalid("cache write failed"))?;
+    std::fs::rename(&temporary, &path)
+        .map_err(|_| DownloadParseError::Invalid("cache commit failed"))?;
+    Ok(SpecialResolution {
+        local_path: path,
+        label: target,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +267,211 @@ pub enum DownloadParseError {
     Number,
     Depth,
     TrailingBytes,
+}
+
+/// Download a single file torrent with the standard BitTorrent peer wire
+/// protocol. The implementation is intentionally bounded and sequential so a
+/// malformed peer cannot allocate unbounded state. HTTP trackers are queried
+/// first and each piece is verified against the SHA-1 hash in the metainfo.
+fn download_torrent(
+    meta: TorrentMeta,
+    cache_dir: &Path,
+    http: &ReqwestTransport,
+    token: CancellationToken,
+) -> Result<SpecialResolution, DownloadParseError> {
+    if !meta.single_file {
+        return Err(DownloadParseError::Invalid(
+            "multi-file torrent downloads are unavailable",
+        ));
+    }
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|_| DownloadParseError::Invalid("cache unavailable"))?;
+    let safe_name = meta
+        .name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || ".-_".contains(character) {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let path = cache_dir.join(if safe_name.is_empty() {
+        "torrent-download.bin"
+    } else {
+        &safe_name
+    });
+    if path.exists() && std::fs::metadata(&path).map(|m| m.len() == meta.total_length).unwrap_or(false) {
+        return Ok(SpecialResolution { local_path: path, label: meta.name });
+    }
+    let mut peers = Vec::new();
+    let mut peer_id = [0u8; 20];
+    peer_id[..PEER_ID_PREFIX.len()].copy_from_slice(PEER_ID_PREFIX);
+    let pid = std::process::id().to_be_bytes();
+    peer_id[PEER_ID_PREFIX.len()..PEER_ID_PREFIX.len() + pid.len()].copy_from_slice(&pid);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos().to_be_bytes())
+        .unwrap_or_default();
+    peer_id[13..20].copy_from_slice(&now[9..16]);
+    for tracker in meta.announce.iter().take(32) {
+        if !tracker.starts_with("http://") && !tracker.starts_with("https://") {
+            continue;
+        }
+        if let Ok(found) = query_http_tracker(tracker, meta.info_hash, peer_id, http, token.clone()) {
+            for peer in found {
+                if !peers.contains(&peer) {
+                    peers.push(peer);
+                }
+            }
+        }
+        if peers.len() >= 64 {
+            break;
+        }
+    }
+    if peers.is_empty() {
+        return Err(DownloadParseError::Invalid("torrent tracker returned no peers"));
+    }
+    let temporary = path.with_extension("part");
+    let mut output = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&temporary)
+        .map_err(|_| DownloadParseError::Invalid("cache write failed"))?;
+    output
+        .set_len(meta.total_length)
+        .map_err(|_| DownloadParseError::Invalid("cache resize failed"))?;
+    for (index, expected_hash) in meta.pieces.iter().enumerate() {
+        token
+            .check()
+            .map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
+        let offset = index as u64 * meta.piece_length;
+        let expected_len = std::cmp::min(meta.piece_length, meta.total_length - offset) as usize;
+        let mut downloaded = None;
+        for peer in peers.iter().copied().take(64) {
+            if let Ok(piece) = download_piece_from_peer(
+                peer,
+                meta.info_hash,
+                peer_id,
+                index as u32,
+                expected_len,
+                token.clone(),
+            ) {
+                let mut hasher = Sha1::new();
+                hasher.update(&piece);
+                if hasher.finalize().as_slice() == expected_hash {
+                    downloaded = Some(piece);
+                    break;
+                }
+            }
+        }
+        let piece = downloaded.ok_or(DownloadParseError::Invalid("torrent piece unavailable"))?;
+        use std::io::{Seek, SeekFrom};
+        output
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| output.write_all(&piece))
+            .map_err(|_| DownloadParseError::Invalid("cache write failed"))?;
+    }
+    output
+        .sync_all()
+        .map_err(|_| DownloadParseError::Invalid("cache flush failed"))?;
+    drop(output);
+    std::fs::rename(&temporary, &path)
+        .map_err(|_| DownloadParseError::Invalid("cache commit failed"))?;
+    Ok(SpecialResolution { local_path: path, label: meta.name })
+}
+
+fn download_piece_from_peer(
+    peer: SocketAddr,
+    info_hash: [u8; 20],
+    peer_id: [u8; 20],
+    piece_index: u32,
+    piece_length: usize,
+    token: CancellationToken,
+) -> Result<Vec<u8>, DownloadParseError> {
+    let mut stream = TcpStream::connect_timeout(&peer, std::time::Duration::from_secs(8))
+        .map_err(|_| DownloadParseError::Invalid("torrent peer connection failed"))?;
+    let timeout = std::time::Duration::from_secs(8);
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream.set_write_timeout(Some(timeout)).ok();
+    let mut handshake = Vec::with_capacity(68);
+    handshake.push(19);
+    handshake.extend_from_slice(b"BitTorrent protocol");
+    handshake.extend_from_slice(&[0u8; 8]);
+    handshake.extend_from_slice(&info_hash);
+    handshake.extend_from_slice(&peer_id);
+    stream
+        .write_all(&handshake)
+        .map_err(|_| DownloadParseError::Invalid("torrent handshake failed"))?;
+    let mut response = [0u8; 68];
+    stream
+        .read_exact(&mut response)
+        .map_err(|_| DownloadParseError::Invalid("torrent handshake failed"))?;
+    if response[0] != 19 || &response[1..20] != b"BitTorrent protocol" || response[28..48] != info_hash {
+        return Err(DownloadParseError::Invalid("torrent peer hash mismatch"));
+    }
+    let mut interested = [0u8; 5];
+    interested[3] = 2;
+    interested[4] = 2;
+    stream
+        .write_all(&interested)
+        .map_err(|_| DownloadParseError::Invalid("torrent interested failed"))?;
+    let mut piece = vec![0u8; piece_length];
+    let mut received = vec![false; (piece_length + 16 * 1024 - 1) / (16 * 1024)];
+    let mut complete = 0usize;
+    let mut unchoked = false;
+    while complete < piece_length {
+        token
+            .check()
+            .map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
+        if unchoked {
+            for (block, done) in received.iter().enumerate() {
+                if *done {
+                    continue;
+                }
+                let begin = block * 16 * 1024;
+                let length = std::cmp::min(16 * 1024, piece_length - begin);
+                let mut request = [0u8; 17];
+                request[..4].copy_from_slice(&13u32.to_be_bytes());
+                request[4] = 6;
+                request[5..9].copy_from_slice(&piece_index.to_be_bytes());
+                request[9..13].copy_from_slice(&(begin as u32).to_be_bytes());
+                request[13..17].copy_from_slice(&(length as u32).to_be_bytes());
+                stream.write_all(&request).map_err(|_| DownloadParseError::Invalid("torrent request failed"))?;
+            }
+        }
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).map_err(|_| DownloadParseError::Invalid("torrent peer timed out"))?;
+        let length = u32::from_be_bytes(header) as usize;
+        if length == 0 { continue; }
+        if length > 2 * 1024 * 1024 { return Err(DownloadParseError::Invalid("torrent peer message too large")); }
+        let mut message = vec![0u8; length];
+        stream.read_exact(&mut message).map_err(|_| DownloadParseError::Invalid("torrent peer message truncated"))?;
+        match message[0] {
+            0 => return Err(DownloadParseError::Invalid("torrent peer choked")),
+            1 => unchoked = true,
+            7 if message.len() >= 9 => {
+                let index = u32::from_be_bytes(message[1..5].try_into().unwrap());
+                let begin = u32::from_be_bytes(message[5..9].try_into().unwrap()) as usize;
+                if index == piece_index && begin < piece_length {
+                    let data = &message[9..];
+                    if begin + data.len() <= piece_length {
+                        let block = begin / (16 * 1024);
+                        if !received[block] {
+                            piece[begin..begin + data.len()].copy_from_slice(data);
+                            received[block] = true;
+                            complete += data.len();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(piece)
 }
 
 impl std::fmt::Display for DownloadParseError {
@@ -344,7 +593,9 @@ pub fn parse_torrent(input: &[u8]) -> Result<TorrentMeta, DownloadParseError> {
     let dict = as_dict(&value)?;
     let info = dict
         .get(b"info".as_slice())
-        .ok_or(DownloadParseError::Invalid("torrent has no info dictionary"))?;
+        .ok_or(DownloadParseError::Invalid(
+            "torrent has no info dictionary",
+        ))?;
     let info_dict = as_dict(info)?;
     let name = bytes_string(
         info_dict
@@ -360,14 +611,17 @@ pub fn parse_torrent(input: &[u8]) -> Result<TorrentMeta, DownloadParseError> {
             .ok_or(DownloadParseError::Invalid("torrent has no piece length"))?,
     )? as u64;
     if !(16 * 1024..=16 * 1024 * 1024).contains(&piece_length) {
-        return Err(DownloadParseError::Invalid("torrent piece length is out of range"));
+        return Err(DownloadParseError::Invalid(
+            "torrent piece length is out of range",
+        ));
     }
     let piece_bytes = bytes(
         info_dict
             .get(b"pieces".as_slice())
             .ok_or(DownloadParseError::Invalid("torrent has no pieces"))?,
     )?;
-    if piece_bytes.is_empty() || piece_bytes.len() % 20 != 0 || piece_bytes.len() / 20 > MAX_PIECES {
+    if piece_bytes.is_empty() || piece_bytes.len() % 20 != 0 || piece_bytes.len() / 20 > MAX_PIECES
+    {
         return Err(DownloadParseError::Invalid("invalid torrent piece hashes"));
     }
     let mut pieces = Vec::with_capacity(piece_bytes.len() / 20);
@@ -400,6 +654,7 @@ pub fn parse_torrent(input: &[u8]) -> Result<TorrentMeta, DownloadParseError> {
         }
         total
     };
+    let single_file = info_dict.contains_key(b"length".as_slice());
     if total_length == 0 || total_length > 128 * 1024 * 1024 * 1024 {
         return Err(DownloadParseError::Invalid("torrent size is out of range"));
     }
@@ -415,6 +670,7 @@ pub fn parse_torrent(input: &[u8]) -> Result<TorrentMeta, DownloadParseError> {
         pieces,
         total_length,
         info_hash,
+        single_file,
     })
 }
 
@@ -441,7 +697,9 @@ fn collect_announces(dict: &BTreeMap<Vec<u8>, BValue>) -> Vec<String> {
     output
 }
 
-fn parse_root(input: &[u8]) -> Result<(BValue, usize, Option<std::ops::Range<usize>>), DownloadParseError> {
+fn parse_root(
+    input: &[u8],
+) -> Result<(BValue, usize, Option<std::ops::Range<usize>>), DownloadParseError> {
     let (value, end, info_range) = parse_value(input, 0, 0, true)?;
     Ok((value, end, info_range))
 }
@@ -581,7 +839,9 @@ fn decode_btih(value: &str) -> Result<[u8; 20], DownloadParseError> {
             bits &= (1 << bit_count) - 1;
         }
     }
-    output.try_into().map_err(|_| DownloadParseError::Invalid("magnet btih must be 20 bytes"))
+    output
+        .try_into()
+        .map_err(|_| DownloadParseError::Invalid("magnet btih must be 20 bytes"))
 }
 fn decode_hex<const N: usize>(value: &str) -> Result<[u8; N], DownloadParseError> {
     if value.len() != N * 2 {
@@ -636,7 +896,9 @@ mod tests {
         assert_eq!(torrent.piece_length, 16384);
         assert_eq!(torrent.announce, vec!["http://tracker".to_string()]);
         let mut hasher = Sha1::new();
-        hasher.update(b"d4:name4:test6:lengthi4e12:piece lengthi16384e6:pieces20:01234567890123456789e");
+        hasher.update(
+            b"d4:name4:test6:lengthi4e12:piece lengthi16384e6:pieces20:01234567890123456789e",
+        );
         assert_eq!(torrent.info_hash, hasher.finalize().as_slice());
     }
 
@@ -654,12 +916,17 @@ mod tests {
     fn decodes_thunder_framing() {
         let encoded = STANDARD.encode(b"AAhttp://example.com/movie.mp4ZZ");
         let value = format!("thunder://{encoded}");
-        assert_eq!(decode_thunder_url(&value).unwrap(), "http://example.com/movie.mp4");
+        assert_eq!(
+            decode_thunder_url(&value).unwrap(),
+            "http://example.com/movie.mp4"
+        );
     }
 
     #[test]
     fn parses_ed2k_file_link() {
-        let parsed = parse_ed2k("ed2k://|file|movie%20one.mkv|42|000102030405060708090a0b0c0d0e0f|/").unwrap();
+        let parsed =
+            parse_ed2k("ed2k://|file|movie%20one.mkv|42|000102030405060708090a0b0c0d0e0f|/")
+                .unwrap();
         assert_eq!(parsed.name, "movie one.mkv");
         assert_eq!(parsed.size, 42);
         assert_eq!(parsed.hash[15], 15);
