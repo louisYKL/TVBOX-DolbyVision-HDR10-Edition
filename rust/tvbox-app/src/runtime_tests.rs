@@ -5,6 +5,10 @@ use std::sync::atomic::AtomicUsize;
 use tvbox_config::user_state::LibraryRecord;
 use tvbox_network::{LocalRequest, LocalResponse, LocalServer};
 
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 pub(super) struct TestDirectory(PathBuf);
 impl TestDirectory {
     pub(super) fn new() -> Self {
@@ -191,6 +195,31 @@ fn fresh_backend_uses_builtin_live_source_until_user_clears_it() {
     backend.save_live_url("").unwrap();
     assert!(!backend.live_url_is_unconfigured().unwrap());
     assert!(backend.configured_live_url().unwrap().is_none());
+}
+
+#[test]
+fn legacy_config_envelopes_are_unwrapped_before_subscription_parse() {
+    let token = CancellationToken::new();
+    let context = tvbox_compat::crypto::CryptoContext::new(&token);
+    let key = legacy_right_pad("fixture").unwrap();
+    let plain = br#"{"sites":[]}"#;
+    let encrypted =
+        tvbox_compat::crypto::aes_bytes("AES/ECB/PKCS7", true, plain, &key, None, &context)
+            .unwrap();
+    let encoded = hex_encode(&encrypted);
+    assert_eq!(
+        legacy_config_content(encoded.as_bytes(), Some("fixture"), &token).unwrap(),
+        plain
+    );
+    let b64 = tvbox_compat::crypto::encode_base64(plain, &context).unwrap();
+    let wrapped = format!("ABCDEFG0**{b64}");
+    assert_eq!(
+        legacy_config_content(wrapped.as_bytes(), None, &token).unwrap(),
+        plain
+    );
+    let (request, key) = legacy_config_url("http://example.test/tv;pk;fixture").unwrap();
+    assert_eq!(request, "http://example.test/tv");
+    assert_eq!(key.as_deref(), Some("fixture"));
 }
 
 #[test]

@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use tvbox_compat::crypto::{aes_bytes, decode_base64, CryptoContext};
 use tvbox_compat::jar::{
     JarArtifact, JarCache, JarCall, JarOutput, JarPlatform, JarPool, JarReference, JarSource,
 };
@@ -36,6 +37,121 @@ const EVENT_CAPACITY: usize = 8;
 /// explicit empty value always take precedence over these fallbacks.
 pub const DEFAULT_SUBSCRIPTION_URL: &str = "http://www.饭太硬.cc/tv";
 pub const DEFAULT_LIVE_URL: &str = "http://tvlive.995116.xyz/";
+
+const MAX_WRAPPED_CONFIG_BYTES: usize = tvbox_config::MAX_DOCUMENT;
+
+fn legacy_config_url(value: &str) -> Result<(String, Option<String>), String> {
+    let Some((base, key)) = value.split_once(";pk;") else {
+        return Ok((value.to_owned(), None));
+    };
+    if base.is_empty() || key.is_empty() || key.len() > 256 || key.contains(';') {
+        return Err("订阅密钥无效".into());
+    }
+    tvbox_network::ValidatedUrl::new(base).map_err(|error| error.to_string())?;
+    Ok((base.to_owned(), Some(key.to_owned())))
+}
+
+fn legacy_right_pad(value: &str) -> Option<Vec<u8>> {
+    let value = value.trim();
+    if value.len() > 16 {
+        return Some(value.as_bytes()[..16].to_vec());
+    }
+    let mut output = value.as_bytes().to_vec();
+    output.resize(16, b'0');
+    Some(output)
+}
+
+fn legacy_hex(value: &str) -> Result<Vec<u8>, String> {
+    if value.is_empty() || value.len() % 2 != 0 || value.len() > MAX_WRAPPED_CONFIG_BYTES * 2 {
+        return Err("加密订阅数据长度无效".into());
+    }
+    let mut output = Vec::with_capacity(value.len() / 2);
+    let bytes = value.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let high = (pair[0] as char)
+            .to_digit(16)
+            .ok_or("加密订阅数据不是十六进制")?;
+        let low = (pair[1] as char)
+            .to_digit(16)
+            .ok_or("加密订阅数据不是十六进制")?;
+        output.push(((high << 4) | low) as u8);
+    }
+    Ok(output)
+}
+
+fn legacy_json_object(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .is_some_and(|value| value.is_object())
+}
+
+/// Decode the encrypted/base64 configuration envelopes accepted by the old
+/// Java ApiConfig.FindResult helper. Plain JSON remains byte-for-byte intact.
+fn legacy_config_content(
+    input: &[u8],
+    key: Option<&str>,
+    token: &CancellationToken,
+) -> Result<Vec<u8>, String> {
+    if input.len() > MAX_WRAPPED_CONFIG_BYTES {
+        return Err("订阅响应超过大小限制".into());
+    }
+    if legacy_json_object(input) {
+        return Ok(input.to_vec());
+    }
+    let mut content = input.to_vec();
+    let text = std::str::from_utf8(&content).map_err(|_| "订阅响应不是 UTF-8")?;
+    let marker = text.as_bytes().windows(10).position(|window| {
+        window[8..] == *b"**"
+            && window[..8]
+                .iter()
+                .all(|byte| byte.is_ascii_alphabetic() || *byte == b'0')
+    });
+    if let Some(index) = marker {
+        let encoded = &text[index + 10..];
+        let context = CryptoContext::new(token);
+        content = decode_base64(encoded, &context).map_err(|error| error.to_string())?;
+    }
+    if token.is_cancelled() {
+        return Err("请求已取消".into());
+    }
+    let text = std::str::from_utf8(&content).map_err(|_| "订阅响应不是 UTF-8")?;
+    if text.starts_with("2423") {
+        let marker = text.find("2324").ok_or("加密订阅头无效")?;
+        let end = text.len().checked_sub(26).ok_or("加密订阅头过短")?;
+        if marker + 4 >= end {
+            return Err("加密订阅数据为空".into());
+        }
+        let cipher = legacy_hex(&text[marker + 4..end])?;
+        let decoded_header = legacy_hex(text)?;
+        let header = std::str::from_utf8(&decoded_header).map_err(|_| "加密订阅头不是 UTF-8")?;
+        let key_start = header.find("$#").ok_or("加密订阅密钥缺失")? + 2;
+        let key_end = header[key_start..]
+            .find("#$")
+            .map(|offset| key_start + offset)
+            .ok_or("加密订阅密钥缺失")?;
+        let aes_key = legacy_right_pad(&header[key_start..key_end]).ok_or("加密订阅密钥无效")?;
+        let iv_start = header.len().checked_sub(13).ok_or("加密订阅向量缺失")?;
+        let iv = legacy_right_pad(&header[iv_start..]).ok_or("加密订阅向量无效")?;
+        let context = CryptoContext::new(token);
+        return aes_bytes(
+            "AES/CBC/PKCS7",
+            false,
+            &cipher,
+            &aes_key,
+            Some(&iv),
+            &context,
+        )
+        .map_err(|error| error.to_string());
+    }
+    if let Some(key) = key {
+        let cipher = legacy_hex(text)?;
+        let aes_key = legacy_right_pad(key).ok_or("订阅密钥无效")?;
+        let context = CryptoContext::new(token);
+        return aes_bytes("AES/ECB/PKCS7", false, &cipher, &aes_key, None, &context)
+            .map_err(|error| error.to_string());
+    }
+    Ok(content)
+}
 #[derive(Clone)]
 pub enum Command {
     Startup,
@@ -3052,8 +3168,9 @@ impl Backend {
                             .map(|(_, value)| value.into_owned())
                             .ok_or("直播代理 URL 缺少地址")?;
                     }
-                    let base = url::Url::parse(&url).map_err(|_| "直播 URL 无效")?;
-                    let request = Request::builder(&url)
+                    let (request_url, config_key) = legacy_config_url(&url)?;
+                    let base = url::Url::parse(&request_url).map_err(|_| "直播 URL 无效")?;
+                    let request = Request::builder(&request_url)
                         .map_err(|error| error.to_string())?
                         .max_response_body_bytes(crate::live::MAX_LIVE_BYTES)
                         .cancellation_token(network_token(token))
@@ -3065,7 +3182,9 @@ impl Backend {
                     if !(200..=299).contains(&response.status()) {
                         return Err(format!("直播配置返回 HTTP {}", response.status()));
                     }
-                    match crate::live::parse(response.body(), Some(&base)) {
+                    let body =
+                        legacy_config_content(response.body(), config_key.as_deref(), token)?;
+                    match crate::live::parse(&body, Some(&base)) {
                         Ok(mut loaded) => channels.append(&mut loaded),
                         Err(crate::live::LiveError::HlsPlaylist) => {
                             channels.push(crate::live::Channel {
@@ -3075,7 +3194,7 @@ impl Backend {
                                     .unwrap_or("直播")
                                     .into(),
                                 group: String::new(),
-                                urls: vec![url],
+                                urls: vec![request_url],
                                 logo: None,
                                 epg_id: None,
                                 epg_now: None,
@@ -3168,7 +3287,8 @@ impl Backend {
                     });
                 }
                 self.remember_history("api_history", &url, 30)?;
-                let request = Request::builder(&url)
+                let (request_url, config_key) = legacy_config_url(&url)?;
+                let request = Request::builder(&request_url)
                     .map_err(|error| error.to_string())?
                     .max_response_body_bytes(tvbox_config::MAX_DOCUMENT)
                     .cancellation_token(network_token(token))
@@ -3180,7 +3300,8 @@ impl Backend {
                 if !(200..=299).contains(&response.status()) {
                     return Err(format!("订阅返回 HTTP {}", response.status()));
                 }
-                let subscription = Subscription::parse(&url, response.body())
+                let body = legacy_config_content(response.body(), config_key.as_deref(), token)?;
+                let subscription = Subscription::parse(&request_url, &body)
                     .map_err(|error| format!("订阅无效: {error:?}"))?;
                 if token.is_cancelled() {
                     return Err("请求已取消".into());
