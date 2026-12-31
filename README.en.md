@@ -17,6 +17,7 @@ Previous statements that 0.3.16 completed a “100% Rust rewrite” and all perf
 - The player exposes Assrt subtitle search, detail file listings, and safe downloads. ASS fade, motion, karaoke, blur, rectangular clips, common `\\t` transforms, vector drawing with even odd holes across contours, and `\\org` origin rotation enter the bounded GPU subtitle path. Unknown override tags remain explicit compatibility states.
 - FTP and bounded data URLs use FFmpeg direct protocols. Thunder URLs decode into bounded HTTP downloads. magnet supports BEP9 metadata and HTTP/UDP trackers, including IPv4 and IPv6 compact peers. Single file torrents and selected files from multi file torrents use the Rust peer wire downloader with SHA-1 verification. eD2k links support direct peers, classic server source queries, peer source exchange, packed-frame decoding, part MD4 and final hash verification. Kad DHT, encrypted handshakes, AICH, UDP reask and complex multi-source recovery remain explicit compatibility boundaries.
 - Host regressions and ARM32/ARM64 Rust checks pass for 0.3.23. Device installation and media-source validation are left to the maintainer after downloading the APKs.
+- On first launch without a saved subscription, the app uses `http://www.饭太硬.cc/tv` for VOD and `http://tvlive.995116.xyz/` for live TV. Saved addresses take priority, and clearing them does not silently restore a default.
 
 See [PARITY.md](PARITY.md). Static source and dual ABI checks are complete for this release. Device installation and media-source validation are left to the maintainer after download.
 
@@ -72,4 +73,4 @@ See [BUILD_ENV.md](BUILD_ENV.md). The active Claude session's own C-drive runtim
 
 [Contributing](CONTRIBUTING.md) · [Support](SUPPORT.md) · [Security](SECURITY.md)
 
-No media catalog, live playlist, or subscription is bundled. Use content you are authorized to access. `tvOS`, `iOS`, `Apple TV`, `Dolby Vision`, `HDR10`, and `HDR10+` belong to their respective owners.
+No media catalog is bundled. The first launch provides the public subscription URLs above as defaults. Their remote content can be replaced or cleared in settings. Use content you are authorized to access. `tvOS`, `iOS`, `Apple TV`, `Dolby Vision`, `HDR10`, and `HDR10+` belong to their respective owners.

@@ -51,7 +51,7 @@ try {
     $tools = Join-Path $env:ANDROID_HOME 'build-tools\34.0.0'
     $expected = @{'arm32' = 'armeabi-v7a'; 'arm64' = 'arm64-v8a'}
     $verified = foreach ($apk in ($packages | Sort-Object Name)) {
-        if ($apk.Name -notmatch '^TVBox_v0\.3\.22_(arm32|arm64)\.apk$') { throw "Unexpected APK name: $($apk.Name)" }
+        if ($apk.Name -notmatch '^TVBox_v0\.3\.23_(arm32|arm64)\.apk$') { throw "Unexpected APK name: $($apk.Name)" }
         $variant = $Matches[1]
         $abi = $expected[$variant]
         if (!$abi) { throw "Duplicate ABI: $variant" }

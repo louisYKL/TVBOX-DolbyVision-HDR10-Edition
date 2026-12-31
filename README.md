@@ -21,6 +21,7 @@
 - 播放页提供 Assrt 字幕搜索、详情文件列表和安全下载。ASS 的淡入淡出、移动、卡拉 OK、模糊、矩形裁剪、常见 `\\t` 变换、vector drawing、多个轮廓的 even-odd 洞填充和 `\\org` 原点旋转进入有界 GPU 字幕绘制路径。未知覆盖标签仍明确报告兼容状态。
 - FTP 与有界 data URL 通过 FFmpeg direct protocol 播放。Thunder URL 会解码后走有界 HTTP 下载，magnet 支持 BEP9 元数据和 HTTP/UDP tracker，单文件与选定文件的 torrent 通过 Rust peer wire 下载并做 SHA-1 校验。ed2k 链接支持 direct source、经典 server source query、peer source exchange、压缩帧、part MD4 和最终 hash 校验。Kad DHT、加密握手、AICH、UDP reask 和复杂多源恢复保留明确兼容边界。
 - 0.3.23 的主机回归和 ARM32/ARM64 条件编译检查已通过。设备安装与媒体源验证由维护者在获取 APK 后执行。
+- 首次启动在没有已保存订阅时使用点播订阅 `http://www.饭太硬.cc/tv`，直播入口使用 `http://tvlive.995116.xyz/`。保存过的地址优先，用户清空后不会自动覆盖。
 
 详见 [PARITY.md](PARITY.md)。本版本的静态源码和双 ABI 检查已完成，设备安装与媒体源验收由维护者在下载后执行。
 
@@ -78,5 +79,5 @@ APK 入口为 `android.app.NativeActivity`，当前打包配置 `android:hasCode
 ## 协作与说明
 
 - [贡献指南](CONTRIBUTING.md) · [支持与反馈](SUPPORT.md) · [安全策略](SECURITY.md)
-- 本项目不内置影视内容、直播源或订阅源；请使用你有权访问的内容。
+- 本项目不内置影视内容。首次启动提供上述公开订阅地址作为默认配置，实际内容由远端地址返回并可在设置中替换或清除，请使用你有权访问的内容。
 - `tvOS`、`iOS`、`Apple TV`、`Dolby Vision`、`HDR10`、`HDR10+` 等名称归各自权利人所有。
