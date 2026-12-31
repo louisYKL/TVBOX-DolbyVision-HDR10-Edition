@@ -339,6 +339,15 @@ fn ftp_download(url: &Url, token: CancellationToken) -> Result<Vec<u8>, Download
         url.username()
     };
     let password = url.password().unwrap_or("tvbox@example.invalid");
+    if [user, password].iter().any(|value| {
+        value
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b'\r' || byte == b'\n')
+    }) {
+        return Err(DownloadParseError::Invalid(
+            "FTP credentials contain controls",
+        ));
+    }
     stream
         .write_all(format!("USER {user}\r\n").as_bytes())
         .map_err(|_| DownloadParseError::Invalid("FTP USER failed"))?;
@@ -381,6 +390,12 @@ fn ftp_download(url: &Url, token: CancellationToken) -> Result<Vec<u8>, Download
     data.set_read_timeout(Some(std::time::Duration::from_secs(8)))
         .ok();
     let path = percent_decode(url.path())?;
+    if path
+        .bytes()
+        .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+    {
+        return Err(DownloadParseError::Invalid("FTP path contains controls"));
+    }
     stream
         .write_all(format!("RETR {path}\r\n").as_bytes())
         .map_err(|_| DownloadParseError::Invalid("FTP RETR failed"))?;
