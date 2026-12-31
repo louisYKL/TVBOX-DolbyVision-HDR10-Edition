@@ -856,6 +856,8 @@ mod android {
         appearance: i32,
         effect: i32,
         clip: i32,
+        transform: i32,
+        origin: i32,
     }
     const BITMAP_TILE: usize = 256;
     struct CaptionGlyph {
@@ -1146,6 +1148,8 @@ mod android {
         caption_lines: Vec<CaptionLine>,
         caption_effect: [f32; 4],
         caption_clip: [f32; 4],
+        caption_transform: [f32; 4],
+        caption_origin: [f32; 2],
         uniforms: Uniforms,
         width: u32,
         height: u32,
@@ -1175,6 +1179,8 @@ mod android {
                 caption_lines: Vec::new(),
                 caption_effect: [0.0; 4],
                 caption_clip: [0.0; 4],
+                caption_transform: [0.0; 4],
+                caption_origin: [-1.0; 2],
                 uniforms: Uniforms {
                     screen: -1,
                     rect: -1,
@@ -1188,6 +1194,8 @@ mod android {
                     appearance: -1,
                     effect: -1,
                     clip: -1,
+                    transform: -1,
+                    origin: -1,
                 },
                 width,
                 height,
@@ -1267,6 +1275,8 @@ mod android {
                 appearance: uniform!("appearance"),
                 effect: uniform!("effect"),
                 clip: uniform!("clip_rect"),
+                transform: uniform!("caption_transform"),
+                origin: uniform!("caption_origin"),
             };
             let quad: [f32; 12] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
             unsafe {
@@ -1449,6 +1459,8 @@ mod android {
             }
             self.caption_effect = [0.0; 4];
             self.caption_clip = [0.0; 4];
+            self.caption_transform = [0.0; 4];
+            self.caption_origin = [-1.0; 2];
             self.paint_screen(scene, fonts)?;
             if let Some((overlay, video)) = subtitles {
                 self.subtitles(fonts, overlay, video)?;
@@ -3126,6 +3138,18 @@ mod android {
                 spec.blur.clamp(0.0, 8.0),
                 if spec.inverse_clip { 1.0 } else { 0.0 },
             ];
+            self.caption_transform = [
+                self.caption_effect[0],
+                self.caption_effect[1],
+                spec.style.rotation_z.to_radians(),
+                1.0,
+            ];
+            self.caption_origin = spec.layout.origin.map_or([-1.0, -1.0], |origin| {
+                [
+                    spec.video.x + origin.x * spec.scale[0] + spec.offset[0],
+                    spec.video.y + origin.y * spec.scale[1] + spec.offset[1],
+                ]
+            });
             self.caption_clip = spec.clip.map_or([0.0; 4], |clip| {
                 [clip.x, clip.y, clip.x + clip.w, clip.y + clip.h]
             });
@@ -3461,6 +3485,18 @@ mod android {
                     glUniform1f(self.uniforms.slant, 0.0);
                     glUniform4f(self.uniforms.effect, 0.0, 0.0, 0.0, 0.0);
                     glUniform4f(self.uniforms.clip, 0.0, 0.0, 0.0, 0.0);
+                    glUniform4f(
+                        self.uniforms.transform,
+                        self.caption_transform[0],
+                        self.caption_transform[1],
+                        self.caption_transform[2],
+                        self.caption_transform[3],
+                    );
+                    glUniform2f(
+                        self.uniforms.origin,
+                        self.caption_origin[0],
+                        self.caption_origin[1],
+                    );
                     glDrawArrays(0x0004, 0, vertices.len() as i32);
                 }
             }
@@ -3504,6 +3540,18 @@ mod android {
                     self.caption_clip[1],
                     self.caption_clip[2],
                     self.caption_clip[3],
+                );
+                glUniform4f(
+                    self.uniforms.transform,
+                    self.caption_transform[0],
+                    self.caption_transform[1],
+                    self.caption_transform[2],
+                    self.caption_transform[3],
+                );
+                glUniform2f(
+                    self.uniforms.origin,
+                    self.caption_origin[0],
+                    self.caption_origin[1],
                 );
                 glDrawArrays(0x0004, 0, 6);
             }
@@ -3713,7 +3761,7 @@ mod android {
         // AHardwareBuffer row zero is the compositor's top row. Map logical
         // y-down coordinates to GL's bottom row rather than flipping the child
         // SurfaceControl (which would also flip the source crop).
-        let vertex = shader(0x8B31, b"attribute vec2 position; uniform vec2 screen; uniform vec4 rect; uniform vec2 uv_size; uniform float slant; uniform vec4 effect; varying mediump vec2 uv; varying mediump vec2 screen_pos; void main(){vec2 q=position-vec2(0.5); float cx=cos(effect.y); float cy=cos(effect.x); float sx=sin(effect.y); float sy=sin(effect.x); q.x= q.x*cy + q.y*sx*0.25; q.y= q.y*cx + q.x*sy*0.25; vec2 p=rect.xy+rect.zw*(q+vec2(0.5)); p.x+=(1.0-position.y)*slant; screen_pos=p; gl_Position=vec4(p/screen*2.0-1.0,0.0,1.0); uv=position*uv_size;}")?;
+        let vertex = shader(0x8B31, b"attribute vec2 position; uniform vec2 screen; uniform vec4 rect; uniform vec2 uv_size; uniform float slant; uniform vec4 effect; uniform vec4 caption_transform; uniform vec2 caption_origin; varying mediump vec2 uv; varying mediump vec2 screen_pos; void main(){vec2 q=position-vec2(0.5); float cx=cos(caption_transform.y); float cy=cos(caption_transform.x); float sx=sin(caption_transform.y); float sy=sin(caption_transform.x); q.x=q.x*cy+q.y*sx*0.25; q.y=q.y*cx+q.x*sy*0.25; vec2 p=rect.xy+rect.zw*(q+vec2(0.5)); p.x+=(1.0-position.y)*slant; vec2 center=caption_origin; if(center.x < -0.5){center=rect.xy+rect.zw*0.5;} vec2 d=p-center; float cz=cos(caption_transform.z); float sz=sin(caption_transform.z); p=center+vec2(d.x*cz-d.y*sz,d.x*sz+d.y*cz); screen_pos=p; gl_Position=vec4(p/screen*2.0-1.0,0.0,1.0); uv=position*uv_size;}")?;
         let fragment = shader(0x8B30, br#"
 precision mediump float;
 uniform vec4 color;
