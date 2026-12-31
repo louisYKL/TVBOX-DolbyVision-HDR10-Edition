@@ -187,7 +187,7 @@ fn fresh_backend_uses_builtin_live_source_until_user_clears_it() {
     assert!(backend.live_url_is_unconfigured().unwrap());
     assert!(backend.configured_live_url().unwrap().is_none());
     drop(backend);
-    let mut backend = directory.backend();
+    let backend = directory.backend();
     backend.save_live_url("").unwrap();
     assert!(!backend.live_url_is_unconfigured().unwrap());
     assert!(backend.configured_live_url().unwrap().is_none());
