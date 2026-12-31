@@ -18,6 +18,16 @@ pub const MAX_NAME_BYTES: usize = 4096;
 pub const MAX_PIECES: usize = 1_000_000;
 const PEER_ID_PREFIX: &[u8; 9] = b"-TV03020-";
 
+fn is_media_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        ".rmvb", ".avi", ".mkv", ".flv", ".mp4", ".rm", ".vob", ".wmv", ".mov", ".3gp",
+        ".asf", ".mpg", ".mpeg", ".mpe", ".webm", ".ts", ".m4v", ".m2ts",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BValue {
     Integer(i64),
@@ -35,6 +45,14 @@ pub struct TorrentMeta {
     pub total_length: u64,
     pub info_hash: [u8; 20],
     pub single_file: bool,
+    pub files: Vec<TorrentFile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TorrentFile {
+    pub path: String,
+    pub length: u64,
+    pub offset: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -354,7 +372,8 @@ fn download_magnet(
             metainfo.extend_from_slice(b"d4:info");
             metainfo.extend_from_slice(&info);
             metainfo.push(b'e');
-            let torrent = parse_torrent(&metainfo)?;
+            let mut torrent = parse_torrent(&metainfo)?;
+            torrent.announce = meta.trackers;
             return download_torrent(torrent, cache_dir, http, token);
         }
     }
@@ -501,15 +520,24 @@ fn download_torrent(
     http: &ReqwestTransport,
     token: CancellationToken,
 ) -> Result<SpecialResolution, DownloadParseError> {
-    if !meta.single_file {
+    let selected = meta
+        .files
+        .iter()
+        .find(|file| is_media_name(&file.path))
+        .or_else(|| meta.files.first())
+        .ok_or(DownloadParseError::Invalid("torrent has no files"))?;
+    if !meta.single_file && meta.files.len() > 4096 {
         return Err(DownloadParseError::Invalid(
-            "multi-file torrent downloads are unavailable",
+            "torrent has too many files",
         ));
     }
     std::fs::create_dir_all(cache_dir)
         .map_err(|_| DownloadParseError::Invalid("cache unavailable"))?;
-    let safe_name = meta
-        .name
+    let safe_name = selected
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&meta.name)
         .chars()
         .map(|character| {
             if character.is_ascii_alphanumeric() || ".-_".contains(character) {
@@ -526,12 +554,12 @@ fn download_torrent(
     });
     if path.exists()
         && std::fs::metadata(&path)
-            .map(|m| m.len() == meta.total_length)
+            .map(|m| m.len() == selected.length)
             .unwrap_or(false)
     {
         return Ok(SpecialResolution {
             local_path: path,
-            label: meta.name,
+            label: selected.path.clone(),
         });
     }
     let mut peers = Vec::new();
@@ -574,7 +602,7 @@ fn download_torrent(
         .open(&temporary)
         .map_err(|_| DownloadParseError::Invalid("cache write failed"))?;
     output
-        .set_len(meta.total_length)
+        .set_len(selected.length)
         .map_err(|_| DownloadParseError::Invalid("cache resize failed"))?;
     for (index, expected_hash) in meta.pieces.iter().enumerate() {
         token
@@ -601,11 +629,20 @@ fn download_torrent(
             }
         }
         let piece = downloaded.ok_or(DownloadParseError::Invalid("torrent piece unavailable"))?;
-        use std::io::{Seek, SeekFrom};
-        output
-            .seek(SeekFrom::Start(offset))
-            .and_then(|_| output.write_all(&piece))
-            .map_err(|_| DownloadParseError::Invalid("cache write failed"))?;
+        let piece_end = offset + piece.len() as u64;
+        let selected_end = selected.offset.saturating_add(selected.length);
+        let write_start = offset.max(selected.offset);
+        let write_end = piece_end.min(selected_end);
+        if write_end > write_start {
+            let start = (write_start - offset) as usize;
+            let end = (write_end - offset) as usize;
+            let output_offset = write_start - selected.offset;
+            use std::io::{Seek, SeekFrom};
+            output
+                .seek(SeekFrom::Start(output_offset))
+                .and_then(|_| output.write_all(&piece[start..end]))
+                .map_err(|_| DownloadParseError::Invalid("cache write failed"))?;
+        }
     }
     output
         .sync_all()
@@ -615,7 +652,7 @@ fn download_torrent(
         .map_err(|_| DownloadParseError::Invalid("cache commit failed"))?;
     Ok(SpecialResolution {
         local_path: path,
-        label: meta.name,
+        label: selected.path.clone(),
     })
 }
 
@@ -879,26 +916,42 @@ pub fn parse_torrent(input: &[u8]) -> Result<TorrentMeta, DownloadParseError> {
     for chunk in piece_bytes.chunks_exact(20) {
         pieces.push(chunk.try_into().expect("chunks_exact has fixed size"));
     }
+    let mut files = Vec::new();
     let total_length = if let Some(length) = info_dict.get(b"length".as_slice()) {
-        integer(length)? as u64
+        let length = integer(length)? as u64;
+        files.push(TorrentFile {
+            path: name.clone(),
+            length,
+            offset: 0,
+        });
+        length
     } else {
-        let files = info_dict
+        let file_values = info_dict
             .get(b"files".as_slice())
             .ok_or(DownloadParseError::Invalid("torrent has no file length"))?;
-        let files = match files {
+        let file_values = match file_values {
             BValue::List(files) => files,
             _ => return Err(DownloadParseError::Invalid("torrent files is not a list")),
         };
-        if files.len() > MAX_PIECES {
+        if file_values.len() > 4096 {
             return Err(DownloadParseError::Invalid("too many torrent files"));
         }
         let mut total = 0u64;
-        for file in files {
+        for file in file_values {
             let file = as_dict(file)?;
             let length = integer(
                 file.get(b"length".as_slice())
                     .ok_or(DownloadParseError::Invalid("torrent file has no length"))?,
             )? as u64;
+            let path = parse_torrent_file_path(
+                file.get(b"path".as_slice())
+                    .ok_or(DownloadParseError::Invalid("torrent file has no path"))?,
+            )?;
+            files.push(TorrentFile {
+                path,
+                length,
+                offset: total,
+            });
             total = total
                 .checked_add(length)
                 .ok_or(DownloadParseError::Invalid("torrent size overflow"))?;
@@ -922,7 +975,33 @@ pub fn parse_torrent(input: &[u8]) -> Result<TorrentMeta, DownloadParseError> {
         total_length,
         info_hash,
         single_file,
+        files,
     })
+}
+
+fn parse_torrent_file_path(value: &BValue) -> Result<String, DownloadParseError> {
+    let parts = match value {
+        BValue::List(parts) => parts,
+        _ => return Err(DownloadParseError::Invalid("torrent file path is not a list")),
+    };
+    if parts.is_empty() || parts.len() > 32 {
+        return Err(DownloadParseError::Invalid("invalid torrent file path"));
+    }
+    let mut output = String::new();
+    for part in parts {
+        let part = bytes_string(part)?;
+        if part.is_empty() || part == "." || part == ".." || part.contains('/') || part.contains('\\') {
+            return Err(DownloadParseError::Invalid("unsafe torrent file path"));
+        }
+        if output.len() + part.len() + 1 > MAX_NAME_BYTES {
+            return Err(DownloadParseError::Invalid("torrent file path is too long"));
+        }
+        if !output.is_empty() {
+            output.push('/');
+        }
+        output.push_str(&part);
+    }
+    Ok(output)
 }
 
 fn collect_announces(dict: &BTreeMap<Vec<u8>, BValue>) -> Vec<String> {

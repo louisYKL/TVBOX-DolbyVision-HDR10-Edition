@@ -108,9 +108,7 @@ pub fn validate_special_playback_url(value: &str) -> Result<PlaybackScheme, &'st
         | PlaybackScheme::Rtp => Ok(scheme),
         PlaybackScheme::File => {
             let parsed = url::Url::parse(value).map_err(|_| "invalid file URL")?;
-            if parsed.host_str().is_some_and(|host| !host.is_empty())
-                || parsed.path().is_empty()
-            {
+            if parsed.host_str().is_some_and(|host| !host.is_empty()) || parsed.path().is_empty() {
                 return Err("file URL must be a local path");
             }
             Ok(scheme)

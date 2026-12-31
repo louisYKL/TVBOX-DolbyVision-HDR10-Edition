@@ -105,9 +105,17 @@ fn ass_vector_paths_and_common_transforms_are_bounded_and_structured() {
     let path = dto.cue.effects.vector.as_ref().unwrap();
     assert_eq!(path.polygons.len(), 1);
     assert_eq!(path.polygons[0].first().unwrap().x, 0.0);
-    assert_eq!(path.polygons[0].last().unwrap(), path.polygons[0].first().unwrap());
+    assert_eq!(
+        path.polygons[0].last().unwrap(),
+        path.polygons[0].first().unwrap()
+    );
     assert!(dto.text.is_empty());
-    assert!(dto.cue.unsupported.contains(UnsupportedFeature::VectorDrawing) == false);
+    assert!(
+        dto.cue
+            .unsupported
+            .contains(UnsupportedFeature::VectorDrawing)
+            == false
+    );
 
     let transformed = parse_ass_track(&ass(r#"{\t(0,100,\fs40\fscx120)}hello"#)).unwrap();
     let dto = transformed.render(0, 0).unwrap().unwrap();
@@ -133,13 +141,15 @@ fn ass_drawing_static_position_and_complex_fallbacks_are_explicit() {
         (dto.runs[0].style.border_x, dto.runs[0].style.shadow_x),
         (2.0, -1.0)
     );
-    for feature in [
-        UnsupportedFeature::VectorDrawing,
-        UnsupportedFeature::Transform,
-    ] {
-        assert!(dto.cue.unsupported.contains(feature));
-        assert!(track.unsupported().contains(feature));
-    }
+    assert!(!dto
+        .cue
+        .unsupported
+        .contains(UnsupportedFeature::VectorDrawing));
+    assert!(!track
+        .unsupported()
+        .contains(UnsupportedFeature::VectorDrawing));
+    assert!(!dto.cue.unsupported.contains(UnsupportedFeature::Transform));
+    assert!(!track.unsupported().contains(UnsupportedFeature::Transform));
     for feature in [
         UnsupportedFeature::Motion,
         UnsupportedFeature::Karaoke,
@@ -150,10 +160,8 @@ fn ass_drawing_static_position_and_complex_fallbacks_are_explicit() {
         assert!(!dto.cue.unsupported.contains(feature));
         assert!(!track.unsupported().contains(feature));
     }
-    assert_eq!(
-        parse_ass_track(&ass("{\\p1}m 0 0 l 1 1")).unwrap_err(),
-        AssError::NoReadableCues
-    );
+    let vector_only = parse_ass_track(&ass("{\\p1}m 0 0 l 1 1")).unwrap();
+    assert!(vector_only.cues()[0].effects.vector.is_some());
     assert_eq!(
         parse_ass_track(&ass("{\\pbo2}literal"))
             .unwrap()

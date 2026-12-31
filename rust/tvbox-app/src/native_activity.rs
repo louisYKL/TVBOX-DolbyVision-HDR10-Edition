@@ -2417,6 +2417,21 @@ impl ActivityState {
             self.ui.error(self.ui.generation(), "剪贴板没有可播放地址");
             return;
         };
+        let scheme = classify_playback_url(&url);
+        if matches!(
+            scheme,
+            crate::play_resolver::PlaybackScheme::Thunder
+                | crate::play_resolver::PlaybackScheme::Magnet
+                | crate::play_resolver::PlaybackScheme::Torrent
+                | crate::play_resolver::PlaybackScheme::Ed2k
+        ) {
+            self.request(runtime::Command::SpecialPlayback {
+                source: "push_agent".into(),
+                url,
+                title: "剪贴板推送".into(),
+            });
+            return;
+        }
         self.prepare_player(
             self.ui.generation(),
             "push_agent".into(),

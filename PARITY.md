@@ -2,11 +2,11 @@
 
 基线：Git `c78a174` 的原应用；目标是完整复现 UI、设计、交互、存储和功能，不是相似入口的替代版。更新于 2026-12-31。
 
-**0.3.20 源码审计：主机与交叉编译通过，发布条件未满足。** 当前 Rust 页面、运行时、存储、播放器和兼容宿主均有入口。Thunder 专有下载协议、ASS vector/完整变换，以及设备画面对照、真实媒体源和性能记录仍未完成，因此不能把此提交或其 APK 宣称为与旧版 100% 等价。
+**0.3.20 源码审计：主机与交叉编译通过，发布条件未满足。** 当前 Rust 页面、运行时、存储、播放器和兼容宿主均有入口。ed2k、UDP/IPv6 tracker、复杂 ASS vector 洞，以及设备画面对照、真实媒体源和性能记录仍未完成，因此不能把此提交或其 APK 宣称为与旧版 100% 等价。
 
 本轮源码已补充并通过主机回归的项目包括内嵌音频/字幕轨选择与进度保留、受控视频 producer 比例几何、直播时移按钮和有界多档时移窗口、网络速率 HUD、DoH A/AAAA 解析缓存、订阅壁纸的有界下载与 GPU 背景合成、MX/Reex/Just Player Intent 入口、增量内嵌字幕轨追加、立体声下混设置消费者、以及历史/收藏长按删除。ARM32/ARM64 只完成 Rust 条件编译检查，仍不代表 Android 链接、安装或设备行为验收。
 
-当前明确未完成的旧版能力包括 magnet、thunder、torrent、ed2k 下载协议，以及 ASS vector drawing、完整 `\\t` 变换和 `\\org` 透视。前四项需要旧版未纳入 Rust APK 的 `libxl_thunder_sdk`/`thunder.jar`。代码对这些输入返回显式错误或兼容状态，不伪造成功。
+Thunder URL、BEP9 magnet 元数据、HTTP tracker、单文件 torrent 和多文件 torrent 的选定媒体文件已经进入 Rust 下载路径，并执行 peer wire 分块请求和 SHA-1 校验。ed2k、UDP/IPv6 tracker、复杂失败恢复和复杂 ASS vector 洞仍未完成，代码对这些输入返回显式错误或兼容状态，不伪造成功。
 
 ## 视觉与输入
 
@@ -33,7 +33,7 @@
 | 收藏 `CollectActivity` | 源+ID 独立存储、添加/取消；长按删除、删除模式和清空 | 旧库导入、完整布局/排序与跳转行为 |
 | 直播 `LivePlayActivity` | 组与所有频道 URL、上下频道/左右线路、抽屉；有界 XMLTV EPG 拉取和频道节目标题显示；数字输入、组密码掩码校验、频道反序、组恢复、跨组换台、时间 OSD、连接超时、直播页设置、时移按钮、多档时移窗口、频道切换遮罩、频道数字 OSD 自动消退和压缩字节速率 HUD 已接入 | 设备画面对照与真实上一帧显示记录 |
 | 播放 `PlayActivity` / `PlayFragment` | 原生会话、暂停/恢复/±步长/停止、跳头尾、0.5/1/1.5/2x PCM 变速及历史恢复、下混设置消费者、比例设置回显和受控 producer geometry、播放渲染/屏幕显示配置、HUD 真实位置/暂停/时长/分辨率/HDR、上一集/下一集、详情嵌入预览、HLS/DASH/RTSP/RTMPS/SRT/UDP/TCP/RTP、FTP/data、播放失败后的直播备用线路切换、MX/Reex/Just/附近 TVBox 入口 | 设备画面对照与硬件直通能力记录 |
-| 字幕 | SRT/VTT/ASS/PGS/TTML/SCC/STL 解析与呈现、外挂 URL/偏移、字号与默认延时设置；播放器已接入 Assrt 搜索、详情文件列表和安全下载；WebDAV 原扩展名 picker、同名侧车优先顺序和读取失败仍播放视频有回归；picker 成功回执后才替换旧字幕；FFmpeg 内嵌字幕轨选择和增量字幕追加已接入；ASS `fad`/`fade`/`move`/karaoke/blur/矩形 clip 的时间与几何参数进入 GPU 绘制路径 | vector drawing、完整 `\\t` 变换和 `\\org` 透视仍未实现，真实格式画面对照与设备播放由维护者验收 |
+| 字幕 | SRT/VTT/ASS/PGS/TTML/SCC/STL 解析与呈现、外挂 URL/偏移、字号与默认延时设置；播放器已接入 Assrt 搜索、详情文件列表和安全下载；WebDAV 原扩展名 picker、同名侧车优先顺序和读取失败仍播放视频有回归；picker 成功回执后才替换旧字幕；FFmpeg 内嵌字幕轨选择和增量字幕追加已接入；ASS `fad`/`fade`/`move`/karaoke/blur/矩形 clip、常见 `\\t`、vector drawing 和 `\\org`/frx/fry/frz 参数进入 GPU 绘制路径 | 复杂 vector 洞、未知覆盖标签、真实格式画面对照与设备播放由维护者验收 |
 | 推送 `PushActivity` | 本地地址/访问码展示、原 `http://<address>/push.html` QR（有界 RGBA/四模块静区/共享纹理）、“推送剪贴板内容”首项读取与 UTF-16/控制字符/字节上限、`push_agent` 原生直连播放入口、兼容 `GET /push/<url>` 与 `b64:` 路由（访问码/Origin/URL 预算） | 原页面/安全兼容的设备视觉和权限验收 |
 | “本地” `WebDavBrowserActivity` | 原专用列表、返回/设置/刷新/路径/真实空状态；六行分页及焦点恢复；目录成功后才提交有界路径栈；视频扩展名筛选、同名字幕/picker；共享 Arc 列表与显式索引绑定；认证请求禁止重定向、目录/字幕错误脱敏；原视频图标、左对齐文件名和浏览器不透明底层；TTML/SCC/STL 有界解析接入现有字幕轨道；三字段原子保存 | 原尺寸/滚动/文件大小格式与完整设备交互；联合表单/字幕层实际显示和播放验收 |
 | 设置 `ModelSettingFragment` | 原子 JSON 设置、播放比例/渲染/屏幕显示开关/预览/净化/快速搜索/多线路/调试/缓存清理、备份恢复和迁移入口 | 下表全部设置及对应真实消费者/弹窗；不是新增标签就完成 |

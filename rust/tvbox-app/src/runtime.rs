@@ -95,6 +95,11 @@ pub enum Command {
         previous_id: Option<String>,
         next_id: Option<String>,
     },
+    SpecialPlayback {
+        source: String,
+        url: String,
+        title: String,
+    },
     History(tvbox_config::user_state::LibraryRecord),
     Library {
         favorites: bool,
@@ -210,6 +215,9 @@ impl Command {
                     + title.capacity()
                     + previous_id.as_ref().map_or(0, String::capacity)
                     + next_id.as_ref().map_or(0, String::capacity)
+            }
+            Self::SpecialPlayback { source, url, title } => {
+                source.capacity() + url.capacity() + title.capacity()
             }
             Self::History(record) => {
                 record.source.capacity()
@@ -3436,11 +3444,31 @@ impl Backend {
                 next_id,
             } => {
                 if id == "__live" {
+                    let mut live_url = episode;
+                    let scheme = crate::play_resolver::classify_playback_url(&live_url);
+                    if matches!(
+                        scheme,
+                        crate::play_resolver::PlaybackScheme::Thunder
+                            | crate::play_resolver::PlaybackScheme::Magnet
+                            | crate::play_resolver::PlaybackScheme::Torrent
+                            | crate::play_resolver::PlaybackScheme::Ed2k
+                    ) {
+                        let resolved = crate::special_download::resolve_special(
+                            &live_url,
+                            &self.directory.join("special-downloads"),
+                            &self.http,
+                            network_token(token),
+                        )
+                        .map_err(|error| format!("特殊下载失败: {error}"))?;
+                        live_url = url::Url::from_file_path(&resolved.local_path)
+                            .map_err(|_| "特殊下载路径无效".to_string())?
+                            .to_string();
+                    }
                     return Ok(Event::Player {
                         generation,
                         source: id,
                         result: serde_json::json!({
-                            "url": episode,
+                            "url": live_url,
                             "parse": 0,
                             "flag": flag,
                             "downmix": self.user.setting("downmix")
@@ -3541,6 +3569,31 @@ impl Backend {
                     .unwrap_or(false);
                 if purify {
                     result = self.purify_m3u8_result(result, token)?;
+                }
+                if let Some(url) = result.get("url").and_then(Value::as_str).map(str::to_owned) {
+                    let scheme = crate::play_resolver::classify_playback_url(&url);
+                    if matches!(
+                        scheme,
+                        crate::play_resolver::PlaybackScheme::Thunder
+                            | crate::play_resolver::PlaybackScheme::Magnet
+                            | crate::play_resolver::PlaybackScheme::Torrent
+                            | crate::play_resolver::PlaybackScheme::Ed2k
+                    ) {
+                        let cache = self.directory.join("special-downloads");
+                        let resolved = crate::special_download::resolve_special(
+                            &url,
+                            &cache,
+                            &self.http,
+                            network_token(token),
+                        )
+                        .map_err(|error| format!("特殊下载失败: {error}"))?;
+                        let local = url::Url::from_file_path(&resolved.local_path)
+                            .map_err(|_| "特殊下载路径无效".to_string())?;
+                        if let Some(object) = result.as_object_mut() {
+                            object.insert("url".into(), Value::String(local.to_string()));
+                            object.insert("parse".into(), Value::from(0));
+                        }
+                    }
                 }
                 let history_record = self
                     .user
@@ -3691,6 +3744,36 @@ impl Backend {
                     generation,
                     source: id,
                     result,
+                });
+            }
+            Command::SpecialPlayback { source, url, title } => {
+                let scheme = crate::play_resolver::classify_playback_url(&url);
+                if !matches!(
+                    scheme,
+                    crate::play_resolver::PlaybackScheme::Thunder
+                        | crate::play_resolver::PlaybackScheme::Magnet
+                        | crate::play_resolver::PlaybackScheme::Torrent
+                        | crate::play_resolver::PlaybackScheme::Ed2k
+                ) {
+                    return Err("不是特殊下载地址".into());
+                }
+                let resolved = crate::special_download::resolve_special(
+                    &url,
+                    &self.directory.join("special-downloads"),
+                    &self.http,
+                    network_token(token),
+                )
+                .map_err(|error| format!("特殊下载失败: {error}"))?;
+                let local = url::Url::from_file_path(&resolved.local_path)
+                    .map_err(|_| "特殊下载路径无效".to_string())?;
+                return Ok(Event::Player {
+                    generation,
+                    source,
+                    result: serde_json::json!({
+                        "url": local.to_string(),
+                        "title": title,
+                        "parse": 0,
+                    }),
                 });
             }
             Command::History(record) => {

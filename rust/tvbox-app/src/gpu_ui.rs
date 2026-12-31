@@ -3451,7 +3451,7 @@ mod android {
                 if max_x <= min_x || max_y <= min_y {
                     continue;
                 }
-                let triangles = triangulate_ass_polygon(&points);
+                let triangles = Self::triangulate_ass_polygon(&points);
                 if triangles.is_empty() {
                     continue;
                 }
