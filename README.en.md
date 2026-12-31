@@ -4,9 +4,9 @@ A TVBox branch for Android TV, phones, and tablets.
 
 [简体中文](README.md) · [Migration status](rust/MIGRATION.md) · [Legacy parity checklist](PARITY.md) · [Changelog](CHANGELOG.md)
 
-## Status: Rust 0.3.22 delivery
+## Status: Rust 0.3.23 delivery
 
-**Version 0.3.22 is the Rust rewrite.** Screen state, playback, live TV, script compatibility, legacy migration, local management, persisted settings, and common special download paths are implemented in Rust.
+**Version 0.3.23 is the Rust rewrite.** Screen state, playback, live TV, script compatibility, legacy migration, local management, persisted settings, and common special download paths are implemented in Rust.
 
 Previous statements that 0.3.16 completed a “100% Rust rewrite” and all performance optimization were unsupported. Zero DEX files, host tests, cross-compilation, and signing checks do not establish UI/functional equivalence, legacy-data migration, or device performance.
 
@@ -16,7 +16,7 @@ Previous statements that 0.3.16 completed a “100% Rust rewrite” and all perf
 - Script compatibility bundles the legacy JavaScript helper modules inside the Rust QuickJS host. Python/Pyramid workers use bounded UDS calls into the Rust network, DOM, cache, crypto, and proxy hosts. Legacy preference aliases, poster preflight validation, and low memory thread caps are covered by host regressions.
 - The player exposes Assrt subtitle search, detail file listings, and safe downloads. ASS fade, motion, karaoke, blur, rectangular clips, common `\\t` transforms, vector drawing with even odd holes across contours, and `\\org` origin rotation enter the bounded GPU subtitle path. Unknown override tags remain explicit compatibility states.
 - FTP and bounded data URLs use FFmpeg direct protocols. Thunder URLs decode into bounded HTTP downloads. magnet supports BEP9 metadata and HTTP/UDP trackers, including IPv4 and IPv6 compact peers. Single file torrents and selected files from multi file torrents use the Rust peer wire downloader with SHA-1 verification. eD2k links support direct peers, classic server source queries, peer source exchange, packed-frame decoding, part MD4 and final hash verification. Kad DHT, encrypted handshakes, AICH, UDP reask and complex multi-source recovery remain explicit compatibility boundaries.
-- Host regressions and ARM32/ARM64 Rust checks pass for 0.3.22. Device installation and media-source validation are left to the maintainer after downloading the APKs.
+- Host regressions and ARM32/ARM64 Rust checks pass for 0.3.23. Device installation and media-source validation are left to the maintainer after downloading the APKs.
 
 See [PARITY.md](PARITY.md). Static source and dual ABI checks are complete for this release. Device installation and media-source validation are left to the maintainer after download.
 

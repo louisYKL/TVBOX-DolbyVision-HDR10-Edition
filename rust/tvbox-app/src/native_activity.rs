@@ -3652,6 +3652,11 @@ unsafe extern "C" fn on_window_created(activity: *mut NativeActivity, window: *m
     state.renderer.flush();
     state.window = window;
     state.content_rect = None;
+    // Display HDR capabilities are queried only after a real window exists.
+    // Some Android launchers expose no Display object during NativeActivity
+    // creation, and querying it from onCreate can terminate the process before
+    // the first frame. A failed probe simply leaves SDR capability at zero.
+    state.display_hdr_types = unsafe { activity_hdr_types(activity) };
     // Neither the UI layout nor its raster budget is applied to the video queue.
     state.shell.surface_created(window as usize, width, height);
     state.open_pending_player();
@@ -4257,7 +4262,6 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
         }
     }
     let pointer = unsafe { activity_pointer_config(activity) }.unwrap_or_default();
-    let display_hdr_types = unsafe { activity_hdr_types(activity) };
     activity_ref.instance = Box::into_raw(Box::new(ActivityState {
         activity,
         shell,
@@ -4286,7 +4290,7 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
         live_network_sampled_at: std::time::Instant::now(),
         live_network_speed: String::new(),
         live_player_type: 0,
-        display_hdr_types,
+        display_hdr_types: 0,
         media_duration_us: None,
         subtitle_font_scale: 1.0,
         history: None,

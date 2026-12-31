@@ -1,3 +1,7 @@
+## 0.3.23
+
+- Delayed Android HDR capability probing until a real window exists to avoid startup crashes on launchers with no Display during NativeActivity creation.
+
 ## 0.3.22
 
 - Restored named backup snapshot restore/delete actions with bounded path validation.
