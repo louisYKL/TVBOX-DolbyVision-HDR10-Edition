@@ -97,6 +97,26 @@ fn ass_run_overrides_reset_colors_fonts_and_utf16_ranges() {
     assert_eq!((dto.runs[1].start_byte, dto.runs[1].start_utf16), (4, 2));
     assert_eq!(dto.run_text(&dto.runs[1]), Some("中\né\u{a0}Z"));
 }
+
+#[test]
+fn ass_vector_paths_and_common_transforms_are_bounded_and_structured() {
+    let vector = parse_ass_track(&ass(r#"{\p1}m 0 0 l 100 0 l 100 100 l 0 100 c"#)).unwrap();
+    let dto = vector.render(0, 0).unwrap().unwrap();
+    let path = dto.cue.effects.vector.as_ref().unwrap();
+    assert_eq!(path.polygons.len(), 1);
+    assert_eq!(path.polygons[0].first().unwrap().x, 0.0);
+    assert_eq!(path.polygons[0].last().unwrap(), path.polygons[0].first().unwrap());
+    assert!(dto.text.is_empty());
+    assert!(dto.cue.unsupported.contains(UnsupportedFeature::VectorDrawing) == false);
+
+    let transformed = parse_ass_track(&ass(r#"{\t(0,100,\fs40\fscx120)}hello"#)).unwrap();
+    let dto = transformed.render(0, 0).unwrap().unwrap();
+    let transform = dto.cue.effects.transform.unwrap();
+    assert_eq!((transform.start_ms, transform.end_ms), (0, 100));
+    assert_eq!(transform.to.font_size, Some(40.0));
+    assert_eq!(transform.to.scale_x, 120.0);
+    assert!(!dto.cue.unsupported.contains(UnsupportedFeature::Transform));
+}
 #[test]
 fn ass_drawing_static_position_and_complex_fallbacks_are_explicit() {
     let track = parse_ass_track(&ass("{\\an9\\pos(100,200)\\org(90,190)\\bord2\\shad-1\\fscx120\\frz15}Before{\\p1}m 0 0 l 10 10{\\p0}After{\\t(0,100,\\fs50)\\move(0,0,1,1)\\k20\\fad(1,2)\\clip(0,0,3,3)}!")).unwrap();

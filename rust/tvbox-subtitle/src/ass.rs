@@ -150,6 +150,8 @@ pub struct AssEffects {
     pub blur: f32,
     pub rotation_x: f32,
     pub rotation_y: f32,
+    pub transform: Option<AssTransform>,
+    pub vector: Option<VectorPath>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClipRect {
@@ -164,6 +166,23 @@ pub struct Motion {
     pub to: Point,
     pub start_ms: Option<u32>,
     pub end_ms: Option<u32>,
+}
+
+/// A bounded ASS transform. Common style properties are interpolated by the
+/// frame-aware painter without reparsing the dialogue on every frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AssTransform {
+    pub start_ms: u32,
+    pub end_ms: u32,
+    pub acceleration: f32,
+    pub from: TextStyle,
+    pub to: TextStyle,
+}
+
+/// ASS vector drawing flattened to bounded polygons during parsing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VectorPath {
+    pub polygons: Vec<Vec<Point>>,
 }
 
 /// These features were not rendered by the legacy C++/TextView ASS engine.
@@ -387,6 +406,19 @@ impl AssTrack {
             + self.styles.capacity() * std::mem::size_of::<Style>()
             + self.cues.capacity() * std::mem::size_of::<AssCue>()
             + self.runs.capacity() * std::mem::size_of::<StyledRun>()
+            + self
+                .cues
+                .iter()
+                .filter_map(|cue| cue.effects.vector.as_ref())
+                .map(|path| {
+                    path.polygons.capacity() * std::mem::size_of::<Vec<Point>>()
+                        + path
+                            .polygons
+                            .iter()
+                            .map(|polygon| polygon.capacity() * std::mem::size_of::<Point>())
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
             + self.index.storage_bytes()
     }
 }
@@ -917,7 +949,7 @@ pub fn parse_ass_track_with_timeline(
             &mut effects,
         )?;
         unsupported.extend(cue_unsupported);
-        if text.is_empty() {
+        if text.is_empty() && effects.vector.is_none() {
             continue;
         }
         let text = intern(&mut arena, &text)?;
@@ -962,6 +994,7 @@ pub fn parse_ass_track_with_timeline(
     Ok(track)
 }
 
+#[derive(Clone)]
 struct TextState {
     style: TextStyle,
     base_layout: Layout,
@@ -969,6 +1002,7 @@ struct TextState {
     byte_start: usize,
     utf16_start: u32,
     utf16_len: u32,
+    drawing_text: String,
 }
 fn flush(state: &mut TextState, text: &str, runs: &mut Vec<StyledRun>) -> Result<(), AssError> {
     if text.len() == state.byte_start {
@@ -989,7 +1023,9 @@ fn flush(state: &mut TextState, text: &str, runs: &mut Vec<StyledRun>) -> Result
     Ok(())
 }
 fn append(state: &mut TextState, text: &mut String, c: char) {
-    if !state.drawing {
+    if state.drawing {
+        state.drawing_text.push(c);
+    } else {
         text.push(c);
         state.utf16_len += c.len_utf16() as u32;
     }
@@ -1014,6 +1050,7 @@ fn parse_text(
         byte_start: 0,
         utf16_start: 0,
         utf16_len: 0,
+        drawing_text: String::new(),
     };
     let mut i = 0;
     while i < source.len() {
@@ -1034,6 +1071,7 @@ fn parse_text(
                     byte_start: state.byte_start,
                     utf16_start: state.utf16_start,
                     utf16_len: state.utf16_len,
+                    drawing_text: state.drawing_text.clone(),
                 };
                 apply_tags(
                     &source[i + 1..end],
@@ -1083,6 +1121,12 @@ fn parse_text(
         i += c.len_utf8();
     }
     flush(&mut state, &output, runs)?;
+    if !state.drawing_text.trim().is_empty() {
+        match parse_vector_path(&state.drawing_text) {
+            Ok(path) if !path.polygons.is_empty() => effects.vector = Some(path),
+            _ => unsupported.insert(UnsupportedFeature::VectorDrawing),
+        }
+    }
     Ok(output)
 }
 #[allow(clippy::too_many_arguments)]
@@ -1200,6 +1244,219 @@ fn clip_rect(value: &str) -> Result<ClipRect, AssError> {
         y1: fields[1] as f32,
         x2: fields[2] as f32,
         y2: fields[3] as f32,
+    })
+}
+
+fn vector_number(token: Option<&str>) -> Result<f32, AssError> {
+    let value = token.ok_or(AssError::InvalidOverride)?;
+    let value = number(value).map_err(|_| AssError::InvalidOverride)?;
+    if !value.is_finite() || value.abs() > 16_384.0 {
+        return Err(AssError::InvalidOverride);
+    }
+    Ok(value)
+}
+
+/// Parse the common ASS drawing commands into bounded polygons. Cubic curves
+/// are sampled into eight straight segments, which keeps the GPU path simple
+/// and avoids unbounded tessellation work.
+fn parse_vector_path(value: &str) -> Result<VectorPath, AssError> {
+    if value.len() > 64 * 1024 {
+        return Err(AssError::InvalidOverride);
+    }
+    let mut normalized = String::with_capacity(value.len().saturating_mul(2));
+    for character in value.chars() {
+        if character.is_ascii_alphabetic() {
+            normalized.push(' ');
+            normalized.push(character.to_ascii_lowercase());
+            normalized.push(' ');
+        } else {
+            normalized.push(character);
+        }
+    }
+    let mut tokens = normalized.split_whitespace();
+    let mut command = None;
+    let mut current = Vec::<Point>::new();
+    let mut polygons = Vec::<Vec<Point>>::new();
+    let mut total_points = 0usize;
+    while let Some(token) = tokens.next() {
+        if token.len() == 1 && token.as_bytes()[0].is_ascii_alphabetic() {
+            command = Some(token.as_bytes()[0] as char);
+            if matches!(command, Some('m' | 'n')) && current.len() >= 2 {
+                total_points = total_points.saturating_add(current.len());
+                polygons.push(std::mem::take(&mut current));
+                if polygons.len() > 256 || total_points > 4096 {
+                    return Err(AssError::InvalidOverride);
+                }
+            }
+            if command == Some('c') {
+                if let Some(first) = current.first().copied() {
+                    if current.last().copied() != Some(first) {
+                        current.push(first);
+                    }
+                }
+                continue;
+            }
+            continue;
+        }
+        let Some(command_name) = command else {
+            return Err(AssError::InvalidOverride);
+        };
+        let x = number(token).map_err(|_| AssError::InvalidOverride)?;
+        if !x.is_finite() || x.abs() > 16_384.0 {
+            return Err(AssError::InvalidOverride);
+        }
+        let read_point = |tokens: &mut std::str::SplitWhitespace<'_>| -> Result<Point, AssError> {
+            Ok(Point {
+                x,
+                y: vector_number(tokens.next())?,
+            })
+        };
+        match command_name {
+            'm' | 'n' | 'l' | 'p' => {
+                let point = read_point(&mut tokens)?;
+                if command_name == 'm' {
+                    if current.len() >= 2 {
+                        total_points = total_points.saturating_add(current.len());
+                        polygons.push(std::mem::take(&mut current));
+                    }
+                    current.push(point);
+                    command = Some('l');
+                } else {
+                    current.push(point);
+                }
+            }
+            'b' => {
+                let p0 = current.last().copied().ok_or(AssError::InvalidOverride)?;
+                let p1 = read_point(&mut tokens)?;
+                let p2 = Point {
+                    x: vector_number(tokens.next())?,
+                    y: vector_number(tokens.next())?,
+                };
+                let p3 = Point {
+                    x: vector_number(tokens.next())?,
+                    y: vector_number(tokens.next())?,
+                };
+                for step in 1..=8 {
+                    let t = step as f32 / 8.0;
+                    let u = 1.0 - t;
+                    current.push(Point {
+                        x: u * u * u * p0.x
+                            + 3.0 * u * u * t * p1.x
+                            + 3.0 * u * t * t * p2.x
+                            + t * t * t * p3.x,
+                        y: u * u * u * p0.y
+                            + 3.0 * u * u * t * p1.y
+                            + 3.0 * u * t * t * p2.y
+                            + t * t * t * p3.y,
+                    });
+                }
+            }
+            's' => {
+                current.push(read_point(&mut tokens)?);
+            }
+            _ => return Err(AssError::InvalidOverride),
+        }
+        if current.len() > 4096 {
+            return Err(AssError::InvalidOverride);
+        }
+    }
+    if current.len() >= 2 {
+        total_points = total_points.saturating_add(current.len());
+        polygons.push(current);
+    }
+    if polygons.len() > 256 || total_points > 4096 {
+        return Err(AssError::InvalidOverride);
+    }
+    Ok(VectorPath { polygons })
+}
+
+fn split_transform_args(value: &str) -> Result<Vec<&str>, AssError> {
+    let inner = value
+        .strip_prefix('(')
+        .and_then(|v| v.strip_suffix(')'))
+        .ok_or(AssError::InvalidOverride)?;
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (index, character) in inner.char_indices() {
+        match character {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.checked_sub(1).ok_or(AssError::InvalidOverride)?,
+            ',' if depth == 0 => {
+                args.push(inner[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(AssError::InvalidOverride);
+    }
+    args.push(inner[start..].trim());
+    if args.is_empty() || args.len() > 8 {
+        return Err(AssError::InvalidOverride);
+    }
+    Ok(args)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_transform(
+    value: &str,
+    state: &TextState,
+    base: TextStyle,
+    layout: &mut Layout,
+    styles: &[Style],
+    names: &BTreeMap<String, usize>,
+    arena: &mut StringArena,
+) -> Result<AssTransform, AssError> {
+    let args = split_transform_args(value)?;
+    let mut start_ms = 0u32;
+    let mut end_ms = u32::MAX;
+    let mut acceleration = 1.0f32;
+    let mut tags = args.last().copied().unwrap_or("");
+    let numeric = |value: &str| value.parse::<u32>().ok();
+    if args.len() >= 3 && numeric(args[0]).is_some() && numeric(args[1]).is_some() {
+        start_ms = numeric(args[0]).unwrap();
+        end_ms = numeric(args[1]).unwrap().max(start_ms);
+        if args.len() >= 4 {
+            acceleration = args[2]
+                .parse::<f32>()
+                .map_err(|_| AssError::InvalidOverride)?;
+            if !acceleration.is_finite() || !(0.0..=16.0).contains(&acceleration) {
+                return Err(AssError::InvalidOverride);
+            }
+            tags = args[3];
+        } else {
+            tags = args[2];
+        }
+    }
+    if !tags.starts_with('\\') || tags.contains("\\t") {
+        return Err(AssError::InvalidOverride);
+    }
+    let mut target = state.clone();
+    let mut ignored = UnsupportedFeatures::default();
+    let mut nested_effects = AssEffects::default();
+    apply_tags(
+        tags,
+        &mut target,
+        base,
+        layout,
+        styles,
+        names,
+        arena,
+        &mut ignored,
+        &mut nested_effects,
+    )?;
+    if !ignored.is_empty() || nested_effects.vector.is_some() || nested_effects.transform.is_some()
+    {
+        return Err(AssError::InvalidOverride);
+    }
+    Ok(AssTransform {
+        start_ms,
+        end_ms,
+        acceleration,
+        from: state.style,
+        to: target.style,
     })
 }
 #[allow(clippy::too_many_arguments)]
@@ -1360,9 +1617,6 @@ fn apply_tag(
         "p" => {
             let level = uint(value).map_err(|_| AssError::InvalidOverride)?;
             state.drawing = level != 0;
-            if state.drawing {
-                unsupported.insert(UnsupportedFeature::VectorDrawing);
-            }
         }
         "bord" => {
             let n = positive_n(value)?;
@@ -1412,7 +1666,10 @@ fn apply_tag(
                 end_ms,
             });
         }
-        "t" => unsupported.insert(UnsupportedFeature::Transform),
+        "t" => match parse_transform(value, state, base, layout, styles, names, arena) {
+            Ok(transform) => effects.transform = Some(transform),
+            Err(_) => unsupported.insert(UnsupportedFeature::Transform),
+        },
         "k" | "K" | "kf" | "ko" | "kt" => {
             let duration = uint(value).map_err(|_| AssError::InvalidOverride)?;
             effects.karaoke.push((
