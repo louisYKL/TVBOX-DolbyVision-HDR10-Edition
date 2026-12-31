@@ -1,3 +1,9 @@
+## 0.3.22
+
+- Restored named backup snapshot restore/delete actions with bounded path validation.
+- Added Android HDR capability discovery to Rust playback sessions and restored wallpaper refresh/reset controls.
+- Rebuilt ARM32 and ARM64 APKs from the pure Rust NativeActivity path.
+
 ## 0.3.21
 
 - 完成 Rust 特殊下载路径收尾，支持 Thunder、magnet、torrent 和 eD2k 的 direct source、经典 server source query、peer source exchange、压缩帧、分块传输与 hash 校验。
