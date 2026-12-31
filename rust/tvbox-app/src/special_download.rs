@@ -9,6 +9,7 @@ use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 use url::Url;
 use std::path::{Path, PathBuf};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use tvbox_network::{CancellationToken, NetworkClient, Request, ReqwestTransport, RedirectPolicy};
 
 pub const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -51,6 +52,33 @@ pub struct Ed2kMeta {
 pub struct SpecialResolution {
     pub local_path: PathBuf,
     pub label: String,
+}
+
+/// Decode the compact IPv4 peer list returned by an HTTP tracker. The caller
+/// still owns piece scheduling and peer protocol state, so malformed entries
+/// are ignored and the bounded result can be used to drive a future downloader.
+pub fn parse_compact_tracker_peers(body: &[u8]) -> Result<Vec<SocketAddr>, DownloadParseError> {
+    let (value, end, _) = parse_root(body)?;
+    if end != body.len() {
+        return Err(DownloadParseError::TrailingBytes);
+    }
+    let dict = as_dict(&value)?;
+    let peers = bytes(
+        dict.get(b"peers".as_slice())
+            .ok_or(DownloadParseError::Invalid("tracker has no compact peers"))?,
+    )?;
+    if peers.len() % 6 != 0 || peers.len() / 6 > 4096 {
+        return Err(DownloadParseError::Invalid("invalid compact peer list"));
+    }
+    let mut output = Vec::with_capacity(peers.len() / 6);
+    for chunk in peers.chunks_exact(6) {
+        let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+        let port = u16::from_be_bytes([chunk[4], chunk[5]]);
+        if port != 0 {
+            output.push(SocketAddr::new(IpAddr::V4(ip), port));
+        }
+    }
+    Ok(output)
 }
 
 /// Resolve a special URL only when a safe local artifact already exists.
@@ -583,5 +611,12 @@ mod tests {
         assert_eq!(parsed.name, "movie one.mkv");
         assert_eq!(parsed.size, 42);
         assert_eq!(parsed.hash[15], 15);
+    }
+
+    #[test]
+    fn parses_bounded_compact_tracker_peers() {
+        let body = b"d5:peers6:\x7f\x00\x00\x01\x1a\xe1ee";
+        let peers = parse_compact_tracker_peers(body).unwrap();
+        assert_eq!(peers, vec!["127.0.0.1:6881".parse().unwrap()]);
     }
 }
