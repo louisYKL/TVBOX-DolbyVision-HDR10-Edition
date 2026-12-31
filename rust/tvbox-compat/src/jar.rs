@@ -58,7 +58,32 @@ pub enum JarError {
 }
 impl fmt::Display for JarError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::Invalid(message) => write!(f, "JAR 数据无效: {message}"),
+            Self::Io(message) => write!(f, "JAR 文件访问失败: {message}"),
+            Self::Java(message) => {
+                let normalized = message.to_ascii_lowercase();
+                if normalized.contains("verifyerror")
+                    || normalized.contains("linkageerror")
+                    || normalized.contains("noclassdeffounderror")
+                    || normalized.contains("classnotfoundexception")
+                {
+                    write!(f, "JAR 字节码与当前 Android 运行时不兼容")
+                } else if normalized.contains("outofmemoryerror") {
+                    write!(f, "JAR 运行内存不足")
+                } else {
+                    write!(f, "JAR Java 运行失败")
+                }
+            }
+            Self::Json(message) => write!(f, "JAR 返回数据无效: {message}"),
+            Self::MissingCapability(name) => write!(f, "JAR 缺少功能: {name}"),
+            Self::UnsupportedPlatform => write!(f, "当前 Android 版本不支持 JAR 来源"),
+            Self::QueueFull => write!(f, "JAR 来源正忙，请稍后重试"),
+            Self::TooManySources => write!(f, "JAR 来源数量已达到上限"),
+            Self::Cancelled => write!(f, "JAR 调用已取消"),
+            Self::Closed => write!(f, "JAR 运行时已关闭"),
+            Self::Timeout => write!(f, "JAR 调用超时"),
+        }
     }
 }
 impl std::error::Error for JarError {}
@@ -815,8 +840,14 @@ impl JarPool {
         };
         let cancelled = Arc::new(AtomicBool::new(false));
         let (reply, receiver) = mpsc::sync_channel(1);
-        let shard =
-            u64::from_str_radix(&source.id()[..16], 16).unwrap() as usize % self.senders.len();
+        let shard_key = source
+            .id()
+            .get(..16)
+            .ok_or_else(|| JarError::Invalid("source identity digest".into()))?;
+        let shard = u64::from_str_radix(shard_key, 16)
+            .map_err(|_| JarError::Invalid("source identity digest".into()))?
+            as usize
+            % self.senders.len();
         let job = Job {
             source,
             call,
@@ -883,12 +914,32 @@ fn java_error(env: &mut JNIEnv<'_>, e: jni::errors::Error) -> JarError {
                 .and_then(|s| java_string(env, s, 2048).ok());
             let _ = env.exception_clear();
             if let Some(message) = message {
-                return JarError::Java(message);
+                return JarError::Java(sanitize_java_error(&message));
             }
         }
         let _ = env.exception_clear();
     }
-    JarError::Java(e.to_string())
+    JarError::Java(sanitize_java_error(&e.to_string()))
+}
+/// ART error text can contain private cache paths and huge verifier dumps.
+/// Keep the actionable class loading category while preventing those details
+/// from reaching the UI or management endpoint.
+fn sanitize_java_error(message: &str) -> String {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("verifyerror") || lower.contains("classformaterror") {
+        return "JAR 字节码校验失败".into();
+    }
+    if lower.contains("noclassdeffounderror") || lower.contains("classnotfoundexception") {
+        return "JAR 依赖类缺失".into();
+    }
+    if lower.contains("dexload") || lower.contains("invalid dex") {
+        return "JAR DEX 加载失败".into();
+    }
+    message
+        .chars()
+        .take(512)
+        .collect::<String>()
+        .replace('\\', "/")
 }
 fn java_string(env: &mut JNIEnv<'_>, value: JObject<'_>, limit: usize) -> Result<String, JarError> {
     if value.is_null() {
@@ -1128,6 +1179,14 @@ fn dex_loader(
     })?;
     checked(env, |e| e.new_global_ref(&loader))
 }
+fn artifact_optimized_directory(root: &Path, digest: &str) -> Result<PathBuf, JarError> {
+    if digest.len() != 32 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(JarError::Invalid("JAR digest".into()));
+    }
+    let directory = root.join(digest.to_ascii_lowercase());
+    fs::create_dir_all(&directory).map_err(JarError::from)?;
+    Ok(directory)
+}
 fn thread_context(env: &mut JNIEnv<'_>, loader: &JObject<'_>) -> Result<(), JarError> {
     let thread = checked(env, |e| {
         e.call_static_method(
@@ -1253,6 +1312,7 @@ impl Owner {
             return Err(JarError::TooManySources);
         }
         source.0.artifact.verify()?;
+        let optimized = artifact_optimized_directory(&self.optimized, digest)?;
         let loader = dex_loader(
             env,
             source
@@ -1261,7 +1321,7 @@ impl Owner {
                 .path
                 .to_str()
                 .ok_or_else(|| JarError::Invalid("JAR path".into()))?,
-            &self.optimized,
+            &optimized,
             self.sdk.as_obj(),
         )?;
         thread_context(env, loader.as_obj())?;
@@ -1592,7 +1652,11 @@ impl Owner {
                 };
                 proxy_output(env, result).map(JarOutput::Proxy)
             }
-            JarCall::Cancel | JarCall::Destroy => unreachable!(),
+            JarCall::Cancel | JarCall::Destroy => {
+                return Err(JarError::Invalid(
+                    "lifecycle call reached spider dispatcher".into(),
+                ))
+            }
         }
     }
     fn destroy_all(&mut self, env: &mut JNIEnv<'_>) {
@@ -2004,7 +2068,9 @@ fn run_owner(
         Ok(env) => env,
         Err(error) => {
             for job in receiver {
-                let _ = job.reply.try_send(Err(JarError::Java(error.to_string())));
+                let _ = job
+                    .reply
+                    .try_send(Err(JarError::Java(sanitize_java_error(&error.to_string()))));
             }
             return;
         }
