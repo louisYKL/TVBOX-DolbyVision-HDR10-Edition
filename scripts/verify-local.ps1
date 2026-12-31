@@ -64,7 +64,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Badging failed.' }
         $badge | Set-Content -LiteralPath "$prefix.badging.txt" -Encoding UTF8
         $badgeText = $badge -join "`n"
-        if ($badgeText -notmatch "package: name='com\.github\.tvbox\.osc' versionCode='30020' versionName='0\.3\.20'" `
+        if ($badgeText -notmatch "package: name='com\.github\.tvbox\.osc' versionCode='30021' versionName='0\.3\.20'" `
                 -or $badge -notcontains "sdkVersion:'29'" `
                 -or $badgeText -notmatch "launchable-activity: name='android\.app\.NativeActivity'") {
             throw "Wrong manifest for pure-Rust NativeActivity: $variant"

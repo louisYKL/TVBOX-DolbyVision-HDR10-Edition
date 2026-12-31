@@ -2,11 +2,11 @@
 
 基线：Git `c78a174` 的原应用；目标是完整复现 UI、设计、交互、存储和功能，不是相似入口的替代版。更新于 2026-12-31。
 
-**0.3.20 源码审计：主机与交叉编译通过，发布条件未满足。** 当前 Rust 页面、运行时、存储、播放器和兼容宿主均有入口。ed2k、部分 peer/metadata 失败恢复，以及设备画面对照、真实媒体源和性能记录仍未完成，因此不能把此提交或其 APK 宣称为与旧版 100% 等价。
+**0.3.21 源码审计：主机与交叉编译通过。** 当前 Rust 页面、运行时、存储、播放器、兼容宿主和常见特殊下载路径均有入口。设备画面对照、真实媒体源和性能记录仍由维护者下载后执行。
 
 本轮源码已补充并通过主机回归的项目包括内嵌音频/字幕轨选择与进度保留、受控视频 producer 比例几何、直播时移按钮和有界多档时移窗口、网络速率 HUD、DoH A/AAAA 解析缓存、订阅壁纸的有界下载与 GPU 背景合成、MX/Reex/Just Player Intent 入口、增量内嵌字幕轨追加、立体声下混设置消费者、以及历史/收藏长按删除。ARM32/ARM64 只完成 Rust 条件编译检查，仍不代表 Android 链接、安装或设备行为验收。
 
-Thunder URL、BEP9 magnet 元数据、HTTP/UDP tracker、IPv4/IPv6 peer、单文件 torrent 和多文件 torrent 的选定媒体文件已经进入 Rust 下载路径，并执行 peer wire 分块请求和 SHA-1 校验。ed2k 和复杂失败恢复仍未完成，代码对这些输入返回显式错误或兼容状态，不伪造成功。
+Thunder URL、BEP9 magnet 元数据、HTTP/UDP tracker、IPv4/IPv6 peer、单文件与多文件 torrent 的选定媒体文件，以及 ed2k 文件链接已经进入 Rust 下载路径。ed2k 支持 direct source、经典 TCP server `GETSOURCES`、peer `OP_REQUESTSOURCES2` source exchange、压缩帧解码、9,728,000 字节 part MD4 和最终 ED2K hash 校验，并保留有界 DNS、取消和来源重试。Kad DHT、加密握手、AICH、UDP reask、低 ID callback 和复杂多源恢复仍由显式错误或兼容状态处理。
 
 ## 视觉与输入
 
@@ -62,11 +62,11 @@ Thunder URL、BEP9 magnet 元数据、HTTP/UDP tracker、IPv4/IPv6 peer、单文
 
 ## 验证记录与发布门槛
 
-- 主机：2026-12-31 07:23 的完整 workspace 测试套件全部通过，0 失败，其中 tvbox-app 226 项。该轮覆盖 Assrt 字幕搜索解析、字幕详情文件列表、安全来源校验、ASS 特效参数、播放器字幕搜索入口以及此前的播放、直播、存储、搜索、历史、收藏和本地管理回归。日志位于 `E:\tools\toolscache\tvbox\rust-parity-host-20261231-072300-bc915059.log`，ARM32/ARM64 日志位于 `E:\tools\toolscache\tvbox\rust-parity-armeabi-v7a-20261231-072300-bc915059.log` 和 `E:\tools\toolscache\tvbox\rust-parity-arm64-v8a-20261231-072300-bc915059.log`。
+- 主机：2026-12-31 10:20 的完整 workspace 测试套件全部通过，0 失败，其中 tvbox-app 237 项，总计 474 项。该轮覆盖特殊下载解析、压缩帧边界、tracker IPv4/IPv6、FTP EOF、直播速率窗口以及此前的播放、直播、存储、搜索、历史、收藏和本地管理回归。日志位于 `E:\tools\toolscache\tvbox\rust-parity-host-20261231-102059-d2d1c64e.log`，ARM32/ARM64 日志位于 `E:\tools\toolscache\tvbox\rust-parity-armeabi-v7a-20261231-102501-92167e05.log` 和 `E:\tools\toolscache\tvbox\rust-parity-arm64-v8a-20261231-102501-92167e05.log`。
 - Android：同一轮 ARM32/ARM64 release Rust 检查通过，日志无编译警告。**尚不证明链接、安装或 GLSL/图片实际工作。** 原 shader 文本仍须由实际 OpenGL ES 驱动编译和显示验收。
 - 定向 JS 检查：原管理页面 script.js 的 Node 语法检查通过；不等于浏览器、上传/文件操作或设备交互验收。
 - 测试使用 E 盘现有缓存并离线锁定依赖；QR、clipboard、GET push 和文件管理核心均已在三目标检查中验证。
-- 当前工作树已提升到 0.3.20 版本号，发布包在最终双 ABI 构建步骤生成。
+- 当前工作树已提升到 0.3.21 版本号，发布包在最终双 ABI 构建步骤生成。
 - 本轮不执行模拟器或真机截图、安装、HDR 和性能测试。维护者下载 APK 后可按本清单记录这些结果。
 
 验收必须保存工具/版本、ABI/API/设备、源和媒体 fixture、步骤、期望/实际结果、截图/日志；输出全部放在 E 盘工具缓存/产物目录，不含私密源凭据。

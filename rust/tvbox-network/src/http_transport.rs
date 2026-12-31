@@ -171,7 +171,7 @@ impl Transport for StdHttpTransport {
                 .map_err(|e| TransportError::Io(e.to_string()))?;
         }
         if !has_user_agent {
-            wire.extend_from_slice(b"User-Agent: TVBox-Rust/0.3.20\r\n");
+            wire.extend_from_slice(b"User-Agent: TVBox-Rust/0.3.21\r\n");
         }
         if !request.body().is_empty() && !has_content_length {
             write!(wire, "Content-Length: {}\r\n", request.body().len())

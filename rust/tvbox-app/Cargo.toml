@@ -26,6 +26,7 @@ html5ever = "=0.35.0"
 cssparser = "=0.35.0"
 quick-xml = "=0.37.5"
 qrcodegen = "=1.8.0"
+flate2 = { version = "=1.0.27", default-features = false, features = ["rust_backend"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 ab_glyph = "=0.2.33"

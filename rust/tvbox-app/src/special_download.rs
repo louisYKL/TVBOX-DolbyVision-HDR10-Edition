@@ -5,6 +5,7 @@
 //! in Rust without loading Java or a vendor JNI library.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use flate2::read::ZlibDecoder;
 use md4::{Digest as Md4Digest, Md4};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
@@ -454,8 +455,8 @@ fn ftp_download(url: &Url, token: CancellationToken) -> Result<Vec<u8>, Download
 
 /// Resolve a special URL through bounded Rust download paths. Thunder URLs are
 /// decoded, torrent and magnet metadata are verified, and ordinary HTTP/FTP
-/// targets are fetched with the shared transport. ed2k remains explicit when
-/// its server or Kad source cannot be resolved.
+/// targets are fetched with the shared transport. eD2k uses direct peers,
+/// classic server source queries, source exchange, and packed-frame decoding.
 pub fn resolve_special(
     value: &str,
     cache_dir: &Path,
@@ -985,7 +986,29 @@ fn read_ed2k_frame(stream: &mut TcpStream) -> Result<(u8, u8, Vec<u8>), Download
     stream
         .read_exact(&mut body)
         .map_err(|_| DownloadParseError::Invalid("ed2k peer frame body failed"))?;
-    Ok((header[0], body[0], body[1..].to_vec()))
+    let protocol = header[0];
+    let opcode = body[0];
+    if protocol != 0xd4 {
+        return Ok((protocol, opcode, body[1..].to_vec()));
+    }
+    let mut decoder = ZlibDecoder::new(&body[1..]);
+    let mut unpacked = Vec::with_capacity(body.len().min(ED2K_MAX_FRAME_BYTES));
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = decoder
+            .read(&mut chunk)
+            .map_err(|_| DownloadParseError::Invalid("ed2k packed frame inflate failed"))?;
+        if read == 0 {
+            break;
+        }
+        if unpacked.len().saturating_add(read) > ED2K_MAX_FRAME_BYTES {
+            return Err(DownloadParseError::Invalid(
+                "ed2k packed frame is oversized after inflate",
+            ));
+        }
+        unpacked.extend_from_slice(&chunk[..read]);
+    }
+    Ok((0xc5, opcode, unpacked))
 }
 
 fn ed2k_hello(stream: &mut TcpStream, file_hash: [u8; 16]) -> Result<(), DownloadParseError> {
@@ -1758,7 +1781,7 @@ pub fn parse_ed2k(value: &str) -> Result<Ed2kMeta, DownloadParseError> {
         return Err(DownloadParseError::Invalid("invalid ed2k file name"));
     }
     let size = fields[3].parse().map_err(|_| DownloadParseError::Number)?;
-    if size == 0 || size > 128 * 1024 * 1024 * 1024 {
+    if size > 128 * 1024 * 1024 * 1024 {
         return Err(DownloadParseError::Invalid(
             "ed2k file size is out of range",
         ));
@@ -1791,6 +1814,8 @@ pub fn parse_ed2k(value: &str) -> Result<Ed2kMeta, DownloadParseError> {
             {
                 let endpoint = if server.parse::<SocketAddr>().is_ok() {
                     server.to_owned()
+                } else if server.parse::<Ipv6Addr>().is_ok() {
+                    format!("[{server}]:4661")
                 } else if server.starts_with('[') && server.ends_with(']') {
                     format!("{server}:4661")
                 } else if server.contains(':') {

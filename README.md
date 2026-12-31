@@ -8,9 +8,9 @@
 
 </div>
 
-## 当前状态：Rust 0.3.20 交付
+## 当前状态：Rust 0.3.21 交付
 
-**0.3.20 是 Rust 重构候选版本。** 页面状态、播放、直播、脚本兼容、旧数据迁移、本地管理和设置存储均由 Rust 实现，发布前仍需关闭下方列出的协议与字幕兼容缺口。
+**0.3.21 是 Rust 重构版本。** 页面状态、播放、直播、脚本兼容、旧数据迁移、本地管理、设置存储和常见特殊下载路径均由 Rust 实现。
 
 此前将 0.3.16 描述为“已完成 100% Rust 重构、全部性能优化”的结论不成立。零 DEX、主机测试、交叉编译和 APK 签名校验只能证明对应的工程检查，不能证明旧版 UI/功能一致、旧数据兼容或真机性能。
 
@@ -19,8 +19,8 @@
 - 当前图片路径：Rust 有界下载和缓存，调用 Android 系统 `BitmapFactory` 解码 JPEG/PNG/WebP，兼容 API 29；不依赖 SDK 中不存在的 FFmpeg 图片解码器。
 - 当前脚本兼容：QuickJS 内置旧版常用 `lib` 模块，Python/Pyramid 通过受限 UDS worker 调用 Rust 网络、DOM、缓存、加密和代理宿主。旧设置别名、海报输入预校验和低内存线程预算已纳入主机回归。
 - 播放页提供 Assrt 字幕搜索、详情文件列表和安全下载。ASS 的淡入淡出、移动、卡拉 OK、模糊、矩形裁剪、常见 `\\t` 变换、vector drawing、多个轮廓的 even-odd 洞填充和 `\\org` 原点旋转进入有界 GPU 字幕绘制路径。未知覆盖标签仍明确报告兼容状态。
-- FTP 与有界 data URL 通过 FFmpeg direct protocol 播放。Thunder URL 会解码后走有界 HTTP 下载，magnet 支持 BEP9 元数据和 HTTP/UDP tracker，单文件与选定文件的 torrent 通过 Rust peer wire 下载并做 SHA-1 校验。ed2k 和无法取得元数据或 peer 的任务会返回明确错误。
-- 0.3.20 的主机回归和 ARM32/ARM64 条件编译检查已通过。设备安装与媒体源验证由维护者在获取 APK 后执行。
+- FTP 与有界 data URL 通过 FFmpeg direct protocol 播放。Thunder URL 会解码后走有界 HTTP 下载，magnet 支持 BEP9 元数据和 HTTP/UDP tracker，单文件与选定文件的 torrent 通过 Rust peer wire 下载并做 SHA-1 校验。ed2k 链接支持 direct source、经典 server source query、peer source exchange、压缩帧、part MD4 和最终 hash 校验。Kad DHT、加密握手、AICH、UDP reask 和复杂多源恢复保留明确兼容边界。
+- 0.3.21 的主机回归和 ARM32/ARM64 条件编译检查已通过。设备安装与媒体源验证由维护者在获取 APK 后执行。
 
 详见 [PARITY.md](PARITY.md)。本版本的静态源码和双 ABI 检查已完成，设备安装与媒体源验收由维护者在下载后执行。
 

@@ -1,9 +1,15 @@
+## 0.3.21
+
+- 完成 Rust 特殊下载路径收尾，支持 Thunder、magnet、torrent 和 eD2k 的 direct source、经典 server source query、peer source exchange、压缩帧、分块传输与 hash 校验。
+- 修复 IPv4/IPv6 tracker compact peers、FTP 多行响应 EOF、直播 HUD 字节速率滚动窗口和 eD2k 来源解析边界。
+- 主机 workspace 237 项 tvbox-app 测试与全部 workspace 回归通过，ARM32/ARM64 Rust release 检查通过。按要求未启动模拟器或真机。
+
 ## 0.3.20
 
 - Rust 应用路径继续完善默认解析器选择、解析服务兼容、FTP/data 播放和 ASS GPU 字幕效果状态。
 - 旧 Hawk2 偏好迁移现在通过 Android Keystore 按原版 AES-GCM envelope、AAD 和序列化格式解密后导入 Rust 设置。
 - 主机 workspace 回归与 ARM32/ARM64 Rust 条件编译检查通过。未启动模拟器或真机。
-- magnet、thunder、torrent 已使用 Rust 下载路径。标准 ed2k 仍依赖旧版未纳入 Rust APK 的 `libxl_thunder_sdk`/`thunder.jar`，因此本版本不宣称 ed2k 专有下载协议已完成。
+- magnet、thunder、torrent 和 ed2k 已使用 Rust 下载路径。ed2k 支持 direct source、经典 server `GETSOURCES`、`OP_REQUESTSOURCES2` source exchange、压缩帧解码、分块传输与 MD4/hash 校验。Kad DHT、加密握手、AICH、UDP reask 和复杂多源恢复仍保留显式兼容边界。
 # Changelog
 ## 0.3.19
 

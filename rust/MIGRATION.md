@@ -4,7 +4,7 @@
 
 ## 结论
 
-**0.3.20 Rust 重构候选源码已完成主机审计。** 旧版对照来自 Git `c78a174`，当前代码覆盖 Rust 页面、运行时、播放、直播、存储迁移和兼容宿主。ed2k、部分 peer/metadata 失败路径和未知 ASS 覆盖标签仍有明确兼容边界，未达到“所有旧版功能均已完成”的发布条件。详细清单见 [PARITY.md](../PARITY.md)。
+**0.3.21 Rust 重构源码已完成主机审计。** 旧版对照来自 Git `c78a174`，当前代码覆盖 Rust 页面、运行时、播放、直播、存储迁移、兼容宿主和常见特殊下载路径。设备安装、画面对照、真实媒体源和性能记录由维护者下载后执行。详细清单见 [PARITY.md](../PARITY.md)。
 
 此前“完成 100% Rust 重构”和“所有性能优化完成”的声明已在本地文档中撤回。删除旧应用代码不是移植功能；`hasCode=false`、0 DEX、编译和签名通过不是功能验收。
 
@@ -37,8 +37,8 @@
 
 ## 验证分层
 
-1. **主机回归**：2026-12-31 07:23:00 完整 workspace **462 项测试通过，0 失败**，其中 tvbox-app 226 项。该轮包括 Assrt 字幕搜索/详情解析和播放器入口、ASS 特效参数与此前的文件管理、QR、剪贴板、Push、TTML/SCC/STL、WebDAV、播放、直播、历史和收藏回归。日志位于 `E:\tools\toolscache\tvbox\rust-parity-host-20261231-072300-bc915059.log`。
-2. **Android Rust 检查**：同一轮 ARM32/ARM64 release `cargo check` 通过，日志无编译警告；涵盖 Android 条件编译代码，不是 APK 链接、GLSL 驱动编译或设备运行验证。最新日志位于 `E:\tools\toolscache\tvbox\rust-parity-armeabi-v7a-20261231-072300-bc915059.log` 和 `E:\tools\toolscache\tvbox\rust-parity-arm64-v8a-20261231-072300-bc915059.log`，使用 E 盘现有离线锁定依赖。
+1. **主机回归**：2026-12-31 10:20:59 完整 workspace **474 项测试通过，0 失败**，其中 tvbox-app 237 项。该轮包括特殊下载解析、压缩帧边界、tracker IPv4/IPv6、FTP EOF、直播速率窗口和此前的文件管理、QR、剪贴板、Push、TTML/SCC/STL、WebDAV、播放、直播、历史和收藏回归。日志位于 `E:\tools\toolscache\tvbox\rust-parity-host-20261231-102059-d2d1c64e.log`。
+2. **Android Rust 检查**：ARM32/ARM64 release `cargo check` 通过，日志无编译警告；涵盖 Android 条件编译代码，不是 APK 链接、GLSL 驱动编译或设备运行验证。最新日志位于 `E:\tools\toolscache\tvbox\rust-parity-armeabi-v7a-20261231-102501-92167e05.log` 和 `E:\tools\toolscache\tvbox\rust-parity-arm64-v8a-20261231-102501-92167e05.log`，使用 E 盘现有离线锁定依赖。
    管理页面 script.js 的 Node 语法检查另行通过；浏览器及文件管理行为未验收。
 3. **APK/ELF/签名**：此前 0.3.16 的双 ABI 包通过打包校验；这些包不是本轮恢复后的构建。
 4. **运行/视觉/功能**：本轮原生启动、GLSL 驱动编译、实际海报解码、全部交互和旧版截图比较尚未验收。
@@ -46,11 +46,11 @@
 
 不能跨层推断：第 1～3 层通过，不说明第 4～5 层通过。
 
-## 0.3.20 交付门槛
+## 0.3.21 交付门槛
 
-当前仍未关闭的源码缺口如下：
+当前仍保留协议边界如下：
 
-- Thunder URL、BEP9 magnet 元数据、HTTP/UDP tracker、IPv4/IPv6 peer、单文件 torrent 和多文件 torrent 的选定媒体文件已进入纯 Rust 下载路径，执行 peer wire 分块请求和 SHA-1 校验。ed2k、复杂失败恢复和部分 peer 行为仍未实现。
+- Thunder URL、BEP9 magnet 元数据、HTTP/UDP tracker、IPv4/IPv6 peer、单文件和多文件 torrent 的选定媒体文件，以及 ed2k 文件链接已进入纯 Rust 下载路径。ed2k 支持 direct source、经典 server source query、peer source exchange、压缩帧、HELLO、文件请求、分块请求、part MD4 与最终 ED2K hash 校验，并保留取消、临时文件和来源重试。Kad DHT、加密握手、AICH、UDP reask、低 ID callback 和复杂多源恢复仍未实现。
 - ASS 常见 vector drawing、even-odd 洞填充、`\\t` 样式变换和 `\\org`/frx/fry/frz GPU 变换已进入绘制管线，未知覆盖标签仍有边界。
 - 设备安装、真实媒体、GLSL 驱动、视觉和性能验收尚未执行。
 
