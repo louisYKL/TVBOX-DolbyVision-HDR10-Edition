@@ -1176,6 +1176,7 @@ struct ActivityState {
     live_network_sampled_at: std::time::Instant,
     live_network_speed: String,
     live_player_type: u64,
+    display_hdr_types: u32,
     media_duration_us: Option<i64>,
     subtitle_font_scale: f32,
     history: Option<tvbox_config::user_state::LibraryRecord>,
@@ -2114,6 +2115,7 @@ impl ActivityState {
             audio: audio_track,
             subtitle: subtitle_track,
             downmix,
+            display_hdr_types: self.display_hdr_types,
             video_scaling_mode,
             ..SessionConfig::default()
         };
@@ -3206,7 +3208,7 @@ impl ActivityState {
                     page,
                     source,
                     title,
-                    items,
+                    mut items,
                     message,
                     wallpaper,
                     live_options,
@@ -3226,6 +3228,15 @@ impl ActivityState {
                     } else {
                         message
                     };
+                    if page == Page::Settings {
+                        let capabilities = format_hdr_capabilities(self.display_hdr_types);
+                        items.push(Item {
+                            card: UiCard::glass("设备 HDR 能力", capabilities.clone()),
+                            action: Action::Description(format!(
+                                "设备 HDR 能力\n{capabilities}\n\n播放时会根据媒体轨道和 Android Display.HdrCapabilities 自动选择输出。"
+                            )),
+                        });
+                    }
                     changed |= self
                         .ui
                         .show(generation, page.clone(), title, items, message);
@@ -3370,6 +3381,85 @@ unsafe fn set_immersive_system_ui(activity: *mut NativeActivity, enabled: bool) 
     });
     if result.is_err() && env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
+    }
+}
+
+/// Read Android's supported HDR type bit mask once on the activity thread.
+/// `Display.HdrCapabilities` uses the same numeric type values as the Rust
+/// media decision model, so the mask can be passed directly to each session.
+unsafe fn activity_hdr_types(activity: *mut NativeActivity) -> u32 {
+    let Some(activity) = (unsafe { activity.as_ref() }) else {
+        return 0;
+    };
+    if activity.env.is_null() || activity.clazz.is_null() {
+        return 0;
+    }
+    let Ok(mut env) = (unsafe { jni::JNIEnv::from_raw(activity.env.cast()) }) else {
+        return 0;
+    };
+    let result: jni::errors::Result<u32> = env.with_local_frame(16, |env| {
+        let object = unsafe { jni::objects::JObject::from_raw(activity.clazz.cast()) };
+        let manager = env
+            .call_method(
+                &object,
+                "getWindowManager",
+                "()Landroid/view/WindowManager;",
+                &[],
+            )?
+            .l()?;
+        let display = env
+            .call_method(
+                &manager,
+                "getDefaultDisplay",
+                "()Landroid/view/Display;",
+                &[],
+            )?
+            .l()?;
+        let capabilities = env
+            .call_method(
+                &display,
+                "getHdrCapabilities",
+                "()Landroid/view/Display$HdrCapabilities;",
+                &[],
+            )?
+            .l()?;
+        let types = env
+            .call_method(&capabilities, "getSupportedHdrTypes", "()[I", &[])?
+            .l()?;
+        let types = jni::objects::JIntArray::from(types);
+        let length = env.get_array_length(&types)?;
+        let mut values = vec![0i32; usize::try_from(length).unwrap_or(0)];
+        env.get_int_array_region(&types, 0, &mut values)?;
+        let mut mask = 0u32;
+        for value in values {
+            if (1..=4).contains(&value) {
+                mask |= 1u32 << value;
+            }
+        }
+        Ok(mask)
+    });
+    if result.is_err() && env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    result.unwrap_or(0)
+}
+
+fn format_hdr_capabilities(mask: u32) -> String {
+    let mut modes = Vec::new();
+    for (bit, name) in [
+        (1u8, "Dolby Vision"),
+        (2u8, "HDR10"),
+        (3u8, "HLG"),
+        (4u8, "HDR10+"),
+    ] {
+        if mask & (1u32 << bit) != 0 {
+            modes.push(name);
+        }
+    }
+    if modes.is_empty() {
+        "未检测到 HDR 输出能力".into()
+    } else {
+        modes.join("、")
     }
 }
 
@@ -4158,6 +4248,7 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
         }
     }
     let pointer = unsafe { activity_pointer_config(activity) }.unwrap_or_default();
+    let display_hdr_types = unsafe { activity_hdr_types(activity) };
     activity_ref.instance = Box::into_raw(Box::new(ActivityState {
         activity,
         shell,
@@ -4186,6 +4277,7 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
         live_network_sampled_at: std::time::Instant::now(),
         live_network_speed: String::new(),
         live_player_type: 0,
+        display_hdr_types,
         media_duration_us: None,
         subtitle_font_scale: 1.0,
         history: None,
