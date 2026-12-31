@@ -70,6 +70,9 @@ pub struct Ed2kMeta {
     pub hash: [u8; 16],
     pub sources: Vec<SocketAddr>,
     pub source_names: Vec<String>,
+    /// eD2k server endpoints carried by `s=` fields. These are queried for
+    /// additional peers when the link does not contain direct sources.
+    pub server_names: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,19 +90,36 @@ pub fn parse_compact_tracker_peers(body: &[u8]) -> Result<Vec<SocketAddr>, Downl
         return Err(DownloadParseError::TrailingBytes);
     }
     let dict = as_dict(&value)?;
-    let peers = bytes(
-        dict.get(b"peers".as_slice())
-            .ok_or(DownloadParseError::Invalid("tracker has no compact peers"))?,
-    )?;
-    if peers.len() % 6 != 0 || peers.len() / 6 > 4096 {
+    let peers4 = dict.get(b"peers".as_slice()).map(bytes).transpose()?;
+    let peers6 = dict.get(b"peers6".as_slice()).map(bytes).transpose()?;
+    if peers4.is_none() && peers6.is_none() {
+        return Err(DownloadParseError::Invalid("tracker has no compact peers"));
+    }
+    let count4 = peers4.map_or(0, |value| value.len() / 6);
+    let count6 = peers6.map_or(0, |value| value.len() / 18);
+    if peers4.is_some_and(|value| value.len() % 6 != 0)
+        || peers6.is_some_and(|value| value.len() % 18 != 0)
+        || count4.saturating_add(count6) > 4096
+    {
         return Err(DownloadParseError::Invalid("invalid compact peer list"));
     }
-    let mut output = Vec::with_capacity(peers.len() / 6);
-    for chunk in peers.chunks_exact(6) {
-        let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
-        let port = u16::from_be_bytes([chunk[4], chunk[5]]);
-        if port != 0 {
-            output.push(SocketAddr::new(IpAddr::V4(ip), port));
+    let mut output = Vec::with_capacity(count4 + count6);
+    if let Some(peers) = peers4 {
+        for chunk in peers.chunks_exact(6) {
+            let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+            let port = u16::from_be_bytes([chunk[4], chunk[5]]);
+            if port != 0 {
+                output.push(SocketAddr::new(IpAddr::V4(ip), port));
+            }
+        }
+    }
+    if let Some(peers) = peers6 {
+        for chunk in peers.chunks_exact(18) {
+            let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&chunk[..16]).unwrap());
+            let port = u16::from_be_bytes([chunk[16], chunk[17]]);
+            if port != 0 {
+                output.push(SocketAddr::new(IpAddr::V6(ip), port));
+            }
         }
     }
     Ok(output)
@@ -299,9 +319,14 @@ fn ftp_response(reader: &mut BufReader<TcpStream>) -> Result<String, DownloadPar
     if line.as_bytes().get(3) == Some(&b'-') {
         loop {
             line.clear();
-            reader
+            let read = reader
                 .read_line(&mut line)
                 .map_err(|_| DownloadParseError::Invalid("FTP multiline response failed"))?;
+            if read == 0 {
+                return Err(DownloadParseError::Invalid(
+                    "FTP multiline response truncated",
+                ));
+            }
             if line.starts_with(&code) && line.as_bytes().get(3) == Some(&b' ') {
                 break;
             }
@@ -1219,12 +1244,112 @@ fn ed2k_file_hash(
     Ok(hasher.finalize().into())
 }
 
+/// Query one classic eD2k server for peers advertising a file. The request is
+/// intentionally bounded and plaintext. Servers that require obfuscation are
+/// skipped and direct peers remain available as a fallback.
+fn query_ed2k_server_sources(
+    server: SocketAddr,
+    meta: &Ed2kMeta,
+    token: &CancellationToken,
+) -> Result<Vec<SocketAddr>, DownloadParseError> {
+    let mut stream = TcpStream::connect_timeout(&server, std::time::Duration::from_secs(8))
+        .map_err(|_| DownloadParseError::Invalid("ed2k server connection failed"))?;
+    let timeout = std::time::Duration::from_secs(8);
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream.set_write_timeout(Some(timeout)).ok();
+
+    let mut identity = [0u8; 16];
+    getrandom::getrandom(&mut identity)
+        .map_err(|_| DownloadParseError::Invalid("ed2k identity unavailable"))?;
+    let mut login = Vec::with_capacity(32);
+    login.extend_from_slice(&identity);
+    login.extend_from_slice(&0x0100_007fu32.to_le_bytes());
+    login.extend_from_slice(&4662u16.to_le_bytes());
+    login.extend_from_slice(&0u32.to_le_bytes()); // no optional tags
+    stream
+        .write_all(&ed2k_packet(0xe3, 0x01, &login)?)
+        .map_err(|_| DownloadParseError::Invalid("ed2k server login failed"))?;
+
+    // Servers normally send OP_IDCHANGE before accepting requests. Consume a
+    // small bounded number of frames to tolerate greeting/status packets.
+    let mut logged_in = false;
+    for _ in 0..8 {
+        token
+            .check()
+            .map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
+        let (protocol, opcode, body) = read_ed2k_frame(&mut stream)?;
+        if protocol != 0xe3 && protocol != 0xc5 && protocol != 0xd4 {
+            continue;
+        }
+        match opcode {
+            0x40 if body.len() >= 4 => {
+                logged_in = true;
+                break;
+            }
+            0x05 => return Err(DownloadParseError::Invalid("ed2k server rejected login")),
+            _ => {}
+        }
+    }
+    if !logged_in {
+        return Err(DownloadParseError::Invalid("ed2k server login response unavailable"));
+    }
+
+    let mut request = Vec::with_capacity(28);
+    request.extend_from_slice(&meta.hash);
+    if meta.size > u64::from(u32::MAX) {
+        request.extend_from_slice(&0u32.to_le_bytes());
+        request.extend_from_slice(&meta.size.to_le_bytes());
+    } else {
+        request.extend_from_slice(&(meta.size as u32).to_le_bytes());
+    }
+    stream
+        .write_all(&ed2k_packet(0xe3, 0x19, &request)?)
+        .map_err(|_| DownloadParseError::Invalid("ed2k source request failed"))?;
+
+    for _ in 0..8 {
+        token
+            .check()
+            .map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
+        let (protocol, opcode, body) = read_ed2k_frame(&mut stream)?;
+        if protocol != 0xe3 && protocol != 0xc5 && protocol != 0xd4 {
+            continue;
+        }
+        if opcode != 0x42 && opcode != 0x44 {
+            continue;
+        }
+        if body.len() < 17 || body[..16] != meta.hash {
+            continue;
+        }
+        let count = usize::from(body[16]).min(64);
+        let mut cursor = &body[17..];
+        let mut output = Vec::with_capacity(count);
+        for _ in 0..count {
+            if cursor.len() < 6 {
+                break;
+            }
+            let client_id = u32::from_le_bytes(cursor[..4].try_into().unwrap());
+            let port = u16::from_le_bytes(cursor[4..6].try_into().unwrap());
+            cursor = &cursor[6..];
+            if port == 0 {
+                continue;
+            }
+            let ip = Ipv4Addr::from(client_id.to_le_bytes());
+            let address = SocketAddr::new(IpAddr::V4(ip), port);
+            if !output.contains(&address) {
+                output.push(address);
+            }
+        }
+        return Ok(output);
+    }
+    Err(DownloadParseError::Invalid("ed2k server source response unavailable"))
+}
+
 fn download_ed2k(
     meta: Ed2kMeta,
     cache_dir: &Path,
     token: CancellationToken,
 ) -> Result<SpecialResolution, DownloadParseError> {
-    if meta.sources.is_empty() && meta.source_names.is_empty() {
+    if meta.sources.is_empty() && meta.source_names.is_empty() && meta.server_names.is_empty() {
         return Err(DownloadParseError::Invalid(
             "ed2k link has no direct peer source",
         ));
@@ -1271,6 +1396,32 @@ fn download_ed2k(
                 }
                 if sources.len() >= 64 {
                     break;
+                }
+            }
+        }
+        if sources.len() >= 64 {
+            break;
+        }
+    }
+    // `s=` entries identify eD2k servers, rather than peers. Query each server
+    // with a bounded one shot GETSOURCES request before trying direct peers.
+    for server in meta.server_names.iter().take(8) {
+        token
+            .check()
+            .map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
+        if let Ok(server_addr) = server.to_socket_addrs().and_then(|mut addrs| {
+            addrs
+                .next()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no address"))
+        }) {
+            if let Ok(found) = query_ed2k_server_sources(server_addr, &meta, &token) {
+                for source in found {
+                    if !sources.contains(&source) {
+                        sources.push(source);
+                    }
+                    if sources.len() >= 64 {
+                        break;
+                    }
                 }
             }
         }
@@ -1513,6 +1664,7 @@ pub fn parse_ed2k(value: &str) -> Result<Ed2kMeta, DownloadParseError> {
     let size = fields[3].parse().map_err(|_| DownloadParseError::Number)?;
     let hash = decode_hex::<16>(fields[4])?;
     let mut sources = Vec::new();
+    let mut server_names = Vec::new();
     let mut terminated = false;
     for field in fields.iter().skip(5) {
         if *field == "/" {
@@ -1528,9 +1680,14 @@ pub fn parse_ed2k(value: &str) -> Result<Ed2kMeta, DownloadParseError> {
                 }
             }
         } else if let Some(server) = field.strip_prefix("s=") {
-            if let Ok(address) = server.parse::<SocketAddr>() {
-                if address.port() != 0 && !sources.contains(&address) {
-                    sources.push(address);
+            if !server.is_empty() && server_names.len() < 8 {
+                let endpoint = if server.contains(':') {
+                    server.to_owned()
+                } else {
+                    format!("{server}:4661")
+                };
+                if endpoint.to_socket_addrs().is_ok() && !server_names.contains(&endpoint) {
+                    server_names.push(endpoint);
                 }
             }
         }
@@ -1559,6 +1716,7 @@ pub fn parse_ed2k(value: &str) -> Result<Ed2kMeta, DownloadParseError> {
             })
             .take(64)
             .collect(),
+        server_names,
     })
 }
 
@@ -1656,6 +1814,15 @@ pub fn parse_torrent(input: &[u8]) -> Result<TorrentMeta, DownloadParseError> {
     let single_file = info_dict.contains_key(b"length".as_slice());
     if total_length == 0 || total_length > 128 * 1024 * 1024 * 1024 {
         return Err(DownloadParseError::Invalid("torrent size is out of range"));
+    }
+    let expected_piece_count = total_length
+        .checked_add(piece_length - 1)
+        .ok_or(DownloadParseError::Invalid("torrent size overflow"))?
+        / piece_length;
+    if pieces.len() as u64 != expected_piece_count {
+        return Err(DownloadParseError::Invalid(
+            "torrent piece hash count does not match size",
+        ));
     }
     let announce = collect_announces(dict);
     let info_range = info_range.ok_or(DownloadParseError::Invalid("missing info range"))?;
@@ -1937,6 +2104,17 @@ mod tests {
     }
 
     #[test]
+    fn rejects_torrent_with_inconsistent_piece_hash_count() {
+        let input = b"d4:infod4:name4:test6:lengthi20000e12:piece lengthi16384e6:pieces40:0123456789012345678901234567890123456789ee";
+        assert!(matches!(
+            parse_torrent(input),
+            Err(DownloadParseError::Invalid(
+                "torrent piece hash count does not match size"
+            ))
+        ));
+    }
+
+    #[test]
     fn parses_magnet_hex_and_base32_hashes() {
         let hex = "magnet:?xt=urn:btih:000102030405060708090a0b0c0d0e0f10111213&dn=movie&tr=https%3A%2F%2Ftracker.example%2Fannounce";
         let parsed = parse_magnet(hex).unwrap();
@@ -1966,12 +2144,10 @@ mod tests {
         assert_eq!(parsed.hash[15], 15);
         assert_eq!(
             parsed.sources,
-            vec![
-                "127.0.0.1:4662".parse().unwrap(),
-                "192.0.2.1:4662".parse().unwrap()
-            ]
+            vec!["127.0.0.1:4662".parse().unwrap()]
         );
         assert_eq!(parsed.source_names, vec!["peer.example:4662"]);
+        assert_eq!(parsed.server_names, vec!["192.0.2.1:4662"]);
     }
 
     #[test]
@@ -1979,5 +2155,27 @@ mod tests {
         let body = b"d5:peers6:\x7f\x00\x00\x01\x1a\xe1e";
         let peers = parse_compact_tracker_peers(body).unwrap();
         assert_eq!(peers, vec!["127.0.0.1:6881".parse().unwrap()]);
+    }
+
+    #[test]
+    fn parses_ipv6_and_mixed_compact_tracker_peers() {
+        let body = b"d5:peers6:\x7f\x00\x00\x01\x1a\xe16:peers618:\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x1a\xe2e";
+        let peers = parse_compact_tracker_peers(body).unwrap();
+        assert_eq!(
+            peers,
+            vec![
+                "127.0.0.1:6881".parse().unwrap(),
+                "[2001:db8::1]:6882".parse().unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_misaligned_ipv6_compact_tracker_peers() {
+        let body = b"d6:peers610:0123456789e";
+        assert!(matches!(
+            parse_compact_tracker_peers(body),
+            Err(DownloadParseError::Invalid("invalid compact peer list"))
+        ));
     }
 }
