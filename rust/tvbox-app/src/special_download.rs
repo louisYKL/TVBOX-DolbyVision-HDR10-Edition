@@ -1216,12 +1216,12 @@ fn query_ed2k_peer_sources(
     stream.set_read_timeout(Some(timeout)).ok();
     stream.set_write_timeout(Some(timeout)).ok();
     ed2k_hello(&mut stream, meta.hash)?;
-    let mut payload = Vec::with_capacity(20);
-    payload.extend_from_slice(&1u16.to_le_bytes());
+    let mut payload = Vec::with_capacity(19);
+    payload.push(4); // OP_REQUESTSOURCES2 version
     payload.extend_from_slice(&0u16.to_le_bytes());
     payload.extend_from_slice(&meta.hash);
     stream
-        .write_all(&ed2k_packet(0xc5, 0x21, &payload)?)
+        .write_all(&ed2k_packet(0xc5, 0x83, &payload)?)
         .map_err(|_| DownloadParseError::Invalid("ed2k source exchange request failed"))?;
     for _ in 0..8 {
         token
@@ -1231,28 +1231,49 @@ fn query_ed2k_peer_sources(
         if protocol != 0xe3 && protocol != 0xc5 && protocol != 0xd4 {
             continue;
         }
-        if opcode != 0x22 || body.len() < 18 || body[..16] != meta.hash {
+        if opcode != 0x84 || body.len() < 19 || body[1..17] != meta.hash {
             continue;
         }
-        let count = usize::from(u16::from_le_bytes(body[16..18].try_into().unwrap())).min(64);
-        let mut cursor = &body[18..];
+        let version = body[0];
+        if !(1..=4).contains(&version) {
+            continue;
+        }
+        let count = usize::from(u16::from_le_bytes(body[17..19].try_into().unwrap())).min(64);
+        let entry_size = match version {
+            1 => 12,
+            2 | 3 => 28,
+            _ => 29,
+        };
+        let available = body.len().saturating_sub(19) / entry_size;
+        let count = count.min(available);
+        let mut cursor = &body[19..];
         let mut output = Vec::with_capacity(count);
         for _ in 0..count {
-            if cursor.len() < 6 {
-                break;
-            }
+            let client_id = u32::from_le_bytes(cursor[..4].try_into().unwrap());
+            let ip = if client_id < 0x0100_0000 {
+                // Low-ID peers require callback through their server. The
+                // advertised server address is the next four bytes in the
+                // source record, while the direct TCP port remains bytes 4..6.
+                cursor[6..10].try_into().unwrap()
+            } else if version < 3 {
+                client_id.to_le_bytes()
+            } else {
+                client_id.to_be_bytes()
+            };
             let address = SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::from(cursor[..4].try_into().unwrap())),
+                IpAddr::V4(Ipv4Addr::from(ip)),
                 u16::from_le_bytes(cursor[4..6].try_into().unwrap()),
             );
-            cursor = &cursor[6..];
+            cursor = &cursor[entry_size..];
             if address.port() != 0 && !output.contains(&address) && address != source {
                 output.push(address);
             }
         }
         return Ok(output);
     }
-    Err(DownloadParseError::Invalid("ed2k source exchange unavailable"))
+    Err(DownloadParseError::Invalid(
+        "ed2k source exchange unavailable",
+    ))
 }
 
 fn ed2k_file_hash(
@@ -1343,7 +1364,9 @@ fn query_ed2k_server_sources(
         }
     }
     if !logged_in {
-        return Err(DownloadParseError::Invalid("ed2k server login response unavailable"));
+        return Err(DownloadParseError::Invalid(
+            "ed2k server login response unavailable",
+        ));
     }
 
     let mut request = Vec::with_capacity(28);
@@ -1393,7 +1416,9 @@ fn query_ed2k_server_sources(
         }
         return Ok(output);
     }
-    Err(DownloadParseError::Invalid("ed2k server source response unavailable"))
+    Err(DownloadParseError::Invalid(
+        "ed2k server source response unavailable",
+    ))
 }
 
 fn download_ed2k(
@@ -1734,7 +1759,9 @@ pub fn parse_ed2k(value: &str) -> Result<Ed2kMeta, DownloadParseError> {
     }
     let size = fields[3].parse().map_err(|_| DownloadParseError::Number)?;
     if size == 0 || size > 128 * 1024 * 1024 * 1024 {
-        return Err(DownloadParseError::Invalid("ed2k file size is out of range"));
+        return Err(DownloadParseError::Invalid(
+            "ed2k file size is out of range",
+        ));
     }
     let hash = decode_hex::<16>(fields[4])?;
     let mut sources = Vec::new();
@@ -2190,7 +2217,7 @@ mod tests {
 
     #[test]
     fn rejects_torrent_with_inconsistent_piece_hash_count() {
-        let input = b"d4:infod4:name4:test6:lengthi20000e12:piece lengthi16384e6:pieces40:0123456789012345678901234567890123456789ee";
+        let input = b"d4:infod4:name4:test6:lengthi40000e12:piece lengthi16384e6:pieces40:0123456789012345678901234567890123456789ee";
         assert!(matches!(
             parse_torrent(input),
             Err(DownloadParseError::Invalid(
@@ -2227,10 +2254,7 @@ mod tests {
         assert_eq!(parsed.name, "movie one.mkv");
         assert_eq!(parsed.size, 42);
         assert_eq!(parsed.hash[15], 15);
-        assert_eq!(
-            parsed.sources,
-            vec!["127.0.0.1:4662".parse().unwrap()]
-        );
+        assert_eq!(parsed.sources, vec!["127.0.0.1:4662".parse().unwrap()]);
         assert_eq!(parsed.source_names, vec!["peer.example:4662"]);
         assert_eq!(parsed.server_names, vec!["192.0.2.1:4662"]);
     }
