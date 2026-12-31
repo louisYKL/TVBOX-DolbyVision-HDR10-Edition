@@ -3990,6 +3990,70 @@ impl Backend {
                         report.favorites_imported,
                         report.settings_imported
                     ));
+                } else if key == "restore_backup_named" || key == "delete_backup_named" {
+                    let name = value.as_str().ok_or("备份名称无效")?;
+                    if name.is_empty()
+                        || name.len() > 128
+                        || name.chars().any(|character| character == '/' || character == '\\')
+                        || name == "."
+                        || name == ".."
+                    {
+                        return Err("备份名称无效".into());
+                    }
+                    let bundle = self.directory.join("backups").join(name);
+                    let canonical_root = self
+                        .directory
+                        .join("backups")
+                        .canonicalize()
+                        .map_err(|error| error.to_string())?;
+                    let canonical_bundle =
+                        bundle.canonicalize().map_err(|error| error.to_string())?;
+                    if !canonical_bundle.starts_with(&canonical_root) || !canonical_bundle.is_dir()
+                    {
+                        return Err("备份路径无效".into());
+                    }
+                    if key == "delete_backup_named" {
+                        std::fs::remove_dir_all(&canonical_bundle)
+                            .map_err(|error| error.to_string())?;
+                        notice = Some(format!("已删除备份: {name}"));
+                    } else {
+                        let state_path = canonical_bundle.join("state.json");
+                        if !state_path.is_file() {
+                            return Err("备份文件不存在".into());
+                        }
+                        let runtime_path = canonical_bundle.join("runtime.json");
+                        let runtime_state = if runtime_path.is_file() {
+                            let bytes =
+                                std::fs::read(&runtime_path).map_err(|error| error.to_string())?;
+                            if bytes.len() > MAX_RUNTIME_BACKUP_BYTES {
+                                return Err("runtime 备份超过大小限制".into());
+                            }
+                            let state: Value = serde_json::from_slice(&bytes)
+                                .map_err(|error| error.to_string())?;
+                            if !state.is_object() {
+                                return Err("runtime 备份格式无效".into());
+                            }
+                            Some(state)
+                        } else {
+                            None
+                        };
+                        let report = self
+                            .user
+                            .restore_backup(&state_path)
+                            .map_err(|error| error.to_string())?;
+                        if let Some(runtime_state) = runtime_state {
+                            self.configuration
+                                .write(&runtime_state)
+                                .map_err(|error| error.to_string())?;
+                        }
+                        notice = Some(format!(
+                            "已恢复备份: {} · 历史 {} · 收藏 {} · 设置 {}",
+                            name,
+                            report.history_imported,
+                            report.favorites_imported,
+                            report.settings_imported
+                        ));
+                    }
                 } else if key == "clear_history" {
                     self.user
                         .clear_history()
@@ -4310,7 +4374,7 @@ impl Backend {
                     "自定义 DoH"
                 };
                 items = {
-                    let items = vec![
+                    let mut items = vec![
                         item(
                             "立体声下混",
                             if enabled { "开启" } else { "关闭" },
@@ -4693,6 +4757,42 @@ impl Backend {
                             )),
                         ),
                     ];
+                    // Expose each bounded backup bundle so the legacy backup dialog's
+                    // restore and delete actions remain available without a separate
+                    // Android view. Names are treated as opaque directory components.
+                    if let Ok(entries) = std::fs::read_dir(self.directory.join("backups")) {
+                        let mut bundles = entries
+                            .filter_map(Result::ok)
+                            .filter(|entry| {
+                                entry.path().is_dir() && entry.path().join("state.json").is_file()
+                            })
+                            .collect::<Vec<_>>();
+                        bundles.sort_by_key(|entry| {
+                            entry
+                                .metadata()
+                                .and_then(|metadata| metadata.modified())
+                                .ok()
+                        });
+                        for entry in bundles.into_iter().rev().take(MAX_BACKUP_BUNDLES) {
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            items.push(item(
+                                format!("恢复备份 · {name}"),
+                                "点击恢复此快照",
+                                ui::Action::Setting {
+                                    key: "restore_backup_named".into(),
+                                    value: Value::String(name.clone()),
+                                },
+                            ));
+                            items.push(item(
+                                format!("删除备份 · {name}"),
+                                "删除此快照",
+                                ui::Action::Setting {
+                                    key: "delete_backup_named".into(),
+                                    value: Value::String(name),
+                                },
+                            ));
+                        }
+                    }
                     items
                 };
             }
