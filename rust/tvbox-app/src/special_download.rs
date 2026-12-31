@@ -169,7 +169,9 @@ pub fn resolve_special(
                     continue;
                 }
                 let source = value.into_owned();
-                let Ok(source_url) = Url::parse(&source) else { continue };
+                let Ok(source_url) = Url::parse(&source) else {
+                    continue;
+                };
                 if !matches!(source_url.scheme(), "http" | "https") {
                     continue;
                 }
@@ -222,7 +224,9 @@ pub fn resolve_special(
             .execute(request)
             .map_err(|_| DownloadParseError::Invalid("torrent request failed"))?;
         if !(200..=299).contains(&response.status()) {
-            return Err(DownloadParseError::Invalid("torrent request returned an error"));
+            return Err(DownloadParseError::Invalid(
+                "torrent request returned an error",
+            ));
         }
         let torrent_bytes = response.into_body();
         let meta = parse_torrent(&torrent_bytes)?;
@@ -324,16 +328,25 @@ fn download_magnet(
         if !tracker.starts_with("http://") && !tracker.starts_with("https://") {
             continue;
         }
-        if let Ok(found) = query_http_tracker(tracker, meta.info_hash, peer_id, http, token.clone()) {
+        if let Ok(found) = query_http_tracker(tracker, meta.info_hash, peer_id, http, token.clone())
+        {
             for peer in found {
-                if peers.len() >= 64 { break; }
-                if !peers.contains(&peer) { peers.push(peer); }
+                if peers.len() >= 64 {
+                    break;
+                }
+                if !peers.contains(&peer) {
+                    peers.push(peer);
+                }
             }
         }
-        if peers.len() >= 64 { break; }
+        if peers.len() >= 64 {
+            break;
+        }
     }
     if peers.is_empty() {
-        return Err(DownloadParseError::Invalid("magnet tracker returned no peers"));
+        return Err(DownloadParseError::Invalid(
+            "magnet tracker returned no peers",
+        ));
     }
     for peer in peers {
         if let Ok(info) = fetch_magnet_metadata(peer, meta.info_hash, peer_id, token.clone()) {
@@ -367,35 +380,63 @@ fn fetch_magnet_metadata(
     handshake.extend_from_slice(&reserved);
     handshake.extend_from_slice(&info_hash);
     handshake.extend_from_slice(&peer_id);
-    stream.write_all(&handshake).map_err(|_| DownloadParseError::Invalid("magnet handshake failed"))?;
+    stream
+        .write_all(&handshake)
+        .map_err(|_| DownloadParseError::Invalid("magnet handshake failed"))?;
     let mut response = [0u8; 68];
-    stream.read_exact(&mut response).map_err(|_| DownloadParseError::Invalid("magnet handshake failed"))?;
-    if response[0] != 19 || &response[1..20] != b"BitTorrent protocol" || response[28..48] != info_hash || response[25] & 0x10 == 0 {
-        return Err(DownloadParseError::Invalid("peer has no metadata extension"));
+    stream
+        .read_exact(&mut response)
+        .map_err(|_| DownloadParseError::Invalid("magnet handshake failed"))?;
+    if response[0] != 19
+        || &response[1..20] != b"BitTorrent protocol"
+        || response[28..48] != info_hash
+        || response[25] & 0x10 == 0
+    {
+        return Err(DownloadParseError::Invalid(
+            "peer has no metadata extension",
+        ));
     }
     let mut ext_id = None;
     let mut metadata_size = None;
     for _ in 0..32 {
-        token.check().map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
+        token
+            .check()
+            .map_err(|_| DownloadParseError::Invalid("download cancelled"))?;
         let mut header = [0u8; 4];
-        stream.read_exact(&mut header).map_err(|_| DownloadParseError::Invalid("magnet peer timed out"))?;
+        stream
+            .read_exact(&mut header)
+            .map_err(|_| DownloadParseError::Invalid("magnet peer timed out"))?;
         let length = u32::from_be_bytes(header) as usize;
-        if length == 0 { continue; }
-        if length > 2 * 1024 * 1024 { return Err(DownloadParseError::Invalid("magnet peer message too large")); }
+        if length == 0 {
+            continue;
+        }
+        if length > 2 * 1024 * 1024 {
+            return Err(DownloadParseError::Invalid("magnet peer message too large"));
+        }
         let mut message = vec![0u8; length];
-        stream.read_exact(&mut message).map_err(|_| DownloadParseError::Invalid("magnet peer message truncated"))?;
-        if message[0] != 20 { continue; }
-        if message.len() < 2 { continue; }
+        stream
+            .read_exact(&mut message)
+            .map_err(|_| DownloadParseError::Invalid("magnet peer message truncated"))?;
+        if message[0] != 20 {
+            continue;
+        }
+        if message.len() < 2 {
+            continue;
+        }
         if message[1] == 0 {
             let (value, end, _) = parse_value(&message[2..], 0, 0, false)?;
             let dict = as_dict(&value)?;
             if let Some(BValue::Dict(mapping)) = dict.get(b"m".as_slice()) {
                 if let Some(BValue::Integer(id)) = mapping.get(b"ut_metadata".as_slice()) {
-                    if *id > 0 && *id < 256 { ext_id = Some(*id as u8); }
+                    if *id > 0 && *id < 256 {
+                        ext_id = Some(*id as u8);
+                    }
                 }
             }
             if let Some(BValue::Integer(size)) = dict.get(b"metadata_size".as_slice()) {
-                if *size > 0 && (*size as usize) <= MAX_INPUT_BYTES { metadata_size = Some(*size as usize); }
+                if *size > 0 && (*size as usize) <= MAX_INPUT_BYTES {
+                    metadata_size = Some(*size as usize);
+                }
             }
             let _ = end;
             if let (Some(extension), Some(size)) = (ext_id, metadata_size) {
@@ -409,30 +450,49 @@ fn fetch_magnet_metadata(
                     stream.write_all(payload.as_bytes()).ok();
                     loop {
                         let mut block = [0u8; 4];
-                        stream.read_exact(&mut block).map_err(|_| DownloadParseError::Invalid("magnet metadata timed out"))?;
+                        stream.read_exact(&mut block).map_err(|_| {
+                            DownloadParseError::Invalid("magnet metadata timed out")
+                        })?;
                         let n = u32::from_be_bytes(block) as usize;
-                        if n == 0 || n > 2 * 1024 * 1024 { continue; }
+                        if n == 0 || n > 2 * 1024 * 1024 {
+                            continue;
+                        }
                         let mut data = vec![0u8; n];
-                        stream.read_exact(&mut data).map_err(|_| DownloadParseError::Invalid("magnet metadata truncated"))?;
-                        if data.len() < 2 || data[0] != 20 || data[1] != extension { continue; }
+                        stream.read_exact(&mut data).map_err(|_| {
+                            DownloadParseError::Invalid("magnet metadata truncated")
+                        })?;
+                        if data.len() < 2 || data[0] != 20 || data[1] != extension {
+                            continue;
+                        }
                         let (header, end, _) = parse_value(&data[2..], 0, 0, false)?;
                         let header = as_dict(&header)?;
-                        if !matches!(header.get(b"msg_type".as_slice()), Some(BValue::Integer(1))) { continue; }
+                        if !matches!(header.get(b"msg_type".as_slice()), Some(BValue::Integer(1))) {
+                            continue;
+                        }
                         let start = end + 2;
-                        if start > data.len() { continue; }
+                        if start > data.len() {
+                            continue;
+                        }
                         let chunk = &data[start..];
                         let offset = piece * 16_384;
-                        if offset + chunk.len() <= output.len() { output[offset..offset + chunk.len()].copy_from_slice(chunk); }
+                        if offset + chunk.len() <= output.len() {
+                            output[offset..offset + chunk.len()].copy_from_slice(chunk);
+                        }
                         break;
                     }
                 }
-                let mut hash = Sha1::new(); hash.update(&output);
-                if hash.finalize().as_slice() == info_hash { return Ok(output); }
+                let mut hash = Sha1::new();
+                hash.update(&output);
+                if hash.finalize().as_slice() == info_hash {
+                    return Ok(output);
+                }
                 return Err(DownloadParseError::Invalid("magnet metadata hash mismatch"));
             }
         }
     }
-    Err(DownloadParseError::Invalid("magnet metadata handshake unavailable"))
+    Err(DownloadParseError::Invalid(
+        "magnet metadata handshake unavailable",
+    ))
 }
 
 fn download_torrent(
@@ -464,8 +524,15 @@ fn download_torrent(
     } else {
         &safe_name
     });
-    if path.exists() && std::fs::metadata(&path).map(|m| m.len() == meta.total_length).unwrap_or(false) {
-        return Ok(SpecialResolution { local_path: path, label: meta.name });
+    if path.exists()
+        && std::fs::metadata(&path)
+            .map(|m| m.len() == meta.total_length)
+            .unwrap_or(false)
+    {
+        return Ok(SpecialResolution {
+            local_path: path,
+            label: meta.name,
+        });
     }
     let mut peers = Vec::new();
     let mut peer_id = [0u8; 20];
@@ -481,7 +548,8 @@ fn download_torrent(
         if !tracker.starts_with("http://") && !tracker.starts_with("https://") {
             continue;
         }
-        if let Ok(found) = query_http_tracker(tracker, meta.info_hash, peer_id, http, token.clone()) {
+        if let Ok(found) = query_http_tracker(tracker, meta.info_hash, peer_id, http, token.clone())
+        {
             for peer in found {
                 if !peers.contains(&peer) {
                     peers.push(peer);
@@ -493,7 +561,9 @@ fn download_torrent(
         }
     }
     if peers.is_empty() {
-        return Err(DownloadParseError::Invalid("torrent tracker returned no peers"));
+        return Err(DownloadParseError::Invalid(
+            "torrent tracker returned no peers",
+        ));
     }
     let temporary = path.with_extension("part");
     let mut output = std::fs::OpenOptions::new()
@@ -543,7 +613,10 @@ fn download_torrent(
     drop(output);
     std::fs::rename(&temporary, &path)
         .map_err(|_| DownloadParseError::Invalid("cache commit failed"))?;
-    Ok(SpecialResolution { local_path: path, label: meta.name })
+    Ok(SpecialResolution {
+        local_path: path,
+        label: meta.name,
+    })
 }
 
 fn download_piece_from_peer(
@@ -572,7 +645,10 @@ fn download_piece_from_peer(
     stream
         .read_exact(&mut response)
         .map_err(|_| DownloadParseError::Invalid("torrent handshake failed"))?;
-    if response[0] != 19 || &response[1..20] != b"BitTorrent protocol" || response[28..48] != info_hash {
+    if response[0] != 19
+        || &response[1..20] != b"BitTorrent protocol"
+        || response[28..48] != info_hash
+    {
         return Err(DownloadParseError::Invalid("torrent peer hash mismatch"));
     }
     let mut interested = [0u8; 5];
@@ -602,16 +678,28 @@ fn download_piece_from_peer(
                 request[5..9].copy_from_slice(&piece_index.to_be_bytes());
                 request[9..13].copy_from_slice(&(begin as u32).to_be_bytes());
                 request[13..17].copy_from_slice(&(length as u32).to_be_bytes());
-                stream.write_all(&request).map_err(|_| DownloadParseError::Invalid("torrent request failed"))?;
+                stream
+                    .write_all(&request)
+                    .map_err(|_| DownloadParseError::Invalid("torrent request failed"))?;
             }
         }
         let mut header = [0u8; 4];
-        stream.read_exact(&mut header).map_err(|_| DownloadParseError::Invalid("torrent peer timed out"))?;
+        stream
+            .read_exact(&mut header)
+            .map_err(|_| DownloadParseError::Invalid("torrent peer timed out"))?;
         let length = u32::from_be_bytes(header) as usize;
-        if length == 0 { continue; }
-        if length > 2 * 1024 * 1024 { return Err(DownloadParseError::Invalid("torrent peer message too large")); }
+        if length == 0 {
+            continue;
+        }
+        if length > 2 * 1024 * 1024 {
+            return Err(DownloadParseError::Invalid(
+                "torrent peer message too large",
+            ));
+        }
         let mut message = vec![0u8; length];
-        stream.read_exact(&mut message).map_err(|_| DownloadParseError::Invalid("torrent peer message truncated"))?;
+        stream
+            .read_exact(&mut message)
+            .map_err(|_| DownloadParseError::Invalid("torrent peer message truncated"))?;
         match message[0] {
             0 => return Err(DownloadParseError::Invalid("torrent peer choked")),
             1 => unchoked = true,
