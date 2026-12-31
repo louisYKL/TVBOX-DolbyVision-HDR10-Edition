@@ -1,8 +1,9 @@
 ## 0.3.20
 
 - Rust 应用路径继续完善默认解析器选择、解析服务兼容、FTP/data 播放和 ASS GPU 字幕效果状态。
+- 旧 Hawk2 偏好迁移现在通过 Android Keystore 按原版 AES-GCM envelope、AAD 和序列化格式解密后导入 Rust 设置。
 - 主机 workspace 回归与 ARM32/ARM64 Rust 条件编译检查通过。未启动模拟器或真机。
-- magnet、thunder、torrent、ed2k 仍依赖旧版未纳入 Rust APK 的 `libxl_thunder_sdk`/`thunder.jar`，因此本版本不宣称这些专有下载协议已完成。
+- magnet、thunder、torrent 已使用 Rust 下载路径。标准 ed2k 仍依赖旧版未纳入 Rust APK 的 `libxl_thunder_sdk`/`thunder.jar`，因此本版本不宣称 ed2k 专有下载协议已完成。
 # Changelog
 ## 0.3.19
 

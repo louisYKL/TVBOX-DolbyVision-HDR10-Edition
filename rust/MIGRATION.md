@@ -16,7 +16,7 @@
 - EGL pbuffer/AHardwareBuffer/SurfaceControl 是独立 UI 子层，不占用 MediaCodec 视频生产者；当前请求 ES 2 上下文。
 - FFmpeg、QuickJS、CPython、Android 框架/JVM 等仍是非 Rust 的系统或第三方依赖。
 - 新海报解码调用系统 BitmapFactory，先读尺寸并限制源像素，再采样/缩小/转换为预乘 RGBA；支持 API 29。当前 FFmpeg SDK 未包含所需图片解码器。
-- JSON 设置/历史/收藏由 Rust 原子存储维护，启动时通过 Android SQLite 读取旧 Room 数据并导入 Hawk/Hawk2 SharedPreferences 导出字段，保留加密值为可审计的字符串。设置、历史和收藏提供有界备份恢复。
+- JSON 设置/历史/收藏由 Rust 原子存储维护，启动时通过 Android SQLite 读取旧 Room 数据并导入 Hawk/Hawk2 SharedPreferences 导出字段。Hawk2 的 Android Keystore AES-GCM 值由 JNI 按原版 AAD、nonce 和序列化格式解密后导入，无法解密的值仍保留为审计字符串。设置、历史和收藏提供有界备份恢复。
 
 ## 本轮已实现但尚未全部设备验收
 

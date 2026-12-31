@@ -228,6 +228,168 @@ fn sqlite_text(
         .into_owned())
 }
 
+/// Decrypt a value written by Hawk 2's Android Keystore serializer.
+///
+/// Hawk stores `hawk-aes-gcm:` followed by an Android no-wrap Base64 envelope.
+/// The envelope contains a version byte, a 12-byte GCM nonce, and the
+/// ciphertext with its 16-byte authentication tag. The Android Keystore key
+/// is intentionally used here instead of exporting key material into Rust.
+/// Values from older Hawk stores, or values that cannot be decrypted on this
+/// device, return `None` and remain available to the audit export unchanged.
+fn decrypt_hawk2_value(
+    env: &mut jni::JNIEnv<'_>,
+    storage_key: &str,
+    value: &str,
+) -> jni::errors::Result<Option<String>> {
+    const PREFIX: &str = "hawk-aes-gcm:";
+    if !value.starts_with(PREFIX) {
+        return Ok(None);
+    }
+
+    let encoded = env.new_string(&value[PREFIX.len()..])?;
+    let base64 = env.find_class("android/util/Base64")?;
+    let flags = jni::objects::JValue::Int(2); // Base64.NO_WRAP
+    let decoded = env
+        .call_static_method(
+            &base64,
+            "decode",
+            "(Ljava/lang/String;I)[B",
+            &[jni::objects::JValue::Object(encoded.as_ref()), flags],
+        )?
+        .l()?;
+    if decoded.is_null() {
+        return Ok(None);
+    }
+    let decoded = jni::objects::JByteArray::from(decoded);
+    let length = env.get_array_length(&decoded)? as usize;
+    if length < 1 + 12 + 16 || length > 256 * 1024 {
+        return Ok(None);
+    }
+    let mut envelope = vec![0_i8; length];
+    env.get_byte_array_region(&decoded, 0, &mut envelope)?;
+    if envelope[0] != 1 {
+        return Ok(None);
+    }
+
+    let key_store_class = env.find_class("java/security/KeyStore")?;
+    let provider = env.new_string("AndroidKeyStore")?;
+    let key_store = env
+        .call_static_method(
+            &key_store_class,
+            "getInstance",
+            "(Ljava/lang/String;)Ljava/security/KeyStore;",
+            &[jni::objects::JValue::Object(provider.as_ref())],
+        )?
+        .l()?;
+    if key_store.is_null() {
+        return Ok(None);
+    }
+    let null = jni::objects::JObject::null();
+    env.call_method(
+        &key_store,
+        "load",
+        "(Ljava/security/KeyStore$LoadStoreParameter;)V",
+        &[jni::objects::JValue::Object(&null)],
+    )?;
+    let alias = env.new_string("com.orhanobut.hawk.aes-gcm")?;
+    let secret_key = env
+        .call_method(
+            &key_store,
+            "getKey",
+            "(Ljava/lang/String;[C)Ljava/security/Key;",
+            &[
+                jni::objects::JValue::Object(alias.as_ref()),
+                jni::objects::JValue::Object(&null),
+            ],
+        )?
+        .l()?;
+    if secret_key.is_null() {
+        return Ok(None);
+    }
+
+    let iv = env.byte_array_from_slice(
+        &envelope[1..13]
+            .iter()
+            .map(|byte| *byte as u8)
+            .collect::<Vec<_>>(),
+    )?;
+    let parameter = env.new_object(
+        "javax/crypto/spec/GCMParameterSpec",
+        "(I[B)V",
+        &[
+            jni::objects::JValue::Int(128),
+            jni::objects::JValue::Object(iv.as_ref()),
+        ],
+    )?;
+    let cipher_class = env.find_class("javax/crypto/Cipher")?;
+    let algorithm = env.new_string("AES/GCM/NoPadding")?;
+    let cipher = env
+        .call_static_method(
+            &cipher_class,
+            "getInstance",
+            "(Ljava/lang/String;)Ljavax/crypto/Cipher;",
+            &[jni::objects::JValue::Object(algorithm.as_ref())],
+        )?
+        .l()?;
+    env.call_method(
+        &cipher,
+        "init",
+        "(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V",
+        &[
+            jni::objects::JValue::Int(2), // Cipher.DECRYPT_MODE
+            jni::objects::JValue::Object(&secret_key),
+            jni::objects::JValue::Object(&parameter),
+        ],
+    )?;
+
+    let mut aad = b"hawk-aes-gcm".to_vec();
+    aad.push(1);
+    aad.extend_from_slice(storage_key.as_bytes());
+    let aad = env.byte_array_from_slice(&aad)?;
+    env.call_method(
+        &cipher,
+        "updateAAD",
+        "([B)V",
+        &[jni::objects::JValue::Object(aad.as_ref())],
+    )?;
+    let ciphertext = env.byte_array_from_slice(
+        &envelope[13..]
+            .iter()
+            .map(|byte| *byte as u8)
+            .collect::<Vec<_>>(),
+    )?;
+    let plain = env
+        .call_method(
+            &cipher,
+            "doFinal",
+            "([B)[B",
+            &[jni::objects::JValue::Object(ciphertext.as_ref())],
+        )?
+        .l()?;
+    if plain.is_null() {
+        return Ok(None);
+    }
+    let plain = jni::objects::JByteArray::from(plain);
+    let plain_length = env.get_array_length(&plain)? as usize;
+    if plain_length == 0 || plain_length > 256 * 1024 {
+        return Ok(None);
+    }
+    let mut bytes = vec![0_i8; plain_length];
+    env.get_byte_array_region(&plain, 0, &mut bytes)?;
+    let serialized =
+        String::from_utf8(bytes.into_iter().map(|byte| byte as u8).collect::<Vec<_>>()).ok();
+    let Some(serialized) = serialized else {
+        return Ok(None);
+    };
+    let Some((_, json)) = serialized.split_once('@') else {
+        return Ok(None);
+    };
+    if serde_json::from_str::<serde_json::Value>(json).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(json.to_owned()))
+}
+
 fn migrate_legacy_hawk(
     vm: Option<&Arc<jni::JavaVM>>,
     activity: *mut c_void,
@@ -290,6 +452,14 @@ fn migrate_legacy_hawk(
                 if key.is_empty() || key.len() > 256 || value.len() > 256 * 1024 {
                     continue;
                 }
+                let value = match decrypt_hawk2_value(env, &key, &value) {
+                    Ok(Some(value)) => value,
+                    Ok(None) => value,
+                    Err(_) => {
+                        let _ = env.exception_clear();
+                        value
+                    }
+                };
                 let parsed = serde_json::from_str::<serde_json::Value>(&value)
                     .unwrap_or(serde_json::Value::String(value));
                 settings.insert(key, parsed);

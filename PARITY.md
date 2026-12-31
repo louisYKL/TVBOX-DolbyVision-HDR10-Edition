@@ -40,8 +40,8 @@ Thunder URL、BEP9 magnet 元数据、HTTP/UDP tracker、IPv4/IPv6 peer、单文
 | 订阅 `ApiDialog` / `ApiHistoryDialog` | 双输入联合弹窗、独立明确确认、远程同时填两份草稿；Enter/输入完成只结束编辑；历史选中标记/独立删除/六行分页、选中项保护、持久化回执及父表单草稿恢复有回归；直播历史选择只保存别名、不起播、不重排 | QR/权限；原接口非空字段最终对照；旧 scheme/local/clan/加密/缓存/回退、实际视觉与交互 |
 | 远程字段输入 | 原网页五字段表单与资源；五份独立内存草稿、UTF-16 64K 上限、实际 UI 填入回执，`saved:false`；访问码只存在浏览器内存 | 浏览器/设备实际交互、原 TV 确认流程；远程填入上限与手动持久化 URL/凭据限制分开验收，不把填入称为保存 |
 | 本地 HTTP 文件管理 | 原网页资源和安全文本节点/闭包文件行；已接入有界 root-relative 列表、目录优先排序、隐藏项排除、二进制读取、目录创建标记、文件/目录删除、multipart 上传、断点分块上传、canonical containment 和 1 MiB 请求预算 | 外部存储权限/根目录与原设备路径、ZIP 安全解压、完整原页面/设备验收 |
-| 备份/恢复 `BackupDialog` | Rust 设置、历史和收藏支持有界时间戳备份、恢复最近快照 | 原 BackupDialog 视觉/重启流程、Hawk/Hawk2/key 全量打包、设备恢复验收 |
-| 旧存储迁移 | Android 启动时通过系统 SQLite 读取 `vodRecord`/`vodCollect` 及 `localSource`/`localParse`/`localLive`/`sourceState`，生成有界 JSON 并导入；旧 JSON/Hawk 导出字段映射已接入 | Hawk/Hawk2/key 加密值、辅助表导出后的完整运行时重建、跨版本真实数据库验收 |
+| 备份/恢复 `BackupDialog` | Rust 设置、历史和收藏支持有界时间戳备份、恢复最近快照 | 原 BackupDialog 视觉/重启流程、加密 key 全量打包、设备恢复验收 |
+| 旧存储迁移 | Android 启动时通过系统 SQLite 读取 `vodRecord`/`vodCollect` 及 `localSource`/`localParse`/`localLive`/`sourceState`，生成有界 JSON 并导入；旧 JSON/Hawk 导出字段映射已接入；Hawk2 的 Android Keystore AES-GCM 值按原版 AAD 和序列化格式解密后导入 | 辅助表导出后的完整运行时重建、跨版本真实数据库验收 |
 | JS/Python/JAR 源 | QuickJS、Android JAR `Spider`、隔离 Python/Pyramid 引擎、Rust 网络/缓存/代理宿主和有界 DOM 解析均有入口与主机回归；Python 已覆盖常用 requests 方法、Basic Auth、`isVideoFormat`、标量 XPath/JSONPath；QuickJS 内置旧版 `cat.js`、`cheerio`、`crypto-js`、`gbk`、`net`、`similarity`、`utils` 和模板模块；缺少运行时解释器、JAR 或未授权宿主能力时显式返回错误 | 真实有授权 fixtures、缓存/取消/故障、完整源运行对照 |
 
 ## 设置完整清单

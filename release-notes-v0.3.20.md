@@ -6,6 +6,7 @@
 
 - QuickJS 兼容宿主内置旧版 `cat.js`、`cheerio.min.js`、`crypto-js.js`、`gbk.js`、`net.js`、`similarity.js`、`utils.js` 和模板模块。模块仍受来源隔离、请求取消、5 秒执行期限和内存/字节预算约束。
 - 旧 Hawk/SharedPreferences 的 `FAST_SEARCH_MODE`、`M3U8_PURIFY`、`PARSE_DEFAULT`、直播显示、字幕、搜索源和播放器别名会映射到 Rust 设置存储。快速搜索默认开启与原版一致。
+- Hawk2 的 Android Keystore AES-GCM 偏好值现在按原版 envelope、AAD 和 `HawkSerializer` JSON 格式解密后迁移，无法解密的值保留为审计字符串。
 - 海报压缩数据在 BitmapFactory 分配前校验 PNG/WebP 结构，缺图卡片绘制固定有界占位图。Python 兼容层支持受限 Basic Auth 和显式代理端口，ASS `\\move` 校验并保留起始位置。
 - 64 位网络 worker 限制为 16，ARM32 限制为 8，渲染栈按 ABI 限制为 512 KiB/256 KiB，避免高核设备和 32 位设备出现无界线程栈占用。
 - 播放页新增 Assrt 字幕搜索与详情文件选择，安全来源校验后加载 SRT/ASS/SSA/SCC/TTML/STL/VTT 等字幕。
