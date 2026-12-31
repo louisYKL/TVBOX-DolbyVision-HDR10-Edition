@@ -3511,60 +3511,6 @@ unsafe fn activity_layout_size(activity: *mut NativeActivity) -> Option<(i32, i3
         .filter(|(width, height)| *width > 0 && *height > 0)
 }
 
-unsafe fn activity_pointer_config(
-    activity: *mut NativeActivity,
-) -> Option<crate::pointer::PointerTracker> {
-    let activity = unsafe { activity.as_ref() }?;
-    if activity.env.is_null() || activity.clazz.is_null() {
-        return None;
-    }
-    let mut env = unsafe { jni::JNIEnv::from_raw(activity.env.cast()) }.ok()?;
-    let result: jni::errors::Result<crate::pointer::PointerTracker> =
-        env.with_local_frame(8, |env| {
-            let object = unsafe { jni::objects::JObject::from_raw(activity.clazz.cast()) };
-            let config = env
-                .call_static_method(
-                    "android/view/ViewConfiguration",
-                    "get",
-                    "(Landroid/content/Context;)Landroid/view/ViewConfiguration;",
-                    &[jni::objects::JValue::Object(&object)],
-                )?
-                .l()?;
-            let slop = env
-                .call_method(&config, "getScaledTouchSlop", "()I", &[])?
-                .i()?;
-            let double_slop = env
-                .call_method(&config, "getScaledDoubleTapSlop", "()I", &[])?
-                .i()?;
-            let double_ms = env
-                .call_static_method(
-                    "android/view/ViewConfiguration",
-                    "getDoubleTapTimeout",
-                    "()I",
-                    &[],
-                )?
-                .i()?;
-            let long_ms = env
-                .call_static_method(
-                    "android/view/ViewConfiguration",
-                    "getLongPressTimeout",
-                    "()I",
-                    &[],
-                )?
-                .i()?;
-            Ok(crate::pointer::PointerTracker::new(
-                slop as f32,
-                double_slop as f32,
-                double_ms,
-                long_ms,
-            ))
-        });
-    if result.is_err() && env.exception_check().unwrap_or(false) {
-        let _ = env.exception_clear();
-    }
-    result.ok()
-}
-
 unsafe fn state<'a>(activity: *mut NativeActivity) -> Option<&'a mut ActivityState> {
     // Only called by NativeActivity's serialized main-thread callbacks.
     unsafe { activity.as_mut()?.instance.cast::<ActivityState>().as_mut() }
