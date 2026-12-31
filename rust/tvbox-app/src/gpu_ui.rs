@@ -1142,6 +1142,7 @@ mod android {
         poster_use: u64,
         focus_motion: crate::motion::FocusMotion,
         press_motion: crate::motion::PressMotion,
+        page_motion: crate::motion::PageMotion,
         animating: bool,
         bitmap_scratch: Vec<u8>,
         caption_glyphs: Vec<CaptionGlyph>,
@@ -1173,6 +1174,7 @@ mod android {
                 poster_use: 0,
                 focus_motion: crate::motion::FocusMotion::default(),
                 press_motion: crate::motion::PressMotion::default(),
+                page_motion: crate::motion::PageMotion::default(),
                 animating: false,
                 bitmap_scratch: Vec::new(),
                 caption_glyphs: Vec::new(),
@@ -1464,6 +1466,15 @@ mod android {
             self.paint_screen(scene, fonts)?;
             if let Some((overlay, video)) = subtitles {
                 self.subtitles(fonts, overlay, video)?;
+            }
+            let page = self.page_motion.sample(scene, std::time::Instant::now());
+            self.animating |= page.needs_frame;
+            if page.progress < 1.0 {
+                self.raw_quad(
+                    Rect { x: 0.0, y: 0.0, w: self.width as f32, h: self.height as f32 },
+                    [0.02, 0.04, 0.07, (1.0 - page.progress) * 0.72],
+                    0, 1.0, 1.0, 0.0,
+                );
             }
             unsafe { glDisable(SCISSOR) };
             gl_check("paint UI scene")

@@ -61,6 +61,24 @@ impl FocusMotion {
 
 pub const PRESS_DURATION: Duration = Duration::from_millis(80);
 pub const RELEASE_DURATION: Duration = Duration::from_millis(180);
+
+pub const PAGE_DURATION: Duration = Duration::from_millis(260);
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageFrame { pub progress: f32, pub needs_frame: bool }
+struct PageKey { generation: u64, started: Instant }
+#[derive(Default)]
+pub struct PageMotion { key: Option<PageKey> }
+impl PageMotion {
+    pub fn sample(&mut self, scene: &UiScene, now: Instant) -> PageFrame {
+        if self.key.as_ref().is_none_or(|key| key.generation != scene.generation) {
+            self.key = Some(PageKey { generation: scene.generation, started: now });
+        }
+        let key = self.key.as_ref().expect("page key initialized");
+        let phase = (now.saturating_duration_since(key.started).as_secs_f32()
+            / PAGE_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+        PageFrame { progress: 1.0 - (1.0 - phase).powi(3), needs_frame: phase < 1.0 }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PressFrame {
     pub index: Option<usize>,
@@ -169,6 +187,17 @@ mod tests {
         let mut scene = UiScene::notice(1, "原版深色主题", "");
         scene.items = Arc::from([UiCard::glass("历史", ""), UiCard::glass("历史", "")]);
         scene
+    }
+    #[test]
+    fn page_transition_is_finite_and_restarts_on_generation() {
+        let mut scene = scene();
+        let mut motion = PageMotion::default();
+        let start = Instant::now();
+        assert_eq!(motion.sample(&scene, start).progress, 0.0);
+        assert!(motion.sample(&scene, start + PAGE_DURATION / 2).needs_frame);
+        assert!(!motion.sample(&scene, start + PAGE_DURATION).needs_frame);
+        scene.generation += 1;
+        assert_eq!(motion.sample(&scene, start + PAGE_DURATION).progress, 0.0);
     }
     #[test]
     fn press_and_release_are_finite_and_a_held_button_requests_no_idle_frames() {
