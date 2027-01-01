@@ -72,7 +72,16 @@ impl fmt::Display for JarError {
                 } else if normalized.contains("outofmemoryerror") {
                     write!(f, "JAR 运行内存不足")
                 } else {
-                    write!(f, "JAR Java 运行失败")
+                    let detail = message
+                        .chars()
+                        .filter(|character| !character.is_control())
+                        .take(240)
+                        .collect::<String>();
+                    if detail.is_empty() {
+                        write!(f, "JAR Java 运行失败")
+                    } else {
+                        write!(f, "JAR Java 运行失败: {detail}")
+                    }
                 }
             }
             Self::Json(message) => write!(f, "JAR 返回数据无效: {message}"),
@@ -914,13 +923,42 @@ fn java_error(env: &mut JNIEnv<'_>, e: jni::errors::Error) -> JarError {
                 .and_then(|s| java_string(env, s, 2048).ok());
             let _ = env.exception_clear();
             if let Some(message) = message {
+                log_java_error(&message);
                 return JarError::Java(sanitize_java_error(&message));
             }
         }
         let _ = env.exception_clear();
     }
-    JarError::Java(sanitize_java_error(&e.to_string()))
+    let message = e.to_string();
+    log_java_error(&message);
+    JarError::Java(sanitize_java_error(&message))
 }
+#[cfg(target_os = "android")]
+fn log_java_error(message: &str) {
+    use std::ffi::CString;
+    unsafe extern "C" {
+        fn __android_log_print(priority: i32, tag: *const i8, format: *const i8, ...) -> i32;
+    }
+    let Ok(tag) = CString::new("TVBox-JAR") else {
+        return;
+    };
+    let Ok(message) = CString::new(message.replace('\0', " ")) else {
+        return;
+    };
+    let Ok(format) = CString::new("%s") else {
+        return;
+    };
+    unsafe {
+        __android_log_print(
+            6,
+            tag.as_ptr() as *const i8,
+            format.as_ptr() as *const i8,
+            message.as_ptr() as *const i8,
+        );
+    }
+}
+#[cfg(not(target_os = "android"))]
+fn log_java_error(_message: &str) {}
 /// ART error text can contain private cache paths and huge verifier dumps.
 /// Keep the actionable class loading category while preventing those details
 /// from reaching the UI or management endpoint.
@@ -934,6 +972,15 @@ fn sanitize_java_error(message: &str) -> String {
     }
     if lower.contains("dexload") || lower.contains("invalid dex") {
         return "JAR DEX 加载失败".into();
+    }
+    if lower.contains("unsatisfiedlinkerror") || lower.contains("couldn't find \"lib") {
+        return "JAR 原生库加载失败".into();
+    }
+    if lower.contains("exceptionininitializererror") {
+        return "JAR 初始化失败".into();
+    }
+    if lower.contains("securityexception") || lower.contains("permission denied") {
+        return "JAR 权限不足".into();
     }
     message
         .chars()
@@ -1207,6 +1254,178 @@ fn thread_context(env: &mut JNIEnv<'_>, loader: &JObject<'_>) -> Result<(), JarE
     })?;
     Ok(())
 }
+
+/// FanTaiHard's guarded spiders use a small JNI library from the JAR. Android's
+/// `DexClassLoader` does not consistently expose ZIP resources on every vendor
+/// runtime, so copy the library through the loader and call `System.load`
+/// before `Init.init` triggers `DexNative` class initialization. Missing
+/// resources are allowed for ordinary JAR spiders that do not use this guard.
+fn ensure_guard_library(
+    env: &mut JNIEnv<'_>,
+    loader: &JObject<'_>,
+    output: &Path,
+) -> Result<bool, JarError> {
+    let names = if cfg!(target_pointer_width = "64") {
+        ["assets/ftyguard_v8.so", "assets/ftyguard_v7.so"]
+    } else {
+        ["assets/ftyguard_v7.so", "assets/ftyguard_v8.so"]
+    };
+    for resource_name in names {
+        let name = checked(env, |e| e.new_string(resource_name))?;
+        let stream = match env.call_method(
+            loader,
+            "getResourceAsStream",
+            "(Ljava/lang/String;)Ljava/io/InputStream;",
+            &[JValue::Object(name.as_ref())],
+        ) {
+            Ok(value) => value.l()?,
+            Err(error) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                log_android(&format!(
+                    "guard resource lookup failed: {resource_name}: {error}"
+                ));
+                continue;
+            }
+        };
+        if stream.is_null() {
+            continue;
+        }
+        let output_text = output
+            .to_str()
+            .ok_or_else(|| JarError::Invalid("guard library path".into()))?;
+        let cached = output
+            .metadata()
+            .ok()
+            .is_some_and(|metadata| metadata.is_file() && metadata.len() > 0);
+        if !cached {
+            let _ = fs::remove_file(output);
+            let output_name = checked(env, |e| e.new_string(output_text))?;
+            let output_stream = checked(env, |e| {
+                e.new_object(
+                    "java/io/FileOutputStream",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(output_name.as_ref())],
+                )
+            })?;
+            let buffer = checked(env, |e| e.new_byte_array(64 * 1024))?;
+            loop {
+                let count = checked(env, |e| {
+                    e.call_method(&stream, "read", "([B)I", &[JValue::Object(buffer.as_ref())])
+                })?
+                .i()?;
+                if count < 0 {
+                    break;
+                }
+                if count == 0 {
+                    continue;
+                }
+                checked(env, |e| {
+                    e.call_method(
+                        &output_stream,
+                        "write",
+                        "([BII)V",
+                        &[
+                            JValue::Object(buffer.as_ref()),
+                            JValue::Int(0),
+                            JValue::Int(count),
+                        ],
+                    )
+                })?;
+            }
+            checked(env, |e| e.call_method(&output_stream, "close", "()V", &[]))?;
+        }
+        checked(env, |e| e.call_method(&stream, "close", "()V", &[]))?;
+        let path = checked(env, |e| e.new_string(output_text))?;
+        match env.call_static_method(
+            "java/lang/System",
+            "load",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(path.as_ref())],
+        ) {
+            Ok(_) => {
+                log_android(&format!("guard library loaded: {resource_name}"));
+                return Ok(true);
+            }
+            Err(error) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                log_android(&format!(
+                    "guard library load failed: {resource_name}: {error}"
+                ));
+                let _ = fs::remove_file(output);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "android")]
+fn log_loader_state(env: &mut JNIEnv<'_>, loader: &JObject<'_>, init: Option<&JClass<'_>>) {
+    let mut resource = |name: &str| -> &'static str {
+        let Ok(name) = env.new_string(name) else {
+            return "error";
+        };
+        let result = env.call_method(
+            loader,
+            "getResourceAsStream",
+            "(Ljava/lang/String;)Ljava/io/InputStream;",
+            &[JValue::Object(name.as_ref())],
+        );
+        match result {
+            Ok(value) => match value.l() {
+                Ok(stream) if !stream.is_null() => {
+                    let _ = env.call_method(&stream, "close", "()V", &[]);
+                    "present"
+                }
+                _ => "missing",
+            },
+            Err(_) => {
+                let _ = env.exception_clear();
+                "error"
+            }
+        }
+    };
+    let init_state = init.map_or("missing", |_| "present");
+    let v8 = resource("assets/ftyguard_v8.so");
+    let v7 = resource("assets/ftyguard_v7.so");
+    log_android(&format!(
+        "module loader init={init_state} ftyguard_v8={v8} ftyguard_v7={v7}"
+    ));
+}
+
+#[cfg(not(target_os = "android"))]
+fn log_loader_state(_env: &mut JNIEnv<'_>, _loader: &JObject<'_>, _init: Option<&JClass<'_>>) {}
+
+#[cfg(target_os = "android")]
+fn log_android(message: &str) {
+    use std::ffi::CString;
+    unsafe extern "C" {
+        fn __android_log_print(priority: i32, tag: *const i8, format: *const i8, ...) -> i32;
+    }
+    let Ok(tag) = CString::new("TVBox-JAR") else {
+        return;
+    };
+    let Ok(format) = CString::new("%s") else {
+        return;
+    };
+    let Ok(message) = CString::new(message.replace('\0', " ")) else {
+        return;
+    };
+    unsafe {
+        __android_log_print(
+            4,
+            tag.as_ptr() as *const i8,
+            format.as_ptr() as *const i8,
+            message.as_ptr() as *const i8,
+        );
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn log_android(_message: &str) {}
 struct Module {
     loader: GlobalRef,
 }
@@ -1325,9 +1544,17 @@ impl Owner {
             self.sdk.as_obj(),
         )?;
         thread_context(env, loader.as_obj())?;
+        let guard_library = optimized.join(if cfg!(target_pointer_width = "64") {
+            "ftyguard_v8.so"
+        } else {
+            "ftyguard_v7.so"
+        });
+        let _ = ensure_guard_library(env, loader.as_obj(), &guard_library)?;
         // Init is optional, but if supplied its actual static init(Context) must
         // succeed before any source is published. No Java init Thread/join.
-        if let Some(init) = optional_class(env, loader.as_obj(), "com.github.catvod.spider.Init")? {
+        let init = optional_class(env, loader.as_obj(), "com.github.catvod.spider.Init")?;
+        log_loader_state(env, loader.as_obj(), init.as_ref());
+        if let Some(init) = init {
             checked(env, |e| {
                 e.call_static_method(
                     &init,
@@ -1336,6 +1563,22 @@ impl Owner {
                     &[JValue::Object(self.context.as_obj())],
                 )
             })?;
+            #[cfg(target_os = "android")]
+            {
+                let context = checked(env, |e| {
+                    e.call_static_method(&init, "context", "()Landroid/app/Application;", &[])
+                })?
+                .l()?;
+                let loader_state = checked(env, |e| {
+                    e.call_static_method(&init, "loader", "()Ldalvik/system/DexClassLoader;", &[])
+                })?
+                .l()?;
+                log_android(&format!(
+                    "Init.init context_null={} loader_null={}",
+                    context.is_null(),
+                    loader_state.is_null()
+                ));
+            }
         }
         self.modules.insert(digest.clone(), Module { loader });
         Ok(())
@@ -1350,9 +1593,49 @@ impl Owner {
         self.module(env, source)?;
         let module = &self.modules[&source.0.artifact.digest];
         thread_context(env, module.loader.as_obj())?;
-        let class = load_class(env, module.loader.as_obj(), &source.0.class)?;
-        let object = checked(env, |e| e.new_object(&class, "()V", &[]))?;
         let base = load_class(env, self.sdk.as_obj(), jar_sdk::SPIDER)?;
+        // FanTaiHard guarded JARs resolve their real crawler through
+        // Init.getSpider. Resolve it before constructing the guard so the
+        // obfuscated constructor cannot retain a null delegate when the native
+        // resolver expects a short class name.
+        let mut object = JObject::null();
+        if let Some(init) =
+            optional_class(env, module.loader.as_obj(), "com.github.catvod.spider.Init")?
+        {
+            let full = source.0.class.clone();
+            let short = full.rsplit('.').next().unwrap_or(full.as_str());
+            let bare = short.strip_suffix("Guard").unwrap_or(short);
+            let candidates = [full.as_str(), short, bare];
+            for candidate in candidates {
+                let name = checked(env, |e| e.new_string(candidate))?;
+                let resolved = match env.call_static_method(
+                    &init,
+                    "getSpider",
+                    "(Ljava/lang/String;)Lcom/github/catvod/crawler/Spider;",
+                    &[JValue::Object(name.as_ref())],
+                ) {
+                    Ok(value) => value.l()?,
+                    Err(error) => {
+                        // A native resolver can reject an alias with a Java
+                        // exception. Clear it and try the next canonical name
+                        // before falling back to the guard constructor.
+                        if env.exception_check().unwrap_or(false) {
+                            let _ = env.exception_clear();
+                        }
+                        log_android(&format!("Init.getSpider({candidate}) failed: {error}"));
+                        continue;
+                    }
+                };
+                if !resolved.is_null() && checked(env, |e| e.is_instance_of(&resolved, &base))? {
+                    object = resolved;
+                    break;
+                }
+            }
+        }
+        if object.is_null() {
+            let class = load_class(env, module.loader.as_obj(), &source.0.class)?;
+            object = checked(env, |e| e.new_object(&class, "()V", &[]))?;
+        }
         if !checked(env, |e| e.is_instance_of(&object, &base))? {
             return Err(JarError::Invalid("crawler is not a Spider".into()));
         }

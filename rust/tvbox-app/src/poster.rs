@@ -270,8 +270,12 @@ fn fetch_and_decode(
     cancellation: CancellationToken,
     decoder: &ImageDecoder,
 ) -> Option<DecodedPoster> {
-    let request = Request::builder(url)
-        .ok()?
+    let (origin, headers) = poster_url_parts(url);
+    let mut builder = Request::builder(origin).ok()?;
+    for (name, value) in headers {
+        builder = builder.header(name, value).ok()?;
+    }
+    let request = builder
         .max_response_body_bytes(MAX_POSTER_BYTES)
         .retry_policy(RetryPolicy::new(0))
         .cancellation_token(cancellation.clone())
@@ -284,6 +288,36 @@ fn fetch_and_decode(
     image_codec(response.body())?;
     let result = decoder(response.body())?;
     (!cancellation.is_cancelled() && result.validate()).then_some(result)
+}
+
+/// TVBox source documents append request headers to image URLs using the
+/// legacy `@Name=value` syntax. Strip those suffixes before URL validation and
+/// send only the two headers used by the original poster loader.
+fn poster_url_parts(raw: &str) -> (&str, Vec<(&str, &str)>) {
+    let mut parts = raw.split('@');
+    let Some(origin) = parts.next() else {
+        return (raw, Vec::new());
+    };
+    let mut headers = Vec::new();
+    for part in parts {
+        let Some((name, value)) = part.split_once('=') else {
+            continue;
+        };
+        let header = match name.trim().to_ascii_lowercase().as_str() {
+            "user-agent" => "User-Agent",
+            "referer" => "Referer",
+            _ => continue,
+        };
+        let value = value.trim();
+        if !value.is_empty() && value.len() <= 1024 {
+            headers.push((header, value));
+        }
+    }
+    if headers.is_empty() {
+        (raw, Vec::new())
+    } else {
+        (origin, headers)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ImageCodec {
@@ -578,6 +612,23 @@ mod tests {
         let mut large = vec![0u8; MAX_POSTER_BYTES + 1];
         large[..3].copy_from_slice(b"\xff\xd8\xff");
         assert_eq!(image_codec(&large), None);
+    }
+    #[test]
+    fn poster_urls_extract_legacy_request_headers() {
+        let (origin, headers) = poster_url_parts(
+            "https://example.test/poster.jpg@User-Agent=fixture-agent@Referer=https://example.test/",
+        );
+        assert_eq!(origin, "https://example.test/poster.jpg");
+        assert_eq!(
+            headers,
+            vec![
+                ("User-Agent", "fixture-agent"),
+                ("Referer", "https://example.test/")
+            ]
+        );
+        let (plain, headers) = poster_url_parts("https://example.test/poster.jpg");
+        assert_eq!(plain, "https://example.test/poster.jpg");
+        assert!(headers.is_empty());
     }
     #[test]
     fn cancellation_wakes_idle_workers_without_polling_or_callbacks() {

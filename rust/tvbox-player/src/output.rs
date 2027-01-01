@@ -65,7 +65,7 @@ pub fn surface_metadata(descriptor: &[u8]) -> Option<(Smpte2086, Cta8613)> {
 
 #[cfg(target_os = "android")]
 pub mod android {
-    use super::{Cta8613, Smpte2086, BT709};
+    use super::{Cta8613, Smpte2086, BT2020_HLG, BT2020_PQ, BT709};
     use std::ffi::c_void;
 
     #[link(name = "nativewindow")]
@@ -130,8 +130,16 @@ pub mod android {
         if transaction.is_null() || surface_control.is_null() {
             return false;
         }
-        unsafe { ASurfaceTransaction_setBufferDataSpace(transaction, surface_control, space) };
-        true
+        // Keep the exported ABI defensive.  Passing an arbitrary dataspace to
+        // SurfaceFlinger can make the surface negotiate an incompatible color
+        // pipeline and has caused vendor specific black frames.  Only the
+        // spaces produced by `tvbox_hdr_dataspace` are valid here.
+        let validated = match space {
+            BT709 | BT2020_PQ | BT2020_HLG => space,
+            _ => BT709,
+        };
+        unsafe { ASurfaceTransaction_setBufferDataSpace(transaction, surface_control, validated) };
+        validated == space
     }
 
     /// Set validated static metadata for confirmed/supported HDR, clearing both

@@ -955,7 +955,10 @@ impl BufferPool {
 
     pub fn take(&self) -> PooledBuffer {
         self.take_cancellable(&CancellationToken::new())
-            .expect("buffer pool cannot be cancelled")
+            .unwrap_or_else(|_| PooledBuffer {
+                pool: self.clone(),
+                buffer: Some(Vec::with_capacity(self.buffer_size)),
+            })
     }
 
     pub fn take_cancellable(
@@ -1028,7 +1031,9 @@ pub struct PooledBuffer {
 
 impl PooledBuffer {
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        let buffer = self.buffer.as_mut().expect("pooled buffer already taken");
+        let buffer = self
+            .buffer
+            .get_or_insert_with(|| Vec::with_capacity(self.pool.buffer_size));
         if buffer.len() != self.pool.buffer_size {
             buffer.resize(self.pool.buffer_size, 0);
         }
@@ -1036,15 +1041,12 @@ impl PooledBuffer {
     }
 
     pub fn capacity(&self) -> usize {
-        self.buffer
-            .as_ref()
-            .expect("pooled buffer already taken")
-            .capacity()
+        self.buffer.as_ref().map_or(0, Vec::capacity)
     }
 
     fn into_body_storage(mut self) -> (BufferPool, Vec<u8>) {
         let pool = self.pool.clone();
-        let mut buffer = self.buffer.take().expect("pooled buffer already taken");
+        let mut buffer = self.buffer.take().unwrap_or_default();
         buffer.clear();
         (pool, buffer)
     }
@@ -1223,10 +1225,12 @@ impl<T: Transport> NetworkClient<T> {
                 let read = if request.range().is_some() {
                     raw.body.read(&mut range_scratch)
                 } else {
-                    let buffer = scratch
-                        .as_mut()
-                        .expect("subscription scratch buffer is present")
-                        .as_mut_slice();
+                    let Some(scratch) = scratch.as_mut() else {
+                        return Err(NetworkError::Transport(TransportError::Other(
+                            "subscription scratch buffer is unavailable".into(),
+                        )));
+                    };
+                    let buffer = scratch.as_mut_slice();
                     raw.body.read(buffer)
                 }
                 .map_err(|error| NetworkError::Transport(TransportError::Io(error.to_string())))?;
@@ -1239,10 +1243,12 @@ impl<T: Transport> NetworkClient<T> {
                 if request.range().is_some() {
                     body.extend_from_slice(&range_scratch[..read]);
                 } else {
-                    let buffer = scratch
-                        .as_mut()
-                        .expect("subscription scratch buffer is present")
-                        .as_mut_slice();
+                    let Some(scratch) = scratch.as_mut() else {
+                        return Err(NetworkError::Transport(TransportError::Other(
+                            "subscription scratch buffer is unavailable".into(),
+                        )));
+                    };
+                    let buffer = scratch.as_mut_slice();
                     body.extend_from_slice(&buffer[..read]);
                 }
             }
@@ -1308,6 +1314,7 @@ pub enum ParallelError {
     InvalidQueueCapacity,
     QueueFull,
     Closed,
+    Thread(String),
 }
 
 impl fmt::Display for ParallelError {
@@ -1317,6 +1324,7 @@ impl fmt::Display for ParallelError {
             Self::InvalidQueueCapacity => f.write_str("queue capacity must be greater than zero"),
             Self::QueueFull => f.write_str("bounded network queue is full"),
             Self::Closed => f.write_str("bounded network executor is closed"),
+            Self::Thread(error) => write!(f, "failed to start network worker: {error}"),
         }
     }
 }
@@ -1552,14 +1560,14 @@ where
         };
         let (sender, receiver) = sync_channel::<ParallelJob>(queue_capacity);
         let receiver = Arc::new(Mutex::new(receiver));
-        let mut workers = Vec::with_capacity(worker_count);
+        let mut workers: Vec<thread::JoinHandle<()>> = Vec::with_capacity(worker_count);
         for index in 0..worker_count {
             let worker_receiver = Arc::clone(&receiver);
             let worker_factory = Arc::clone(&factory);
             let worker_gate = Arc::clone(&gate);
             let worker_cancellations = Arc::clone(&cancellations);
             let worker_config = config.clone();
-            let handle = thread::Builder::new()
+            let handle = match thread::Builder::new()
                 .name(format!("tvbox-net-worker-{index}"))
                 .stack_size(stack_size)
                 .spawn(move || {
@@ -1584,8 +1592,16 @@ where
                         let _ = job.reply.send(result);
                         worker_cancellations.unregister(cancellation_id);
                     }
-                })
-                .expect("failed to start tvbox network worker");
+                }) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    drop(sender);
+                    for worker in workers {
+                        let _ = worker.join();
+                    }
+                    return Err(ParallelError::Thread(error.to_string()));
+                }
+            };
             workers.push(handle);
         }
         Ok(Self {

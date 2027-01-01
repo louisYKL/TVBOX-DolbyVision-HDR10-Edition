@@ -1443,17 +1443,28 @@ pub mod android {
                         .map_err(|e| codec_error(kind, e))?;
                 }
                 if mime == "video/dolby-vision" {
-                    let v = dv.unwrap();
+                    let Some(v) = dv else {
+                        return Err(SessionError::UnsupportedVideo(
+                            "Dolby Vision track metadata is incomplete".into(),
+                        ));
+                    };
+                    let profile = match v.profile {
+                        5 => 32,
+                        7 => 128,
+                        8 => 256,
+                        _ => {
+                            return Err(SessionError::UnsupportedVideo(
+                                "unsupported Dolby Vision profile".into(),
+                            ));
+                        }
+                    };
+                    if v.level == 0 || v.level > 31 {
+                        return Err(SessionError::UnsupportedVideo(
+                            "invalid Dolby Vision level".into(),
+                        ));
+                    }
                     format
-                        .set_i32(
-                            "profile",
-                            match v.profile {
-                                5 => 32,
-                                7 => 128,
-                                8 => 256,
-                                _ => unreachable!(),
-                            },
-                        )
+                        .set_i32("profile", profile)
                         .map_err(|e| codec_error(kind, e))?;
                     format
                         .set_i32("level", 1 << (v.level - 1))
@@ -1556,7 +1567,7 @@ pub mod android {
             };
         }
         let DemuxBackend::Ndk(extractor) = extractor else {
-            unreachable!()
+            return Err(SessionError::InvalidState);
         };
 
         if choice == TrackSelection::Disabled {
@@ -1816,11 +1827,13 @@ pub mod android {
                     }
                     if let Some((origin, storage, _)) = ffmpeg_pending.take() {
                         let queue = if origin == TrackKind::Video {
-                            video_queue.as_ref().unwrap()
+                            video_queue.as_ref()
                         } else {
-                            audio_queue.as_ref().unwrap()
+                            audio_queue.as_ref()
                         };
-                        queue.recycle(storage);
+                        if let Some(queue) = queue {
+                            queue.recycle(storage);
+                        }
                     }
                     extractor.seek(c.target_us, generation == 0 && !c.seek_pending)?;
                     if generation != 0 || c.seek_pending {
@@ -1903,7 +1916,11 @@ pub mod android {
                             }
                             (Some(video), _) => (TrackKind::Video, video),
                             (None, Some(audio)) => (TrackKind::Audio, audio),
-                            _ => unreachable!(),
+                            _ => {
+                                return Err(SessionError::Extractor(
+                                    "no selected audio or video track".into(),
+                                ));
+                            }
                         };
                         let Some(mut storage) = source_queue.take_storage() else {
                             thread::sleep(POLL);
@@ -1941,7 +1958,9 @@ pub mod android {
                             }
                         }
                     }
-                    let (origin, _, info) = ffmpeg_pending.as_ref().unwrap();
+                    let Some((origin, _, info)) = ffmpeg_pending.as_ref() else {
+                        continue;
+                    };
                     let target = if video_info.as_ref().is_some_and(|t| t.index == info.track) {
                         Some(TrackKind::Video)
                     } else if audio_info.as_ref().is_some_and(|t| t.index == info.track) {
@@ -1955,16 +1974,24 @@ pub mod android {
                         None
                     };
                     let source_queue = if *origin == TrackKind::Video {
-                        video_queue.as_ref().unwrap()
+                        video_queue.as_ref().ok_or_else(|| {
+                            SessionError::Extractor("video packet has no selected queue".into())
+                        })?
                     } else {
-                        audio_queue.as_ref().unwrap()
+                        audio_queue.as_ref().ok_or_else(|| {
+                            SessionError::Extractor("audio packet has no selected queue".into())
+                        })?
                     };
                     let Some(kind) = target else {
-                        source_queue.recycle(ffmpeg_pending.take().unwrap().1);
+                        if let Some((_, storage, _)) = ffmpeg_pending.take() {
+                            source_queue.recycle(storage);
+                        }
                         continue;
                     };
                     if kind == TrackKind::Subtitle {
-                        let (_, storage, packet) = ffmpeg_pending.take().unwrap();
+                        let Some((_, storage, packet)) = ffmpeg_pending.take() else {
+                            return Err(SessionError::InvalidState);
+                        };
                         let pts_us = packet.pts_us.or(packet.dts_us).unwrap_or(0);
                         let mime = subtitle_info
                             .as_ref()
@@ -1984,13 +2011,19 @@ pub mod android {
                         continue;
                     }
                     let queue = if kind == TrackKind::Video {
-                        video_queue.as_ref().unwrap()
+                        video_queue.as_ref().ok_or_else(|| {
+                            SessionError::Extractor("video packet has no selected queue".into())
+                        })?
                     } else {
-                        audio_queue.as_ref().unwrap()
+                        audio_queue.as_ref().ok_or_else(|| {
+                            SessionError::Extractor("audio packet has no selected queue".into())
+                        })?
                     };
                     if info.size > queue.limit {
                         let required = info.size;
-                        source_queue.recycle(ffmpeg_pending.take().unwrap().1);
+                        if let Some((_, storage, _)) = ffmpeg_pending.take() {
+                            source_queue.recycle(storage);
+                        }
                         return Err(SessionError::PacketTooLarge {
                             kind,
                             required,
@@ -2008,7 +2041,9 @@ pub mod android {
                     } else {
                         None
                     };
-                    let (_, mut storage, info) = ffmpeg_pending.take().unwrap();
+                    let Some((_, mut storage, info)) = ffmpeg_pending.take() else {
+                        return Err(SessionError::InvalidState);
+                    };
                     if let Some(mut target_storage) = replacement {
                         target_storage[..info.size].copy_from_slice(&storage[..info.size]);
                         source_queue.recycle(storage);
@@ -2036,10 +2071,13 @@ pub mod android {
                             ffmpeg_clock_anchored = true;
                         }
                     }
-                    let cached = ffmpeg_configs
-                        .iter_mut()
-                        .find(|t| t.index == info.track)
-                        .unwrap();
+                    let Some(cached) = ffmpeg_configs.iter_mut().find(|t| t.index == info.track)
+                    else {
+                        queue.recycle(storage);
+                        return Err(SessionError::Extractor(
+                            "FFmpeg packet has no matching track configuration".into(),
+                        ));
+                    };
                     let before = (
                         static_descriptor(&cached.metadata)?,
                         dv_key(&cached.metadata),
@@ -2094,7 +2132,7 @@ pub mod android {
                     continue;
                 }
                 let DemuxBackend::Ndk(extractor) = &mut extractor else {
-                    unreachable!()
+                    return Err(SessionError::InvalidState);
                 };
                 let Some(track) = extractor.sample_track() else {
                     eof = true;
@@ -2107,9 +2145,19 @@ pub mod android {
                     continue;
                 };
                 let (kind, queue) = if video_info.as_ref().is_some_and(|v| v.index == track) {
-                    (TrackKind::Video, video_queue.as_ref().unwrap())
+                    let Some(queue) = video_queue.as_ref() else {
+                        return Err(SessionError::Extractor(
+                            "video packet has no selected queue".into(),
+                        ));
+                    };
+                    (TrackKind::Video, queue)
                 } else if audio_info.as_ref().is_some_and(|a| a.index == track) {
-                    (TrackKind::Audio, audio_queue.as_ref().unwrap())
+                    let Some(queue) = audio_queue.as_ref() else {
+                        return Err(SessionError::Extractor(
+                            "audio packet has no selected queue".into(),
+                        ));
+                    };
+                    (TrackKind::Audio, queue)
                 } else {
                     return Err(SessionError::Extractor(
                         "extractor returned an unselected track".into(),
@@ -2296,13 +2344,18 @@ pub mod android {
             layout,
         })
     }
-    fn set_dataspace_native(pointer: *mut c_void, space: i32) -> Result<(), SessionError> {
-        if !unsafe { crate::output::android::tvbox_hdr_set_window(pointer, space) } {
-            return Err(SessionError::WindowDataspace);
+    fn set_dataspace_native(pointer: *mut c_void, space: i32) -> Result<i32, SessionError> {
+        if unsafe { crate::output::android::tvbox_hdr_set_window(pointer, space) } {
+            return Ok(space);
         }
-        Ok(())
+        // A vendor may reject an HDR dataspace even though MediaCodec can
+        // decode the stream. Keep playback alive and use the SDR producer
+        // setting that tvbox_hdr_set_window already attempted as its fallback.
+        // Dataspace negotiation is an output hint and must not turn a playable
+        // stream into a failed session.
+        Ok(crate::output::BT709)
     }
-    fn set_dataspace(window: &VideoWindow, space: i32) -> Result<(), SessionError> {
+    fn set_dataspace(window: &VideoWindow, space: i32) -> Result<i32, SessionError> {
         window.with_native(|pointer| set_dataspace_native(pointer, space))
     }
     // Poll while retaining an output lease on its decoder owner. Never flush
@@ -2423,7 +2476,10 @@ pub mod android {
         match attempt {
             Ok(decoder) => Ok(decoder),
             Err(_error) if !shared.should_stop() && selected.base_format.is_some() => {
-                selected.format = selected.base_format.take().unwrap();
+                let Some(base_format) = selected.base_format.take() else {
+                    return Err(SessionError::InvalidState);
+                };
+                selected.format = base_format;
                 selected.info.mime = "video/hevc".into();
                 selected.strip_dolby = true;
                 create_native(selected, window, shared)
@@ -2446,6 +2502,9 @@ pub mod android {
         }
         if shared.should_stop() {
             return Err(SessionError::InvalidState);
+        }
+        if kind == TrackKind::Video && window.is_none() {
+            return Err(SessionError::VideoWindowRevoked);
         }
         // Declared before decoder: every early-return/panic deletes the codec
         // before this guard can acknowledge/release its producer reference.
@@ -2503,7 +2562,10 @@ pub mod android {
                         queue.recycle(p.storage);
                     }
                     // No output lease survives the end of its match arm below.
-                    decoder.as_mut().unwrap().flush().map_err(err)?;
+                    let Some(decoder_ref) = decoder.as_mut() else {
+                        return Err(SessionError::InvalidState);
+                    };
+                    decoder_ref.flush().map_err(err)?;
                     reconfiguration = None;
                     discard_pts.clear();
                     audio.take(); // Close drops all pre-seek AAudio queued PCM.
@@ -2550,16 +2612,19 @@ pub mod android {
                         pending = queue.pop();
                     }
                     if pending.as_ref().is_some_and(|p| p.generation != generation) {
-                        queue.recycle(pending.take().unwrap().storage);
+                        if let Some(packet) = pending.take() {
+                            queue.recycle(packet.storage);
+                        }
                         continue;
                     }
                     if reconfiguration.is_none() {
                         reconfiguration = pending.as_mut().and_then(|packet| packet.config.take());
                     }
                     if reconfiguration.is_some() {
-                        if decoder
-                            .as_mut()
-                            .unwrap()
+                        let Some(decoder_ref) = decoder.as_mut() else {
+                            return Err(SessionError::InvalidState);
+                        };
+                        if decoder_ref
                             .queue_input(&[], c.target_us as u64, EOS, 0)
                             .map_err(err)?
                         {
@@ -2597,33 +2662,41 @@ pub mod android {
                             packet.prepared = true;
                         }
                         if packet.len == 0 {
-                            queue.recycle(pending.take().unwrap().storage);
-                        } else if decoder
-                            .as_mut()
-                            .unwrap()
-                            .queue_input(
-                                &packet.storage[..packet.len],
-                                packet.pts_us as u64,
-                                packet.flags,
-                                0,
-                            )
-                            .map_err(err)?
-                        {
-                            if packet.discard {
-                                if discard_pts.len() == 128 {
-                                    return Err(codec_error(
-                                        kind,
-                                        crate::codec::CodecError::InvalidOutput,
-                                    ));
-                                }
-                                discard_pts.push_back(packet.pts_us);
+                            if let Some(packet) = pending.take() {
+                                queue.recycle(packet.storage);
                             }
-                            queue.recycle(pending.take().unwrap().storage);
+                        } else {
+                            let Some(decoder_ref) = decoder.as_mut() else {
+                                return Err(SessionError::InvalidState);
+                            };
+                            if decoder_ref
+                                .queue_input(
+                                    &packet.storage[..packet.len],
+                                    packet.pts_us as u64,
+                                    packet.flags,
+                                    0,
+                                )
+                                .map_err(err)?
+                            {
+                                if packet.discard {
+                                    if discard_pts.len() == 128 {
+                                        return Err(codec_error(
+                                            kind,
+                                            crate::codec::CodecError::InvalidOutput,
+                                        ));
+                                    }
+                                    discard_pts.push_back(packet.pts_us);
+                                }
+                                if let Some(packet) = pending.take() {
+                                    queue.recycle(packet.storage);
+                                }
+                            }
                         }
                     } else if queue.at_eos(generation) {
-                        if decoder
-                            .as_mut()
-                            .unwrap()
+                        let Some(decoder_ref) = decoder.as_mut() else {
+                            return Err(SessionError::InvalidState);
+                        };
+                        if decoder_ref
                             .queue_input(&[], c.target_us as u64, EOS, 0)
                             .map_err(err)?
                         {
@@ -2633,12 +2706,10 @@ pub mod android {
                     }
                 }
                 let mut recreate = false;
-                match decoder
-                    .as_mut()
-                    .unwrap()
-                    .dequeue_output(2_000)
-                    .map_err(err)?
-                {
+                let Some(decoder_ref) = decoder.as_mut() else {
+                    return Err(SessionError::InvalidState);
+                };
+                match decoder_ref.dequeue_output(2_000).map_err(err)? {
                     OutputEvent::TryAgain => {
                         thread::sleep(POLL);
                     }
@@ -2718,7 +2789,9 @@ pub mod android {
                                     drop(live);
                                     continue;
                                 }
-                                let out = output_hdr.as_ref().unwrap();
+                                let Some(out) = output_hdr.as_ref() else {
+                                    return Err(SessionError::InvalidState);
+                                };
                                 let decision = HdrEvidence {
                                     playback_generation: generation,
                                     track: selected.info.index as u32,
@@ -2736,20 +2809,32 @@ pub mod android {
                                     decision.packed(),
                                     live.display_types,
                                 );
-                                window.as_ref().unwrap().with_native(|pointer| {
+                                let Some(window) = window.as_ref() else {
+                                    return Err(SessionError::VideoWindowRevoked);
+                                };
+                                window.with_native(|pointer| {
                                     if shared.should_stop() {
                                         return Err(SessionError::VideoWindowRevoked);
                                     }
                                     if last_hdr != Some((decision.packed(), space)) {
-                                        set_dataspace_native(pointer, space)?;
+                                        let applied_space = set_dataspace_native(pointer, space)?;
                                         shared.event(SessionEvent::Hdr {
                                             generation,
-                                            decision: Some(decision),
-                                            dataspace: space,
+                                            // Do not advertise HDR when the
+                                            // producer rejected the requested
+                                            // HDR dataspace and fell back to
+                                            // BT.709.
+                                            decision: (applied_space != crate::output::BT709
+                                                || space == crate::output::BT709)
+                                                .then_some(decision),
+                                            dataspace: applied_space,
                                         });
                                         last_hdr = Some((decision.packed(), space));
                                     }
-                                    lease.take().unwrap().release(true).map_err(err)?;
+                                    let Some(output) = lease.take() else {
+                                        return Err(SessionError::InvalidState);
+                                    };
+                                    output.release(true).map_err(err)?;
                                     shared.event(SessionEvent::VideoRendered {
                                         generation,
                                         pts_us: info.presentation_time_us,
@@ -2775,7 +2860,9 @@ pub mod android {
                                 );
                             }
                             if !discard_output && info.size > 0 && info.flags & CODEC_CONFIG == 0 {
-                                let spec = pcm.unwrap();
+                                let Some(spec) = pcm else {
+                                    return Err(SessionError::InvalidPcm);
+                                };
                                 let bytes = output.bytes().map_err(err)?;
                                 let frame_bytes = spec.channels as usize * spec.sample_bytes;
                                 if bytes.len() % frame_bytes != 0 {
@@ -2845,9 +2932,10 @@ pub mod android {
                                         if !live.clock.running {
                                             continue;
                                         }
+                                        let Some(audio) = audio.as_mut() else {
+                                            return Err(SessionError::InvalidState);
+                                        };
                                         let n = audio
-                                            .as_mut()
-                                            .unwrap()
                                             .write_i16(
                                                 &scaled_stereo[written * 2..scaled_count * 2],
                                                 0,
@@ -2900,7 +2988,10 @@ pub mod android {
                     last_hdr = None;
                     discard_pts.clear();
                     drop(decoder.take());
-                    selected = reconfiguration.take().unwrap();
+                    let Some(next) = reconfiguration.take() else {
+                        return Err(SessionError::InvalidState);
+                    };
+                    selected = next;
                     decoder = Some(create_native(&mut selected, window.as_ref(), shared)?);
                     native_dv = selected.info.mime == "video/dolby-vision";
                     input_hdr = if kind == TrackKind::Video {
@@ -2941,10 +3032,10 @@ pub mod android {
         if let Some(window) = &window {
             let live = lock(&shared.control);
             match set_dataspace(window, crate::output::BT709) {
-                Ok(()) => shared.event(SessionEvent::Hdr {
+                Ok(applied_space) => shared.event(SessionEvent::Hdr {
                     generation: live.generation,
                     decision: None,
-                    dataspace: crate::output::BT709,
+                    dataspace: applied_space,
                 }),
                 Err(SessionError::VideoWindowRevoked) => {}
                 Err(error) => {

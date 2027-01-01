@@ -25,6 +25,33 @@ const MAX_GLYPHS: usize = 512;
 const MAX_GLYPH_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const GLYPH_SIDE: u32 = 256;
 
+/// Android's NotoColorEmoji is a CBDT bitmap font. The Rust GPU text path
+/// intentionally rasterizes outline fonts, so color emoji cannot be uploaded
+/// through the same alpha atlas. Map common playlist emoji to monochrome
+/// outline symbols and use a bounded dot for the remaining emoji ranges. This
+/// keeps channel names readable and prevents tofu boxes or dropped labels.
+fn outline_fallback(character: char) -> char {
+    match character {
+        '❤' => '♥',
+        // Variation selectors and joiners carry presentation metadata. They
+        // have no standalone outline glyph, so keep them zero-information
+        // instead of turning an unrelated preceding emoji into a heart.
+        '\u{FE0F}' | '\u{200D}' => ' ',
+        '⭐' | '🌟' => '★',
+        '🌺' | '🌸' | '🌹' | '🌻' => '✿',
+        '🔥' | '💥' => '▲',
+        '🎬' | '📺' => '▣',
+        '🍡' | '🍎' | '🍓' | '🍉' | '🍇' | '🍊' => '●',
+        '😀' | '😃' | '😄' | '😁' | '😂' | '🤣' | '😍' | '😘' => '●',
+        c if (0x1F000..=0x1FAFF).contains(&(c as u32))
+            || (0x2600..=0x27BF).contains(&(c as u32)) =>
+        {
+            '●'
+        }
+        c => c,
+    }
+}
+
 #[link(name = "android")]
 extern "C" {
     fn AFontMatcher_create() -> *mut c_void;
@@ -333,6 +360,7 @@ impl FontCache {
         if !(8..=96).contains(&pixels) {
             return Err(UiError::Font("font size outside bounded range"));
         }
+        let character = outline_fallback(character);
         let name = name.unwrap_or("sans-serif").trim();
         let family = if let Some(index) = self
             .families

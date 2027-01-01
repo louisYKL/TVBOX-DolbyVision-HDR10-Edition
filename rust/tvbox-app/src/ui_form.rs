@@ -217,7 +217,11 @@ impl FormState {
                         InputKind::WebDavBase => ("地址", "IP、域名或完整 WebDAV 地址"),
                         InputKind::WebDavUser => ("用户名", "WebDAV 用户名"),
                         InputKind::WebDavPassword => ("密码", "WebDAV 密码"),
-                        _ => unreachable!(),
+                        // FormState is normally built only from the kinds returned by
+                        // FormKind::fields.  Keep rendering total when a persisted or
+                        // future action carries another InputKind so a malformed
+                        // state cannot terminate the activity.
+                        _ => ("输入", "请输入内容"),
                     };
                     let masked = field.kind == InputKind::WebDavPassword;
                     FormField {

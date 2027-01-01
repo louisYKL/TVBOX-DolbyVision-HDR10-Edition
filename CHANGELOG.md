@@ -1,3 +1,12 @@
+# Changelog
+
+## 0.3.24
+
+- 订阅成功后直接进入与原版一致的首页来源栏，保留顶部分类、七个快捷入口、推荐海报、历史推荐和来源切换。
+- 补齐首页分类筛选、搜索入口和搜索源全选/逐源切换语义，修复旧空搜索源配置和空点播 ID 的搜索回退。
+- 首页历史推荐支持原版长按进入删除模式，删除后自动刷新首页，返回键先退出删除模式。
+- 构建检查固定串行 UI 回归测试，避免共享动画时钟造成发布门禁竞态。双 ABI APK 通过 0 DEX、ELF 16 KiB 对齐、签名和清单校验。
+
 ## 0.3.23
 
 - Delayed Android HDR capability probing until a real window exists to avoid startup crashes on launchers with no Display during NativeActivity creation.
@@ -20,7 +29,6 @@
 - 旧 Hawk2 偏好迁移现在通过 Android Keystore 按原版 AES-GCM envelope、AAD 和序列化格式解密后导入 Rust 设置。
 - 主机 workspace 回归与 ARM32/ARM64 Rust 条件编译检查通过。未启动模拟器或真机。
 - magnet、thunder、torrent 和 ed2k 已使用 Rust 下载路径。ed2k 支持 direct source、经典 server `GETSOURCES`、`OP_REQUESTSOURCES2` source exchange、压缩帧解码、分块传输与 MD4/hash 校验。Kad DHT、加密握手、AICH、UDP reask 和复杂多源恢复仍保留显式兼容边界。
-# Changelog
 ## 0.3.19
 
 - 恢复旧版 JS 兼容资源 `cat.js`、`cheerio`、`crypto-js`、`gbk`、`net`、`similarity`、`utils` 和模板模块，QuickJS 通过 Rust 宿主按来源预算加载这些模块。

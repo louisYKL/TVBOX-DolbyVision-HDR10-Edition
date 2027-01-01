@@ -290,9 +290,10 @@ impl BufferInfo {
 pub mod android {
     use super::{BufferInfo, CodecError, CodecState};
     use std::cell::Cell;
-    use std::ffi::{c_char, c_void, CStr, CString};
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
     use std::marker::PhantomData;
     use std::ptr::NonNull;
+    use std::sync::OnceLock;
 
     #[link(name = "mediandk")]
     extern "C" {
@@ -331,7 +332,6 @@ pub mod android {
         fn AMediaCodec_start(codec: *mut c_void) -> i32;
         fn AMediaCodec_stop(codec: *mut c_void) -> i32;
         fn AMediaCodec_flush(codec: *mut c_void) -> i32;
-        fn AMediaCodec_setVideoScalingMode(codec: *mut c_void, mode: u32) -> i32;
         fn AMediaCodec_dequeueInputBuffer(codec: *mut c_void, timeout_us: i64) -> isize;
         fn AMediaCodec_getInputBuffer(
             codec: *mut c_void,
@@ -360,6 +360,11 @@ pub mod android {
         fn AMediaCodec_getOutputFormat(codec: *mut c_void) -> *mut c_void;
         fn AMediaCodec_releaseOutputBuffer(codec: *mut c_void, index: usize, render: bool) -> i32;
     }
+    #[link(name = "dl")]
+    extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
     #[link(name = "nativewindow")]
     extern "C" {
         fn ANativeWindow_acquire(window: *mut c_void);
@@ -375,6 +380,32 @@ pub mod android {
     }
     fn cstring(value: &str) -> Result<CString, CodecError> {
         CString::new(value).map_err(|_| CodecError::InvalidArgument)
+    }
+
+    type SetVideoScalingMode = unsafe extern "C" fn(*mut c_void, u32) -> i32;
+
+    /// `AMediaCodec_setVideoScalingMode` is absent from some vendor
+    /// `libmediandk.so` builds even when the rest of the MediaCodec API is
+    /// present. Resolve it at runtime so the loader can still start the app
+    /// and the decoder can keep its platform default scaling policy.
+    fn set_video_scaling_mode_symbol() -> Option<SetVideoScalingMode> {
+        static SYMBOL: OnceLock<Option<SetVideoScalingMode>> = OnceLock::new();
+        *SYMBOL.get_or_init(|| unsafe {
+            const RTLD_NOW: c_int = 2;
+            let library = dlopen(b"libmediandk.so\0".as_ptr().cast(), RTLD_NOW);
+            if library.is_null() {
+                return None;
+            }
+            let symbol = dlsym(
+                library,
+                b"AMediaCodec_setVideoScalingMode\0".as_ptr().cast(),
+            );
+            // Keep the library handle open for the lifetime of the process so
+            // a resolved function pointer can never outlive its DSO.
+            NonNull::new(symbol).map(|symbol| {
+                std::mem::transmute::<*mut c_void, SetVideoScalingMode>(symbol.as_ptr())
+            })
+        })
     }
 
     pub struct NativeFormat {
@@ -569,7 +600,12 @@ pub mod android {
             if self.state != CodecState::Configured || !(1..=2).contains(&mode) {
                 return Err(CodecError::InvalidState);
             }
-            status(unsafe { AMediaCodec_setVideoScalingMode(self.handle.as_ptr(), mode) })
+            match set_video_scaling_mode_symbol() {
+                Some(set_scaling_mode) => {
+                    status(unsafe { set_scaling_mode(self.handle.as_ptr(), mode) })
+                }
+                None => Ok(()),
+            }
         }
         pub fn flush(&mut self) -> Result<(), CodecError> {
             if self.state != CodecState::Started {

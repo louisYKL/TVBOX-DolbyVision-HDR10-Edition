@@ -658,7 +658,8 @@ fn normalize_module(base: &str, name: &str) -> Result<String, QuickJsError> {
             .map(|u| u.to_string())
             .map_err(|e| QuickJsError::InvalidInput(e.to_string()));
     }
-    let root = Url::parse("tvbox://modules/").expect("constant module URL");
+    let root = Url::parse("tvbox://modules/")
+        .map_err(|error| QuickJsError::InvalidInput(error.to_string()))?;
     let resolved = root
         .join(base)
         .and_then(|u| u.join(name))
@@ -764,7 +765,11 @@ fn step_timer(
         if *jobs >= MAX_QUICKJS_JOBS {
             return Err(QuickJsError::JobLimit);
         }
-        let timer = queue.entries.remove(&id).expect("selected timer exists");
+        let Some(timer) = queue.entries.remove(&id) else {
+            // The queue is owner-thread confined, but keep a malformed or
+            // reentrant timer state recoverable instead of panicking.
+            return Err(QuickJsError::InvalidInput("timer entry disappeared".into()));
+        };
         // Leave the interval registered during its callback so clearInterval(id)
         // works, including self-cancellation. No queue borrow survives JS calls.
         if let Some(interval) = timer.interval {
@@ -1533,7 +1538,9 @@ impl QuickJsForeground {
         if self.runtime.is_none() {
             self.runtime = Some(WorkerRuntime::new()?);
         }
-        let owner = self.runtime.as_mut().unwrap();
+        let Some(owner) = self.runtime.as_mut() else {
+            return Err(QuickJsError::Worker("QuickJS runtime unavailable".into()));
+        };
         *owner.control.borrow_mut() = Some(budget.clone());
         let result = catch_unwind(AssertUnwindSafe(|| call(owner)))
             .unwrap_or_else(|_| Err(QuickJsError::Worker("foreground callback panicked".into())));
@@ -1747,11 +1754,10 @@ impl QuickJsPool {
             for route in state.routes.values() {
                 counts[route.worker] += 1;
             }
-            let (worker, count) = counts
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, count)| *count)
-                .unwrap();
+            let Some((worker, count)) = counts.iter().enumerate().min_by_key(|(_, count)| *count)
+            else {
+                return Err(QuickJsError::NoWorkers);
+            };
             if *count >= MAX_QUICKJS_CONTEXTS_PER_WORKER {
                 return Err(QuickJsError::Busy);
             }
@@ -1765,7 +1771,10 @@ impl QuickJsPool {
             worker
         };
         if matches!(command, Command::Unload) {
-            state.routes.get_mut(&source_id).unwrap().closing = true;
+            let Some(route) = state.routes.get_mut(&source_id) else {
+                return Err(QuickJsError::NotLoaded(source_id));
+            };
+            route.closing = true;
         }
         let (completion, receiver) = mpsc::sync_channel(1);
         let budget = QuickJsHostContext {
@@ -1840,7 +1849,9 @@ fn worker_loop(worker: usize, shared: Arc<Shared>, host: Arc<dyn QuickJsHost>) {
                 }
                 runtime = Some(WorkerRuntime::new()?);
             }
-            let owner = runtime.as_mut().unwrap();
+            let Some(owner) = runtime.as_mut() else {
+                return Err(QuickJsError::Worker("QuickJS runtime unavailable".into()));
+            };
             *owner.control.borrow_mut() = Some(job.budget.clone());
             let result = match job.command {
                 Command::Load(source) => owner.load(&job.source_id, source, Arc::clone(&host)),

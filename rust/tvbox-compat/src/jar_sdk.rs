@@ -86,7 +86,7 @@ fn shorty(p: &Proto) -> String {
             if t.starts_with('L') || t.starts_with('[') {
                 'L'
             } else {
-                t.chars().next().unwrap()
+                t.chars().next().unwrap_or('V')
             }
         })
         .collect()
@@ -105,6 +105,7 @@ pub(crate) fn generate() -> Vec<u8> {
         method(BASE, "<clinit>", "V", &[], 0x10008, Clinit),
         method(BASE, "init", "V", &[CONTEXT], 1, Init),
         method(BASE, "init", "V", &[CONTEXT, STRING], 1, InitExt),
+        method(BASE, "action", STRING, &[STRING], 1, EmptyString),
         method(BASE, "homeContent", STRING, &["Z"], 1, EmptyString),
         method(BASE, "homeVideoContent", STRING, &[], 1, EmptyString),
         method(
@@ -128,6 +129,14 @@ pub(crate) fn generate() -> Vec<u8> {
             "searchContent",
             STRING,
             &[STRING, "Z"],
+            1,
+            EmptyString,
+        ),
+        method(
+            BASE,
+            "searchContent",
+            STRING,
+            &[STRING, "Z", STRING],
             1,
             EmptyString,
         ),
@@ -175,10 +184,10 @@ pub(crate) fn generate() -> Vec<u8> {
         strings.insert((*t).to_owned());
     }
     let strings: Vec<_> = strings.into_iter().collect();
-    let si = |s: &str| strings.binary_search_by(|x| x.as_str().cmp(s)).unwrap();
+    let si = |s: &str| strings.binary_search_by(|x| x.as_str().cmp(s)).unwrap_or(0);
     let mut types: Vec<_> = types.into_iter().collect();
     types.sort_by_key(|s| si(s));
-    let ti = |s: &str| types.iter().position(|x| *x == s).unwrap();
+    let ti = |s: &str| types.iter().position(|x| *x == s).unwrap_or(0);
     let mut protos: Vec<_> = protos.into_iter().collect();
     protos.sort_by_key(|p| {
         (
@@ -186,13 +195,13 @@ pub(crate) fn generate() -> Vec<u8> {
             p.args.iter().map(|s| ti(s)).collect::<Vec<_>>(),
         )
     });
-    let pi = |p: &Proto| protos.iter().position(|x| x == p).unwrap();
+    let pi = |p: &Proto| protos.iter().position(|x| x == p).unwrap_or(0);
     methods.sort_by_key(|m| (ti(m.class), si(m.name), pi(&m.proto)));
     let mi = |class: &str, name: &str, args: &[&str]| {
         methods
             .iter()
             .position(|m| m.class == class && m.name == name && m.proto.args == args)
-            .unwrap()
+            .unwrap_or(0)
     };
     let mut b = vec![0u8; 0x70];
     b[..8].copy_from_slice(b"dex\n035\0");
@@ -261,6 +270,9 @@ pub(crate) fn generate() -> Vec<u8> {
         let ins = m.proto.args.len() + usize::from(m.flags & 8 == 0);
         let (registers, outs, units) = match m.body {
             Constructor => (
+                // A non-static constructor has one input register.  The
+                // register count must include the implicit `this` parameter,
+                // which is addressed as v0 when registers == ins == 1.
                 1,
                 1,
                 vec![0x1070, mi(OBJECT, "<init>", &[]) as u16, 0, 0x000e],
@@ -289,7 +301,10 @@ pub(crate) fn generate() -> Vec<u8> {
             EmptyString => (ins.max(1), 0, vec![0x001a, si("") as u16, 0x0011]),
             False => (ins.max(1), 0, vec![0x0012, 0x0010]),
             Null => (ins.max(1), 0, vec![0x0012, 0x0011]),
-            External => unreachable!(),
+            // External methods have no generated code item. This arm is kept
+            // total in case the filtering above changes in a future ABI
+            // extension.
+            External => (ins.max(1), 0, vec![0x000e]),
         };
         u16out(&mut b, registers);
         u16out(&mut b, ins);
@@ -408,6 +423,10 @@ mod tests {
         assert_eq!(&b[12..32], Sha1::digest(&b[32..]).as_slice());
         assert!(read(52) % 4 == 0 && read(52) < b.len());
         assert!(b.windows(BASE.len()).any(|w| w == BASE.as_bytes()));
+        assert!(b.windows(b"action".len()).any(|w| w == b"action"));
+        assert!(b
+            .windows(b"searchContent".len())
+            .any(|w| w == b"searchContent"));
         assert!(!b.windows(24).any(|w| w == b"com/github/tvbox/osc/base"));
         let digest = md5::Md5::digest(&b);
         assert_eq!(digest.len(), 16);

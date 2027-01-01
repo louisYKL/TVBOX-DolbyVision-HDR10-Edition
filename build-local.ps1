@@ -4,7 +4,11 @@ param(
     [switch]$SkipTests
 )
 
-$ErrorActionPreference = 'Stop'
+# Native Rust, Clang and Java tools use stderr for warnings and progress. The
+# build checks each process' exit code explicitly, so stderr must not abort the
+# PowerShell pipeline before those checks run.
+$ErrorActionPreference = 'Continue'
+$PSNativeCommandUseErrorActionPreference = $false
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path $repoRoot 'scripts\local-build-environment.ps1')
 $context = New-TvboxBuildEnvironment 'build'
@@ -17,6 +21,29 @@ function Assert-Exit([string]$Step) {
     }
 }
 
+function Invoke-Tool([string]$File, [string[]]$Arguments, [string]$LogPath) {
+    $stdout = "$LogPath.stdout"
+    $stderr = "$LogPath.stderr"
+    Remove-Item -LiteralPath $stdout, $stderr -Force -ErrorAction SilentlyContinue
+    $commandLine = ($Arguments | ForEach-Object {
+        $value = [string]$_
+        if ($value -match '[\s"]') {
+            '"' + $value.Replace('"', '\"') + '"'
+        } else {
+            $value
+        }
+    }) -join ' '
+    $process = Start-Process -FilePath $File -ArgumentList $commandLine -Wait -PassThru -NoNewWindow `
+        -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    if (Test-Path -LiteralPath $stdout) {
+        Get-Content -LiteralPath $stdout | Tee-Object -FilePath $LogPath -Append
+    }
+    if (Test-Path -LiteralPath $stderr) {
+        Get-Content -LiteralPath $stderr | Tee-Object -FilePath $LogPath -Append
+    }
+    $global:LASTEXITCODE = $process.ExitCode
+}
+
 try {
     $rustBin = Join-Path $tvboxToolsRoot 'rustup\toolchains\stable-x86_64-pc-windows-gnu\bin'
     $cargo = Join-Path $rustBin 'cargo.exe'
@@ -27,6 +54,7 @@ try {
     $ffmpegRoot = Join-Path $tvboxDataRoot 'ffmpeg-sdk'
     $pythonRoot = Join-Path $tvboxDataRoot 'python-sdk'
     $pythonStdlibZip = Join-Path $pythonRoot 'home\python311.zip'
+    $legacyBridgeJar = Join-Path $tvboxCacheRoot 'legacy-bridge.jar'
     $javaExe = Join-Path $env:JAVA_HOME 'bin\java.exe'
     $keytoolExe = Join-Path $env:JAVA_HOME 'bin\keytool.exe'
     $manifestPath = Join-Path $repoRoot 'rust\Cargo.toml'
@@ -46,6 +74,7 @@ try {
             $keytoolExe,
             (Join-Path $libclangDir 'libclang.dll'),
             $pythonStdlibZip,
+            $legacyBridgeJar,
             $env:TVBOX_KEYSTORE,
             $manifestPath,
             $androidManifest)) {
@@ -54,8 +83,11 @@ try {
         }
     }
 
+    $nativeErrorPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     $certificate = & $keytoolExe -list -v `
         -keystore $env:TVBOX_KEYSTORE -storepass android -alias androiddebugkey 2>&1
+    $ErrorActionPreference = $nativeErrorPreference
     if ($LASTEXITCODE -ne 0 -or ($certificate -join "`n") -notmatch
             '7C:05:DE:51:7B:C5:1E:22:F7:82:B2:36:97:04:C7:4D:45:9A:A1:5D:4E:00:74:F1:F2:C3:49:1C:C7:6D:6B:BC') {
         throw 'The signing certificate does not match the historical TVBox certificate.'
@@ -66,29 +98,30 @@ try {
     Write-Host "Final artifacts $artifactRoot"
 
     $logPath = Join-Path $artifactRoot 'build.log'
-    "TVBox 0.3.23 pure-Rust build $($context.RunId)" | Set-Content -LiteralPath $logPath -Encoding UTF8
+    "TVBox 0.3.24 pure-Rust build $($context.RunId)" | Set-Content -LiteralPath $logPath -Encoding UTF8
 
-    & $cargo fmt --all --manifest-path $manifestPath -- --check 2>&1 |
-        Tee-Object -FilePath $logPath -Append
+    Invoke-Tool $cargo @('fmt', '--all', '--manifest-path', $manifestPath, '--', '--check') $logPath
     Assert-Exit 'cargo fmt --check'
 
     if (-not $SkipTests) {
-        & $cargo test --offline --locked --workspace --manifest-path $manifestPath 2>&1 |
-            Tee-Object -FilePath (Join-Path $artifactRoot 'rust-tests.log')
+        # The UI regression suite uses monotonic animation clocks and shared
+        # process level renderer state. Run it serially so the release gate is
+        # deterministic and does not report cross-test timing races.
+        Invoke-Tool $cargo @('test', '--offline', '--locked', '--workspace', '--manifest-path', $manifestPath, '--', '--test-threads=1') `
+            (Join-Path $artifactRoot 'rust-tests.log')
         Assert-Exit 'cargo test --workspace'
     }
 
     $compiledRes = Join-Path $context.RunRoot 'res.zip'
     $baseApk = Join-Path $context.RunRoot 'base.apk'
-    & (Join-Path $buildTools 'aapt2.exe') compile --dir $androidResDir -o $compiledRes 2>&1 |
-        Tee-Object -FilePath $logPath -Append
+    Invoke-Tool (Join-Path $buildTools 'aapt2.exe') @('compile', '--dir', $androidResDir, '-o', $compiledRes) $logPath
     Assert-Exit 'aapt2 compile'
 
-    & (Join-Path $buildTools 'aapt2.exe') link -o $baseApk `
-        --manifest $androidManifest -I $androidJar $compiledRes 2>&1 |
-        Tee-Object -FilePath $logPath -Append
+    Invoke-Tool (Join-Path $buildTools 'aapt2.exe') `
+        @('link', '-o', $baseApk, '--manifest', $androidManifest, '-I', $androidJar, $compiledRes) $logPath
     Assert-Exit 'aapt2 link'
 
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $ndkPosix = $ndk.Replace('\', '/')
     $clangExe = "$ndkPosix/bin/clang.exe"
@@ -145,9 +178,9 @@ try {
                 [Environment]::SetEnvironmentVariable($k, $abiEnv[$k], 'Process')
             }
             Write-Host "Building pure-Rust libtvbox_app.so for $abi ($($spec.Target))..."
-            & $cargo rustc --offline --locked --release --lib -p tvbox-app --crate-type cdylib `
-                --target $spec.Target --manifest-path $manifestPath 2>&1 |
-                Tee-Object -FilePath $logPath -Append
+            Invoke-Tool $cargo `
+                @('rustc', '--offline', '--locked', '--release', '--lib', '-p', 'tvbox-app',
+                    '--crate-type', 'cdylib', '--target', $spec.Target, '--manifest-path', $manifestPath) $logPath
             Assert-Exit "cargo rustc ($abi)"
         } finally {
             foreach ($k in $savedAbiEnv.Keys) {
@@ -166,7 +199,7 @@ try {
 
         $unsignedApk = Join-Path $context.RunRoot "$abi-unsigned.apk"
         $alignedApk = Join-Path $context.RunRoot "$abi-aligned.apk"
-    $finalApk = Join-Path $artifactRoot "TVBox_v0.3.23_$($spec.Variant).apk"
+        $finalApk = Join-Path $artifactRoot "TVBox_v0.3.24_$($spec.Variant).apk"
         Copy-Item -LiteralPath $baseApk -Destination $unsignedApk -Force
 
         $zip = [IO.Compression.ZipFile]::Open($unsignedApk, [IO.Compression.ZipArchiveMode]::Update)
@@ -184,19 +217,22 @@ try {
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $zip, $pythonStdlibZip, 'assets/python-sdk/python311.zip',
                 [IO.Compression.CompressionLevel]::NoCompression) | Out-Null
+
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zip, $legacyBridgeJar, 'assets/legacy-bridge.jar',
+                [IO.Compression.CompressionLevel]::Optimal) | Out-Null
         } finally {
             $zip.Dispose()
         }
 
-        & (Join-Path $buildTools 'zipalign.exe') -f -p 4 $unsignedApk $alignedApk 2>&1 |
-            Tee-Object -FilePath $logPath -Append
+        Invoke-Tool (Join-Path $buildTools 'zipalign.exe') @('-f', '-p', '4', $unsignedApk, $alignedApk) $logPath
         Assert-Exit "zipalign ($abi)"
 
-        & $javaExe -jar (Join-Path $buildTools 'lib\apksigner.jar') sign `
-            --ks $env:TVBOX_KEYSTORE --ks-key-alias androiddebugkey `
-            --ks-pass pass:android --key-pass pass:android `
-            --out $finalApk $alignedApk 2>&1 |
-            Tee-Object -FilePath $logPath -Append
+        Invoke-Tool $javaExe `
+            @('-jar', (Join-Path $buildTools 'lib\apksigner.jar'), 'sign',
+                '--ks', $env:TVBOX_KEYSTORE, '--ks-key-alias', 'androiddebugkey',
+                '--ks-pass', 'pass:android', '--key-pass', 'pass:android',
+                '--out', $finalApk, $alignedApk) $logPath
         Assert-Exit "apksigner ($abi)"
         Write-Host "Packaged $finalApk"
     }

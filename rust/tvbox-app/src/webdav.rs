@@ -331,7 +331,9 @@ impl WebDavClient {
                     let name = end.local_name();
                     let name = name.as_ref();
                     if capture.is_some_and(|field| field.as_bytes() == name) {
-                        let field = capture.take().unwrap();
+                        let Some(field) = capture.take() else {
+                            return Err(DavError::InvalidXml);
+                        };
                         let item = item.as_mut().ok_or(DavError::InvalidXml)?;
                         if field == "href" {
                             item.href = std::mem::take(&mut captured);

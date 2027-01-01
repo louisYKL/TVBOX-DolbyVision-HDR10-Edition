@@ -145,7 +145,10 @@ fn multipart(data: &Map<String, Value>) -> Result<(Vec<u8>, String), QuickJsHost
     let mut boundary = "tvbox-rust-".to_string();
     for byte in nonce {
         use std::fmt::Write;
-        write!(boundary, "{byte:02x}").unwrap();
+        // Writing into a `String` is infallible. Keep the result explicit so a
+        // future formatter change cannot turn malformed input into a process
+        // abort through `unwrap`.
+        let _ = write!(boundary, "{byte:02x}");
     }
     let mut body = Vec::new();
     for (name, value) in data {

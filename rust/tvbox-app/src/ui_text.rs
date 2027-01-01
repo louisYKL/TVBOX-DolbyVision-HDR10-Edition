@@ -56,7 +56,9 @@ pub(crate) fn single_line<'a, E>(
         let ellipsis = measure('…')?;
         let width = ellipsis.advance.max(0.0);
         while end > 0 && (line.width + width > available || count >= limit) {
-            let character = text[..end].chars().next_back().unwrap();
+            let Some(character) = text[..end].chars().next_back() else {
+                break;
+            };
             if character != '\r' {
                 line.width = (line.width - measure(character)?.advance.max(0.0)).max(0.0);
             }

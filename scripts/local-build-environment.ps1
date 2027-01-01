@@ -53,6 +53,11 @@ function New-TvboxBuildEnvironment([ValidateSet('build', 'setup')][string]$Kind)
         ANDROID_HOME = Join-Path $tvboxToolsRoot 'android-sdk'
         ANDROID_SDK_ROOT = Join-Path $tvboxToolsRoot 'android-sdk'
         ANDROID_USER_HOME = Join-Path $runRoot 'android-user-home'
+        # Keep AVD metadata, emulator snapshots, crash data and netsim state
+        # beside the existing E-drive cache when this environment is reused by
+        # a local emulator smoke run.
+        ANDROID_EMULATOR_HOME = Join-Path $tvboxCacheRoot 'emulator'
+        ANDROID_AVD_HOME = Join-Path $tvboxCacheRoot 'emulator\avd'
         ANDROID_SDK_HOME = $null
         HOME = $userHome
         USERPROFILE = $userHome
@@ -77,7 +82,8 @@ function New-TvboxBuildEnvironment([ValidateSet('build', 'setup')][string]$Kind)
     $previousEnvironment = @{}
     try {
         New-Item -ItemType Directory -Force $runRoot, $tempRoot, $userHome, $cargoTargetDir,
-            $environment.ANDROID_USER_HOME, $environment.APPDATA, $environment.LOCALAPPDATA,
+            $environment.ANDROID_USER_HOME, $environment.ANDROID_EMULATOR_HOME,
+            $environment.ANDROID_AVD_HOME, $environment.APPDATA, $environment.LOCALAPPDATA,
             $environment.XDG_CACHE_HOME, $environment.XDG_CONFIG_HOME, $environment.XDG_DATA_HOME | Out-Null
         foreach ($name in $environment.Keys) {
             $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')

@@ -56,6 +56,7 @@ pub mod android {
         InvalidRange,
         SampleTooLarge { required: usize, available: usize },
         InvalidSample,
+        MissingDataSource,
         Media(i32),
     }
     impl From<CodecError> for ExtractorError {
@@ -99,10 +100,14 @@ pub mod android {
                 _http: None,
                 _not_sync: PhantomData,
             };
+            let file = extractor
+                ._file
+                .as_ref()
+                .ok_or(ExtractorError::MissingDataSource)?;
             status(unsafe {
                 AMediaExtractor_setDataSourceFd(
                     extractor.handle.as_ptr(),
-                    extractor._file.as_ref().unwrap().as_raw_fd(),
+                    file.as_raw_fd(),
                     offset,
                     length,
                 )
@@ -120,11 +125,12 @@ pub mod android {
                 _http: Some(source),
                 _not_sync: PhantomData,
             };
+            let source = extractor
+                ._http
+                .as_ref()
+                .ok_or(ExtractorError::MissingDataSource)?;
             status(unsafe {
-                AMediaExtractor_setDataSourceCustom(
-                    extractor.handle.as_ptr(),
-                    extractor._http.as_ref().unwrap().as_ptr(),
-                )
+                AMediaExtractor_setDataSourceCustom(extractor.handle.as_ptr(), source.as_ptr())
             })?;
             Ok(extractor)
         }

@@ -199,6 +199,10 @@ pub enum Action {
         key: String,
         value: Value,
     },
+    /// Select one of the grouped settings rails. The selected category stays
+    /// in the UI controller, while the runtime remains the single owner of
+    /// persisted setting values.
+    SettingCategory(usize),
 }
 impl std::fmt::Debug for Action {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -294,6 +298,7 @@ impl Action {
             Self::Setting { key, value } => {
                 key.capacity().saturating_add(crate::footprint::json(value))
             }
+            Self::SettingCategory(_) => 0,
             Self::LiveSetting { key, value } => {
                 key.capacity().saturating_add(crate::footprint::json(value))
             }
@@ -305,6 +310,13 @@ impl Action {
                 .saturating_add(
                     channel
                         .urls
+                        .iter()
+                        .map(String::capacity)
+                        .fold(0usize, usize::saturating_add),
+                )
+                .saturating_add(
+                    channel
+                        .source_names
                         .iter()
                         .map(String::capacity)
                         .fold(0usize, usize::saturating_add),
@@ -346,6 +358,12 @@ pub struct HomeData {
     pub wallpaper: Option<String>,
     pub categories: Vec<Item>,
     pub recommendations: Vec<Item>,
+    /// HOME_REC_STYLE in the legacy UserFragment. `false` keeps the
+    /// recommendation rail horizontal, `true` uses the five column grid.
+    pub recommendation_grid: bool,
+    /// HOME_REC=2 in the legacy UserFragment. In this mode the recommendation
+    /// rail contains playback history and long press toggles delete mode.
+    pub recommendation_history: bool,
 }
 impl HomeData {
     pub(crate) fn retained_bytes(&self) -> usize {
@@ -528,6 +546,11 @@ struct View {
     address_history: Option<AddressHistoryState>,
     webdav: Option<DavState>,
     form: Option<FormState>,
+    /// Full settings list retained while a category is selected. Keeping one
+    /// bounded Arc lets category changes avoid refetching or duplicating the
+    /// setting payload.
+    settings_all: Option<Arc<[Item]>>,
+    settings_category: usize,
 }
 impl View {
     fn new(page: Page, title: impl Into<String>, items: Vec<Item>) -> Self {
@@ -535,11 +558,12 @@ impl View {
             Page::Home => (
                 5,
                 SceneKind::Home {
-                    tabs: vec!["我的".into()],
+                    tabs: vec!["主页".into()],
                     active_tab: 0,
                     source_name: "影视仓".into(),
                     clock_text: String::new(),
                     quick_count: 7,
+                    recommendation_grid: false,
                 },
             ),
             Page::Detail => (6, SceneKind::Detail(Box::default())),
@@ -554,7 +578,10 @@ impl View {
             Page::Settings => (
                 2,
                 SceneKind::Settings {
-                    categories: Vec::new(),
+                    categories: SETTINGS_CATEGORIES
+                        .iter()
+                        .map(|value| (*value).into())
+                        .collect(),
                     active_category: 0,
                     server_url: String::new(),
                 },
@@ -580,6 +607,8 @@ impl View {
             address_history: None,
             webdav: None,
             form: None,
+            settings_all: None,
+            settings_category: 0,
         }
     }
     fn retained_bytes(&self) -> usize {
@@ -605,6 +634,12 @@ impl View {
                     .map(Item::retained_bytes)
                     .fold(0usize, usize::saturating_add)
             }))
+            .saturating_add(self.settings_all.as_ref().map_or(0, |items| {
+                items
+                    .iter()
+                    .map(Item::retained_bytes)
+                    .fold(0usize, usize::saturating_add)
+            }))
     }
 }
 pub struct UiController {
@@ -617,6 +652,7 @@ pub struct UiController {
     wallpaper_url: Option<String>,
     live_osd_until: Option<std::time::Instant>,
     library_delete_mode: bool,
+    home_history_delete_mode: bool,
 }
 impl Default for UiController {
     fn default() -> Self {
@@ -627,7 +663,7 @@ impl UiController {
     pub fn new() -> Self {
         let mut current = View::new(Page::Home, "影视仓", Vec::new());
         current.items = home_items(None, 0, &[]).into();
-        current.focus = 2; // first quick action, after header + 我的 tab
+        current.focus = 2; // first quick action, after header + 主页 tab
         Self {
             current,
             back: Vec::new(),
@@ -638,6 +674,7 @@ impl UiController {
             wallpaper_url: None,
             live_osd_until: None,
             library_delete_mode: false,
+            home_history_delete_mode: false,
         }
     }
     pub fn generation(&self) -> u64 {
@@ -656,6 +693,17 @@ impl UiController {
         &self.current.page
     }
     pub fn toggle_library_delete(&mut self, favorites: bool) -> bool {
+        if !favorites
+            && self.current.page == Page::Home
+            && self
+                .current
+                .home
+                .as_ref()
+                .is_some_and(|home| home.recommendation_history)
+        {
+            self.home_history_delete_mode = !self.home_history_delete_mode;
+            return true;
+        }
         let page_matches = (favorites && self.current.page == Page::Favorites)
             || (!favorites && self.current.page == Page::History);
         if !page_matches {
@@ -687,6 +735,22 @@ impl UiController {
         self.current.items = items.into();
     }
     fn library_action(&self, action: Action) -> Action {
+        if self.current.page == Page::Home
+            && self.home_history_delete_mode
+            && self
+                .current
+                .home
+                .as_ref()
+                .is_some_and(|home| home.recommendation_history)
+        {
+            if let Action::Detail { source, id } = action {
+                return Action::RemoveLibrary {
+                    favorites: false,
+                    source,
+                    id,
+                };
+            }
+        }
         if !self.library_delete_mode {
             return action;
         }
@@ -732,10 +796,7 @@ impl UiController {
     }
     fn advance(&mut self) {
         self.clear_press();
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .expect("UI generation exhausted");
+        self.generation = self.generation.saturating_add(1);
         self.busy = false;
     }
     pub fn open(&mut self, page: Page, title: impl Into<String>, items: Vec<Item>) -> u64 {
@@ -806,7 +867,9 @@ impl UiController {
             self.rebuild_address_history();
         }
         if was_busy && self.current.webdav.is_some() {
-            self.current.webdav.as_mut().unwrap().reject();
+            if let Some(webdav) = self.current.webdav.as_mut() {
+                webdav.reject();
+            }
             self.rebuild_webdav();
         }
         true
@@ -889,10 +952,47 @@ impl UiController {
             for entry in &mut items {
                 entry.card.style = CardStyle::SettingTile;
             }
+            let all: Arc<[Item]> = items.into();
+            self.current.settings_all = Some(all.clone());
+            self.current.settings_category = 0;
+            if let SceneKind::Settings {
+                active_category, ..
+            } = &mut self.current.kind
+            {
+                *active_category = 0;
+            }
+            self.current.items = filter_settings_category(&all, 0).into();
+            self.current.title = title;
+            self.current.page = page;
+            return self.replace(generation, self.current.items.to_vec(), message);
         }
         self.current.title = title;
         self.current.page = page;
         self.replace(generation, items, message)
+    }
+
+    /// Switch the visible settings group without a network round trip. The
+    /// complete bounded list is retained in `settings_all` so every legacy
+    /// setting remains reachable from the single legacy "通用" page.
+    pub fn select_setting_category(&mut self, category: usize) -> bool {
+        if self.current.page != Page::Settings || category >= SETTINGS_CATEGORIES.len() {
+            return false;
+        }
+        let Some(all) = self.current.settings_all.clone() else {
+            return false;
+        };
+        let items = filter_settings_category(&all, category);
+        if let SceneKind::Settings {
+            active_category, ..
+        } = &mut self.current.kind
+        {
+            *active_category = category;
+        }
+        self.current.settings_category = category;
+        self.current.items = items.into();
+        self.current.focus = 0;
+        self.clear_press();
+        true
     }
     pub fn show_home(&mut self, generation: u64, data: HomeData, message: String) -> bool {
         if generation != self.generation {
@@ -900,10 +1000,11 @@ impl UiController {
         }
         self.set_wallpaper_url(data.wallpaper.clone());
         self.clear_press();
-        let mut tabs = vec!["我的".into()];
+        let mut tabs = vec!["主页".into()];
         tabs.extend(data.categories.iter().map(|i| i.card.title.clone()));
         let items = home_items(Some(&data), 0, &data.recommendations);
         self.current = View::new(Page::Home, "影视仓", items);
+        self.home_history_delete_mode = false;
         self.current.focus = 1 + tabs.len();
         self.current.kind = SceneKind::Home {
             tabs,
@@ -911,6 +1012,7 @@ impl UiController {
             source_name: data.name.clone(),
             clock_text: String::new(),
             quick_count: 7,
+            recommendation_grid: data.recommendation_grid,
         };
         self.current.home = Some(Arc::new(data));
         self.error(generation, message)
@@ -929,6 +1031,12 @@ impl UiController {
         if index >= tabs.len() {
             return None;
         }
+        let was_active = *active_tab;
+        let has_source = self
+            .current
+            .home
+            .as_ref()
+            .is_some_and(|home| !home.source.is_empty());
         *active_tab = index;
         *quick_count = if index == 0 { 7 } else { 0 };
         let data = self.current.home.as_deref();
@@ -940,7 +1048,16 @@ impl UiController {
         self.current.items = home_items(data, index, body).into();
         self.current.focus = index + 1;
         if index == 0 {
-            None
+            // HomeActivity opens the source selector when the already active
+            // "主页" rail is clicked. Selecting it while returning from a
+            // category only changes the visible rail and keeps the home page.
+            (was_active == 0).then(|| {
+                if has_source {
+                    Action::Open(Page::Sources)
+                } else {
+                    Action::Open(Page::Settings)
+                }
+            })
         } else {
             data?.categories.get(index - 1).map(|i| i.action.clone())
         }
@@ -1067,10 +1184,10 @@ impl UiController {
                 },
             ),
         ];
-        if header.preview_enabled {
-            let preview = first_play.clone();
-            entries.insert(1, item("预览", CardStyle::DetailAction, preview));
-        }
+        // The original detail screen keeps preview playback inside the poster
+        // column. Its four action buttons remain Play, Quick Search, Summary,
+        // and Favorite. Adding a fifth preview button shifts the favorite
+        // action outside the fixed detailActionsRow on a 1280 design surface.
         entries[0].card.enabled = count != 0;
         for (index, flag) in header.flags.iter().enumerate() {
             let mut entry = item(flag.clone(), CardStyle::Tab, Action::SelectFlag(index));
@@ -1426,7 +1543,10 @@ impl UiController {
         };
         self.open(Page::Settings, form.kind.title(), Vec::new());
         self.current.form = Some(form);
-        self.current.kind = SceneKind::Form(self.current.form.as_ref().unwrap().scene());
+        let Some(form) = self.current.form.as_ref() else {
+            return false;
+        };
+        self.current.kind = SceneKind::Form(form.scene());
         self.current.columns = 6;
         self.rebuild_form();
         true
@@ -1449,7 +1569,7 @@ impl UiController {
                         InputKind::WebDavBase => "WebDAV 地址",
                         InputKind::WebDavUser => "WebDAV 用户名",
                         InputKind::WebDavPassword => "WebDAV 密码",
-                        _ => unreachable!(),
+                        _ => "输入字段",
                     },
                     CardStyle::FormField,
                     Action::EditFormField(index),
@@ -1511,7 +1631,7 @@ impl UiController {
                 .position(|item| item.card.enabled)
                 .unwrap_or(0)
         } else {
-            self.current.form.as_ref().unwrap().active
+            self.current.form.as_ref().map_or(0, |form| form.active)
         };
     }
     pub fn edit_form_field(&mut self, index: usize) -> bool {
@@ -1527,8 +1647,11 @@ impl UiController {
         form.active = index;
         form.editing = true;
         self.rebuild_form();
-        self.current.focus = self.current.form.as_ref().unwrap().fields.len()
-            + if self.current.form.as_ref().unwrap().kind == FormKind::Subscription {
+        let Some(form) = self.current.form.as_ref() else {
+            return false;
+        };
+        self.current.focus = form.fields.len()
+            + if form.kind == FormKind::Subscription {
                 4
             } else {
                 2
@@ -1627,7 +1750,7 @@ impl UiController {
             InputKind::Subscription => "订阅 URL",
             InputKind::LiveUrl => "直播 URL",
             InputKind::LivePassword => "直播密码",
-            InputKind::WebDavBase => "WebDAV URL",
+            InputKind::WebDavBase => "WebDAV 地址",
             InputKind::WebDavUser => "WebDAV 用户名",
             InputKind::WebDavPassword => "WebDAV 密码",
             InputKind::Search => "搜索",
@@ -1657,7 +1780,10 @@ impl UiController {
     }
     pub fn input_kind(&self) -> Option<InputKind> {
         if let Some(form) = &self.current.form {
-            return form.editing.then(|| form.fields[form.active].kind);
+            return form
+                .editing
+                .then(|| form.fields.get(form.active).map(|field| field.kind))
+                .flatten();
         }
         self.editor.as_ref().map(|editor| editor.kind)
     }
@@ -1909,9 +2035,9 @@ impl UiController {
         let (label, next) = match *player_type {
             10 => ("MX 播放器", 11),
             11 => ("Reex 播放器", 12),
-            12 => ("Just Player", 13),
+            12 => ("Just 播放器", 13),
             13 => ("附近 TVBox", 0),
-            _ => ("内置 Rust 播放器", 10),
+            _ => ("内置播放器", 10),
         };
         items.push(Item {
             card: UiCard::glass("直播播放器", label).styled(CardStyle::PlayerControl),
@@ -1960,7 +2086,57 @@ impl UiController {
         }
         self.current.live_index = number.saturating_sub(1);
         self.current.live_line = 0;
+        let selected_present = self.current.items.iter().any(|item| {
+            matches!(
+                &item.action,
+                Action::LiveChannel { channel: item_channel, .. }
+                    if item_channel.group == channel.group
+                        && item_channel.name == channel.name
+            )
+        });
+        if !selected_present {
+            // A cross-group touch changes active_group while the drawer still
+            // contains the previous group's rows. Rebuild before assigning
+            // focus so the selected channel is visible and highlighted.
+            self.rebuild_live();
+        }
+        // Keep the drawer selection synchronized with the channel that was
+        // tapped.  The live list remains visible behind the player overlay,
+        // so leaving focus on the first channel makes a touch on a different
+        // row appear to select the wrong item.
+        if let Some(index) = self.current.items.iter().position(|item| {
+            matches!(
+                &item.action,
+                Action::LiveChannel { channel: item_channel, .. }
+                    if item_channel.group == channel.group
+                        && item_channel.name == channel.name
+            )
+        }) {
+            self.current.focus = index;
+        }
         self.append_live_player_controls();
+    }
+
+    /// Apply the current EPG title returned for a channel after the live page
+    /// has opened. EPG is loaded lazily so a large playlist never blocks the
+    /// initial channel list.
+    pub fn live_epg_update(&mut self, channel_name: &str, title: Option<String>) -> bool {
+        let Some(all) = self.current.live.as_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        for entry in Arc::make_mut(all).iter_mut() {
+            if let Action::LiveChannel { channel, .. } = &mut entry.action {
+                if channel.name == channel_name && channel.epg_now != title {
+                    Arc::make_mut(channel).epg_now = title.clone();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.rebuild_live();
+        }
+        changed
     }
 
     /// Expire the transient channel number overlay after the same short
@@ -2144,6 +2320,17 @@ impl UiController {
             next_id: None,
         })
     }
+    pub fn current_live_urls(&self) -> Vec<String> {
+        self.current
+            .live
+            .as_ref()
+            .and_then(|entries| entries.get(self.current.live_index))
+            .and_then(|entry| match &entry.action {
+                Action::LiveChannel { channel, .. } => Some(channel.urls.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
     pub fn player_status(&mut self, message: String) {
         if self.current.page == Page::Player {
             self.current.message = bounded_message(message);
@@ -2153,11 +2340,23 @@ impl UiController {
         let SceneKind::Player(hud) = &mut self.current.kind else {
             return false;
         };
-        if hud.position_ms == position_ms && hud.paused == paused {
+        let changed = hud.position_ms != position_ms || hud.paused != paused;
+        if !changed {
             return false;
         }
         hud.position_ms = position_ms;
         hud.paused = paused;
+        // The legacy player uses one stateful play_toggle chip. Keep its
+        // visible label synchronized with playback state for both touch and
+        // DPAD focus paths.
+        let mut items: Vec<Item> = self.current.items.iter().cloned().collect();
+        if let Some(control) = items.iter_mut().find(|item| {
+            item.card.style == CardStyle::PlayerControl
+                && matches!(item.action, Action::Media(MediaAction::Toggle))
+        }) {
+            control.card.title = if paused { "播放" } else { "暂停" }.into();
+            self.current.items = items.into();
+        }
         true
     }
     pub fn player_prepared(&mut self, duration_ms: u64, resolution: String) {
@@ -2247,6 +2446,12 @@ impl UiController {
     }
     pub fn back(&mut self) -> bool {
         self.clear_press();
+        // HomeActivity exits the temporary VOD history delete mode before
+        // changing pages. The next back press then follows normal navigation.
+        if self.home_history_delete_mode {
+            self.home_history_delete_mode = false;
+            return true;
+        }
         if self.end_form_input() {
             return true;
         }
@@ -2259,6 +2464,50 @@ impl UiController {
             if *drawer_visible && !current_channel.is_empty() {
                 *drawer_visible = false;
                 return true;
+            }
+        }
+        // HomeActivity keeps category pages inside the home ViewPager. Back
+        // first returns to the "主页" rail, then scrolls a recommendation rail
+        // to its first card before allowing the activity to leave the screen.
+        if self.current.page == Page::Home {
+            if let SceneKind::Home {
+                active_tab,
+                quick_count,
+                ..
+            } = &mut self.current.kind
+            {
+                if *active_tab != 0 {
+                    *active_tab = 0;
+                    *quick_count = 7;
+                    let body = self
+                        .current
+                        .home
+                        .as_deref()
+                        .map_or(&[][..], |home| home.recommendations.as_slice());
+                    self.current.items = home_items(self.current.home.as_deref(), 0, body).into();
+                    self.current.focus = 1;
+                    self.advance();
+                    return true;
+                }
+            }
+            if self
+                .current
+                .items
+                .get(self.current.focus)
+                .is_some_and(|item| item.card.style == CardStyle::Poster)
+            {
+                if let Some(first) = self
+                    .current
+                    .items
+                    .iter()
+                    .position(|item| item.card.style == CardStyle::Poster)
+                {
+                    if self.current.focus != first {
+                        self.current.focus = first;
+                        self.advance();
+                        return true;
+                    }
+                }
             }
         }
         if let Some(view) = self.back.pop() {
@@ -2282,7 +2531,8 @@ impl UiController {
         if count == 0 {
             return press_changed;
         }
-        let previous = self.current.focus;
+        let previous = self.current.focus.min(count.saturating_sub(1));
+        self.current.focus = previous;
         for step in 1..=count {
             let index = if reverse {
                 (previous + count - step % count) % count
@@ -2316,6 +2566,31 @@ impl UiController {
                 89 => return Some(Action::Media(MediaAction::SeekBy(-30_000_000))),
                 90 => return Some(Action::Media(MediaAction::SeekBy(30_000_000))),
                 _ => {}
+            }
+        }
+        if self.current.page == Page::Settings && matches!(code, 21 | 22) {
+            let at_edge = if code == 21 {
+                self.current.focus % self.current.columns.max(1) == 0
+            } else {
+                self.current.focus % self.current.columns.max(1) + 1 >= self.current.columns.max(1)
+                    || self.current.focus + 1 >= self.current.items.len()
+            };
+            if at_edge {
+                let active = match &self.current.kind {
+                    SceneKind::Settings {
+                        active_category, ..
+                    } => *active_category,
+                    _ => 0,
+                };
+                let next = if code == 21 {
+                    active.saturating_sub(1)
+                } else {
+                    (active + 1).min(SETTINGS_CATEGORIES.len().saturating_sub(1))
+                };
+                if next != active {
+                    self.select_setting_category(next);
+                    return None;
+                }
             }
         }
         if code == 61 {
@@ -2377,6 +2652,12 @@ impl UiController {
         if self.current.items.is_empty() {
             return None;
         }
+        // A provider response can replace the item list while an input event is
+        // queued. Clamp a stale focus before every indexed access so that a late
+        // remote or touch event cannot terminate the activity.
+        if self.current.focus >= self.current.items.len() {
+            self.current.focus = self.current.items.len().saturating_sub(1);
+        }
         if matches!(code, 23 | 66) {
             let selected = &self.current.items[self.current.focus];
             return selected
@@ -2404,6 +2685,13 @@ impl UiController {
             .position(|n| *n == self.current.focus)
             .unwrap_or(0);
         let columns = self.current.columns;
+        let home_list = matches!(
+            &self.current.kind,
+            SceneKind::Home {
+                recommendation_grid: false,
+                ..
+            }
+        );
         let mut next = None;
         if style == CardStyle::HomeAction && matches!(code, 21 | 22) {
             next = peers
@@ -2421,15 +2709,11 @@ impl UiController {
                 let offset = usize::from(style == CardStyle::AddressHistoryDelete);
                 next = match code {
                     19 if row > 0 => Some((row - 1) * 2 + offset),
-                    20 if row + 1
-                        < self
-                            .current
-                            .address_history
-                            .as_ref()
-                            .unwrap()
-                            .config
-                            .values
-                            .len() =>
+                    20 if self
+                        .current
+                        .address_history
+                        .as_ref()
+                        .is_some_and(|history| row + 1 < history.config.values.len()) =>
                     {
                         Some((row + 1) * 2 + offset)
                     }
@@ -2454,11 +2738,23 @@ impl UiController {
                 22 => peers.get(rank + 1).copied(),
                 _ => None,
             };
-        } else if matches!(
+        } else if (matches!(
             style,
             CardStyle::Poster | CardStyle::Episode | CardStyle::LiveChannel
-        ) || matches!(self.current.kind, SceneKind::Grid)
+        ) && !(home_list && matches!(code, 19 | 20)))
+            || matches!(self.current.kind, SceneKind::Grid)
         {
+            next = match code {
+                19 if rank >= columns => peers.get(rank - columns).copied(),
+                20 if rank + columns < peers.len() => peers.get(rank + columns).copied(),
+                21 if rank % columns > 0 => peers.get(rank - 1).copied(),
+                22 if rank % columns + 1 < columns => peers.get(rank + 1).copied(),
+                _ => None,
+            };
+        } else if style == CardStyle::SettingTile {
+            // Settings are a two-column rail. Keep directional navigation on
+            // the complete item list so moving past the visible window
+            // advances the window instead of getting trapped at its edge.
             next = match code {
                 19 if rank >= columns => peers.get(rank - columns).copied(),
                 20 if rank + columns < peers.len() => peers.get(rank + columns).copied(),
@@ -2516,6 +2812,10 @@ impl UiController {
         self.clear_press();
         let (width, height) = crate::gpu_ui::raster_size(viewport.width, viewport.height).ok()?;
         let (x, y) = viewport.point_to(width, height, x, y)?;
+        if let Some(category) = self.setting_category_at(x, y, viewport, width, height) {
+            self.select_setting_category(category);
+            return Some(Action::SettingCategory(category));
+        }
         if let SceneKind::Live {
             drawer_visible: false,
             ..
@@ -2533,7 +2833,7 @@ impl UiController {
             UiLayout::for_viewport(viewport.mapped_to(width, height), &scene).hit_test(x, y)?;
         let absolute = *indices.get(local)?;
         let selected = &self.current.items[absolute];
-        if !selected.card.enabled {
+        if !selected.card.enabled && selected.card.style != CardStyle::HeaderAction {
             return None;
         }
         self.current.focus = absolute;
@@ -2568,6 +2868,23 @@ impl UiController {
         end: (f32, f32),
         viewport: UiViewport,
     ) -> Option<Action> {
+        if self.current.page == Page::Settings {
+            let (width, height) =
+                crate::gpu_ui::raster_size(viewport.width, viewport.height).ok()?;
+            let start = viewport.point_to(width, height, start.0, start.1)?;
+            let end = viewport.point_to(width, height, end.0, end.1)?;
+            let start_category =
+                self.setting_category_at(start.0, start.1, viewport, width, height);
+            let end_category = self.setting_category_at(end.0, end.1, viewport, width, height);
+            if start_category.is_some() || end_category.is_some() {
+                if start_category == end_category {
+                    let category = start_category?;
+                    self.select_setting_category(category);
+                    return Some(Action::SettingCategory(category));
+                }
+                return None;
+            }
+        }
         let initial = self.pointer_hit(start.0, start.1, viewport);
         let final_item = self.pointer_hit(end.0, end.1, viewport);
         // Mouse hover can rewindow a long rail between down/up. If the same
@@ -2587,6 +2904,24 @@ impl UiController {
         }
         self.tap_in_viewport(end.0, end.1, viewport)
     }
+    fn setting_category_at(
+        &self,
+        x: f32,
+        y: f32,
+        viewport: UiViewport,
+        width: u32,
+        height: u32,
+    ) -> Option<usize> {
+        if self.current.page != Page::Settings {
+            return None;
+        }
+        let mapped = viewport.mapped_to(width, height);
+        (0..SETTINGS_CATEGORIES.len()).find(|category| {
+            mapped
+                .design_rect(60.0, 157.0 + *category as f32 * 88.0, 222.0, 64.0)
+                .contains(x, y)
+        })
+    }
     /// Long press on a title opens the fast search flow used by the legacy
     /// grid and home rails. The card title is copied into the normal bounded
     /// search action, so no separate gesture-only request path is retained.
@@ -2601,9 +2936,32 @@ impl UiController {
             return None;
         }
         let item = self.current.items.get(initial)?;
+        if item.card.style == CardStyle::HeaderAction {
+            return Some(Action::Open(Page::Settings));
+        }
         if !item.card.enabled || !matches!(item.card.style, CardStyle::Poster | CardStyle::Episode)
         {
             return None;
+        }
+        if self.current.page == Page::Home
+            && item.card.style == CardStyle::Poster
+            && self
+                .current
+                .home
+                .as_ref()
+                .is_some_and(|home| home.recommendation_history)
+            && matches!(item.action, Action::Detail { .. })
+        {
+            if self.home_history_delete_mode {
+                if let Action::Detail { source, id } = &item.action {
+                    return Some(Action::RemoveLibrary {
+                        favorites: false,
+                        source: source.clone(),
+                        id: id.clone(),
+                    });
+                }
+            }
+            return Some(Action::ToggleLibraryDelete { favorites: false });
         }
         let title = item.card.title.trim();
         if matches!(self.current.page, Page::History | Page::Favorites)
@@ -2681,6 +3039,17 @@ impl UiController {
                 1,
             ),
             CardStyle::HomeAction => (horizontal, 1),
+            CardStyle::Poster
+                if matches!(
+                    &self.current.kind,
+                    SceneKind::Home {
+                        recommendation_grid: false,
+                        ..
+                    }
+                ) =>
+            {
+                (horizontal, 1)
+            }
             CardStyle::Poster | CardStyle::Episode => (
                 if vertical != 0 { vertical } else { horizontal },
                 if vertical != 0 {
@@ -2691,6 +3060,7 @@ impl UiController {
             ),
             CardStyle::LiveGroup
             | CardStyle::LiveChannel
+            | CardStyle::FilterAction
             | CardStyle::SettingCategory
             | CardStyle::SearchWord => (vertical, 1),
             CardStyle::AddressHistoryValue
@@ -2899,6 +3269,7 @@ impl UiController {
                 CardStyle::HeaderAction => 1,
                 CardStyle::HomeAction => 7,
                 CardStyle::Tab => 3,
+                CardStyle::FilterAction => 12,
                 CardStyle::DetailAction => 4,
                 CardStyle::EpisodeGroup => 6,
                 CardStyle::Episode => self.current.columns * 3,
@@ -2918,7 +3289,10 @@ impl UiController {
             };
             let first = if peers.len() <= limit {
                 0
-            } else if matches!(style, CardStyle::Tab | CardStyle::EpisodeGroup) {
+            } else if matches!(
+                style,
+                CardStyle::Tab | CardStyle::EpisodeGroup | CardStyle::FilterAction
+            ) {
                 rank.saturating_sub(1)
                     .min(peers.len().saturating_sub(limit))
             } else if matches!(style, CardStyle::Poster | CardStyle::Episode) {
@@ -3023,12 +3397,25 @@ pub fn keyboard_character(code: i32, meta: i32) -> Option<char> {
 fn home_items(data: Option<&HomeData>, active: usize, body: &[Item]) -> Vec<Item> {
     let mut entries = vec![
         item(
+            // HomeActivity updates tvName to the active source name after the
+            // subscription has loaded. Before a source exists it remains the
+            // application title and opens settings when touched.
             data.map_or("影视仓", |h| h.name.as_str()),
             CardStyle::HeaderAction,
-            Action::Open(Page::Sources),
+            if data.is_some_and(|h| !h.source.is_empty()) {
+                // The legacy tvName refreshes the active source and clears any
+                // stale home result. Source switching is opened by clicking
+                // the already active "主页" rail below.
+                Action::Refresh
+            } else {
+                Action::Open(Page::Settings)
+            },
         ),
-        item("我的", CardStyle::Tab, Action::HomeTab(0)),
+        item("主页", CardStyle::Tab, Action::HomeTab(0)),
     ];
+    // The legacy tvName is a non-focusable header. It is painted as the
+    // source name but does not participate in the home focus rail.
+    entries[0].card.enabled = false;
     if let Some(data) = data {
         entries.extend(data.categories.iter().enumerate().map(|(n, category)| {
             item(
@@ -3059,6 +3446,29 @@ fn home_items(data: Option<&HomeData>, active: usize, body: &[Item]) -> Vec<Item
     entries.extend(body.iter().cloned());
     entries
 }
+
+// The legacy SettingActivity exposes one left rail entry ("通用") and keeps
+// every setting on that single ModelSettingFragment page. The classifier
+// below remains for stable keys, but the page is not split into extra rails.
+const SETTINGS_CATEGORIES: [&str; 1] = ["通用"];
+
+fn setting_category(_item: &Item) -> usize {
+    // ModelSettingFragment is the only page in the legacy SettingActivity.
+    // Keep the classifier hook for callers that build settings dynamically,
+    // while every item remains on the single "通用" rail.
+    0
+}
+
+fn filter_settings_category(all: &[Item], category: usize) -> Vec<Item> {
+    if category == 0 {
+        return all.to_vec();
+    }
+    all.iter()
+        .filter(|item| setting_category(item) == category)
+        .cloned()
+        .collect()
+}
+
 fn search_items() -> Vec<Item> {
     let mut entries = vec![
         item("指定搜索源", CardStyle::SearchSource, Action::SearchSources),
@@ -3165,10 +3575,8 @@ fn label(value: &Value, key: &str) -> String {
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 8192
 }
-/// Keep provider filter state bounded and JSON shaped. Providers sometimes
-/// return filter metadata beside a category entry. Carrying the object in the
-/// action preserves it for the subsequent category request without retaining
-/// arbitrary arrays or oversized payloads.
+/// Keep provider filter selections bounded and JSON shaped before they are
+/// sent back as a category request or retained in a UI action.
 fn bounded_filters(value: Option<&Value>) -> Value {
     let Some(Value::Object(fields)) = value else {
         return Value::Object(serde_json::Map::new());
@@ -3190,8 +3598,33 @@ fn bounded_filters(value: Option<&Value>) -> Value {
         filters
     }
 }
+
+/// Keep only provider filter selections in a category navigation action.
+/// Home responses often place the complete option definition under
+/// `class[].filters`. Arrays and nested option objects describe the dialog,
+/// they are not values that should be sent back as `extend` on the first
+/// category request.
+fn selected_filter_values(value: Option<&Value>) -> Value {
+    let Some(Value::Object(fields)) = value else {
+        return Value::Object(serde_json::Map::new());
+    };
+    let mut selected = serde_json::Map::new();
+    for (key, value) in fields {
+        if key.len() > 128 {
+            continue;
+        }
+        if matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_)) {
+            selected.insert(key.clone(), value.clone());
+        }
+    }
+    bounded_filters(Some(&Value::Object(selected)))
+}
 fn display(value: &str) -> String {
-    value.chars().take(256).collect()
+    value
+        .chars()
+        .filter(|character| !character.is_control() && *character != '\u{fffd}')
+        .take(256)
+        .collect()
 }
 fn bounded_message(message: String) -> String {
     message.chars().take(2048).collect()
@@ -3238,22 +3671,64 @@ pub fn catalog_items(source: &str, document: &Value) -> Vec<Item> {
                 // allocation.
                 .take(60)
                 .map(|video| {
-                    let mut entry = item(
-                        label(video, "vod_name"),
-                        CardStyle::Poster,
+                    let title = label(video, "vod_name");
+                    let id = text(video, "vod_id");
+                    // GridFragment sends entries without a playable id (and
+                    // the conventional `msearch:` sentinel) to the fast
+                    // search screen. Keeping those cards enabled matters for
+                    // providers that use a search-only result row.
+                    let action = if id.trim().is_empty() || id.starts_with("msearch:") {
+                        Action::Search(title.clone())
+                    } else {
                         Action::Detail {
                             source: source.into(),
-                            id: text(video, "vod_id"),
-                        },
-                    );
+                            id: id.clone(),
+                        }
+                    };
+                    let mut entry = item(title.clone(), CardStyle::Poster, action);
                     entry.card.subtitle = label(video, "vod_remarks");
                     entry.card.poster_url = poster_url(video);
                     let year = label(video, "vod_year");
                     if !year.is_empty() && year != "0" {
                         entry.card.badge = Some(year);
                     }
-                    entry.card.enabled = valid_id(&text(video, "vod_id"));
+                    entry.card.enabled = !title.trim().is_empty()
+                        && (id.trim().is_empty() || id.starts_with("msearch:") || valid_id(&id));
                     entry
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Convert the legacy Douban hot rail into search cards. Douban records do not
+/// belong to a TVBox source, so the original app opens fast search with the
+/// title instead of attempting a detail request with a missing source key.
+pub fn douban_items(document: &Value) -> Vec<Item> {
+    document
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .take(25)
+                .filter_map(|subject| {
+                    let title = display(&text(subject, "title"));
+                    if title.trim().is_empty() {
+                        return None;
+                    }
+                    let mut entry = item(title.clone(), CardStyle::Poster, Action::Search(title));
+                    let rate = display(&text(subject, "rate"));
+                    if !rate.trim().is_empty() {
+                        entry.card.subtitle = format!("{rate} 分");
+                    }
+                    let cover = display(&text(subject, "cover"));
+                    if !cover.is_empty() && cover.len() <= 8192 {
+                        entry.card.poster_url = Some(format!(
+                            "{cover}@User-Agent=Mozilla/5.0@Referer=https://www.douban.com/"
+                        ));
+                    }
+                    Some(entry)
                 })
                 .collect()
         })
@@ -3264,10 +3739,16 @@ pub fn category_items(source: &str, document: &Value) -> Vec<Item> {
         .get("class")
         .and_then(Value::as_array)
         .map(|items| {
-            items
-                .iter()
-                .take(127)
-                .map(|category| {
+            let mut indexed = items.iter().take(127).enumerate().collect::<Vec<_>>();
+            indexed.sort_by_key(|(index, category)| {
+                (
+                    category.get("sort").and_then(Value::as_i64).unwrap_or(-1),
+                    *index,
+                )
+            });
+            indexed
+                .into_iter()
+                .map(|(_, category)| {
                     let mut entry = item(
                         label(category, "type_name"),
                         CardStyle::Tab,
@@ -3275,7 +3756,7 @@ pub fn category_items(source: &str, document: &Value) -> Vec<Item> {
                             source: source.into(),
                             id: text(category, "type_id"),
                             page: 1,
-                            filters: bounded_filters(category.get("filters")),
+                            filters: selected_filter_values(category.get("filters")),
                         },
                     );
                     entry.card.enabled = valid_id(&text(category, "type_id"));
@@ -3284,6 +3765,28 @@ pub fn category_items(source: &str, document: &Value) -> Vec<Item> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Apply the optional per-source category order used by the legacy
+/// `DefaultConfig.adjustSort`. A source that does not declare an order keeps
+/// the provider's class order. When an order is declared, only matching
+/// provider categories are exposed, matching the original source filter.
+pub fn order_category_items(items: Vec<Item>, order: &[String]) -> Vec<Item> {
+    if order.is_empty() {
+        return items;
+    }
+    let mut remaining = items;
+    let mut ordered = Vec::with_capacity(remaining.len());
+    for name in order.iter().map(String::as_str) {
+        let Some(index) = remaining.iter().position(|item| {
+            item.card.title == name
+                || matches!(&item.action, Action::Category { id, .. } if id == name)
+        }) else {
+            continue;
+        };
+        ordered.push(remaining.swap_remove(index));
+    }
+    ordered
 }
 
 /// Render provider supplied category filters as bounded actions. TVBox
@@ -3304,7 +3807,7 @@ pub fn category_filter_items(
     {
         result.push(item(
             "清除筛选",
-            CardStyle::SettingCategory,
+            CardStyle::FilterAction,
             Action::Category {
                 source: source.to_owned(),
                 id: category.to_owned(),
@@ -3350,9 +3853,13 @@ pub fn category_filter_items(
                 .or_else(|| object.get("label"))
                 .and_then(Value::as_str)
                 .unwrap_or(key);
-            if let Some(options) =
-                parse_filter_options(object.get("value").or_else(|| object.get("values")))
-            {
+            let options = parse_filter_options(
+                object
+                    .get("value")
+                    .or_else(|| object.get("values"))
+                    .or(Some(value)),
+            );
+            if let Some(options) = options {
                 groups.push((key.to_owned(), name.to_owned(), options));
             }
         }
@@ -3386,7 +3893,7 @@ pub fn category_filter_items(
             let active = current == next_value;
             let mut entry = item(
                 format!("{name} · {label}"),
-                CardStyle::SettingCategory,
+                CardStyle::FilterAction,
                 Action::Category {
                     source: source.to_owned(),
                     id: category.to_owned(),
@@ -3403,28 +3910,46 @@ pub fn category_filter_items(
 }
 
 fn parse_filter_options(value: Option<&Value>) -> Option<Vec<(String, String)>> {
-    let array = value?.as_array()?;
     let mut options = Vec::new();
-    for option in array.iter().take(64) {
-        let (label, value) = if let Some(object) = option.as_object() {
-            let label = object
-                .get("n")
-                .or_else(|| object.get("name"))
-                .or_else(|| object.get("label"))
-                .and_then(Value::as_str)?;
-            let value = object
-                .get("v")
-                .or_else(|| object.get("value"))
-                .and_then(Value::as_str)
-                .unwrap_or(label);
-            (label, value)
-        } else {
-            let text = option.as_str()?;
-            (text, text)
-        };
-        if label.len() <= 128 && value.len() <= 512 {
-            options.push((label.to_owned(), value.to_owned()));
+    let mut push = |label: &str, selected: &str| {
+        if label.len() <= 128 && selected.len() <= 512 {
+            options.push((label.to_owned(), selected.to_owned()));
         }
+    };
+    match value? {
+        Value::Array(array) => {
+            for option in array.iter().take(64) {
+                if let Some(object) = option.as_object() {
+                    let Some(label) = object
+                        .get("n")
+                        .or_else(|| object.get("name"))
+                        .or_else(|| object.get("label"))
+                        .and_then(Value::as_str)
+                    else {
+                        continue;
+                    };
+                    let selected = object
+                        .get("v")
+                        .or_else(|| object.get("value"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(label);
+                    push(label, selected);
+                } else if let Some(text) = option.as_str() {
+                    push(text, text);
+                }
+            }
+        }
+        Value::Object(object) => {
+            for (label, option) in object.iter().take(64) {
+                let selected = option
+                    .as_str()
+                    .or_else(|| option.get("v").and_then(Value::as_str))
+                    .or_else(|| option.get("value").and_then(Value::as_str))
+                    .unwrap_or(label);
+                push(label, selected);
+            }
+        }
+        _ => {}
     }
     (!options.is_empty()).then_some(options)
 }
@@ -3449,6 +3974,15 @@ pub fn live_items(channels: Vec<crate::live::Channel>) -> Vec<Item> {
             let title = display(&channel.name);
             let group = display(&channel.group);
             let epg_now = channel.epg_now.clone();
+            let source_summary = channel
+                .source_names
+                .iter()
+                .enumerate()
+                .filter_map(|(index, name)| {
+                    (!name.is_empty()).then(|| format!("线路{}: {}", index + 1, name))
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
             let mut entry = item(
                 title,
                 CardStyle::LiveChannel,
@@ -3461,6 +3995,13 @@ pub fn live_items(channels: Vec<crate::live::Channel>) -> Vec<Item> {
                 .as_deref()
                 .map(|program| format!("{group} · {program}"))
                 .unwrap_or(group);
+            if !source_summary.is_empty() {
+                entry.card.subtitle = if entry.card.subtitle.is_empty() {
+                    source_summary
+                } else {
+                    format!("{} · {}", entry.card.subtitle, source_summary)
+                };
+            }
             entry.card.badge = Some((n + 1).to_string());
             entry
         })
@@ -3504,6 +4045,75 @@ mod tests {
         assert!(ui.back());
         assert_eq!(ui.page(), &Page::Home);
         assert!(!ui.back());
+    }
+
+    #[test]
+    fn settings_categories_keep_every_group_reachable() {
+        let mut ui = UiController::new();
+        let items = vec![
+            Item {
+                card: UiCard::glass("订阅 URL", ""),
+                action: Action::LoadForm {
+                    kind: FormKind::Subscription,
+                    active: 0,
+                    value: None,
+                },
+            },
+            Item {
+                card: UiCard::glass("播放比例", ""),
+                action: Action::Setting {
+                    key: "play_scale".into(),
+                    value: Value::from(1),
+                },
+            },
+            Item {
+                card: UiCard::glass("直播显示时间", ""),
+                action: Action::Setting {
+                    key: "live_show_time".into(),
+                    value: Value::Bool(true),
+                },
+            },
+            Item {
+                card: UiCard::glass("壁纸", ""),
+                action: Action::Setting {
+                    key: "wallpaper".into(),
+                    value: Value::String(String::new()),
+                },
+            },
+            Item {
+                card: UiCard::glass("字幕字号", ""),
+                action: Action::Setting {
+                    key: "subtitle_text_size".into(),
+                    value: Value::from(22),
+                },
+            },
+            Item {
+                card: UiCard::glass("调试日志", ""),
+                action: Action::Setting {
+                    key: "debug".into(),
+                    value: Value::Bool(false),
+                },
+            },
+        ];
+        let generation = ui.open(Page::Settings, "设置", Vec::new());
+        assert!(ui.show(
+            generation,
+            Page::Settings,
+            "设置".into(),
+            items,
+            String::new()
+        ));
+        for category in 0..SETTINGS_CATEGORIES.len() {
+            assert!(ui.select_setting_category(category));
+            assert!(!ui.scene().items.is_empty(), "category {category} is empty");
+            assert!(matches!(
+                ui.scene().kind,
+                SceneKind::Settings {
+                    active_category,
+                    ..
+                } if active_category == category
+            ));
+        }
     }
 
     #[test]
@@ -3741,6 +4351,277 @@ mod tests {
         ui.key(22);
         assert!(matches!(ui.key(23), Some(Action::Open(Page::History))));
     }
+
+    #[test]
+    fn loaded_home_keeps_source_header_category_rail_and_quick_actions() {
+        let mut ui = UiController::new();
+        let generation = ui.generation();
+        let categories = vec![
+            item("电影", CardStyle::Tab, Action::HomeTab(1)),
+            item("电视剧", CardStyle::Tab, Action::HomeTab(2)),
+        ];
+        let recommendations = vec![item(
+            "推荐影片",
+            CardStyle::Poster,
+            Action::Search("推荐影片".into()),
+        )];
+        assert!(ui.show_home(
+            generation,
+            HomeData {
+                source: "source-id".into(),
+                name: "饭太硬".into(),
+                wallpaper: None,
+                categories,
+                recommendations,
+                recommendation_grid: false,
+                recommendation_history: false,
+            },
+            String::new(),
+        ));
+        let scene = ui.scene();
+        assert_eq!(
+            scene
+                .items
+                .iter()
+                .find(|card| card.style == CardStyle::HeaderAction)
+                .map(|card| card.title.as_str()),
+            Some("饭太硬")
+        );
+        let header = scene
+            .items
+            .iter()
+            .position(|card| card.style == CardStyle::HeaderAction)
+            .unwrap();
+        let rect = UiLayout::new(1280, 720, &scene).rect(header).unwrap();
+        assert!(matches!(
+            ui.tap(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5, 1280, 720),
+            Some(Action::Refresh)
+        ));
+        assert_eq!(
+            scene
+                .items
+                .iter()
+                .filter(|card| card.style == CardStyle::Tab)
+                .map(|card| card.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["主页", "电影", "电视剧"]
+        );
+        assert_eq!(
+            scene
+                .items
+                .iter()
+                .filter(|card| card.style == CardStyle::HomeAction)
+                .count(),
+            7
+        );
+        assert_eq!(
+            scene
+                .items
+                .iter()
+                .filter(|card| card.style == CardStyle::Poster)
+                .count(),
+            1
+        );
+        assert!(matches!(
+            ui.select_home_tab(0),
+            Some(Action::Open(Page::Sources))
+        ));
+    }
+
+    #[test]
+    fn returning_to_home_tab_does_not_open_source_picker_until_clicked_again() {
+        let mut ui = UiController::new();
+        let generation = ui.generation();
+        assert!(ui.show_home(
+            generation,
+            HomeData {
+                source: "source-id".into(),
+                name: "饭太硬".into(),
+                wallpaper: None,
+                categories: vec![item("电影", CardStyle::Tab, Action::HomeTab(1))],
+                recommendations: Vec::new(),
+                recommendation_grid: false,
+                recommendation_history: false,
+            },
+            String::new(),
+        ));
+        assert!(ui.select_home_tab(1).is_some());
+        assert!(ui.select_home_tab(0).is_none());
+        assert!(matches!(
+            ui.select_home_tab(0),
+            Some(Action::Open(Page::Sources))
+        ));
+    }
+
+    #[test]
+    fn home_back_returns_from_category_before_leaving_home() {
+        let mut ui = UiController::new();
+        let generation = ui.generation();
+        assert!(ui.show_home(
+            generation,
+            HomeData {
+                source: "source-id".into(),
+                name: "饭太硬".into(),
+                wallpaper: None,
+                categories: vec![item(
+                    "电影",
+                    CardStyle::Tab,
+                    Action::Category {
+                        source: "source-id".into(),
+                        id: "movie".into(),
+                        page: 1,
+                        filters: Value::Object(serde_json::Map::new()),
+                    },
+                )],
+                recommendations: vec![],
+                recommendation_grid: false,
+                recommendation_history: false,
+            },
+            String::new(),
+        ));
+        assert!(ui.select_home_tab(1).is_some());
+        assert!(ui.back());
+        assert!(matches!(
+            ui.scene().kind,
+            SceneKind::Home { active_tab: 0, .. }
+        ));
+        assert!(ui.back() == false);
+    }
+
+    #[test]
+    fn category_results_keep_the_home_rail_and_replace_only_the_body() {
+        let mut ui = UiController::new();
+        let generation = ui.generation();
+        let categories = vec![item(
+            "电影",
+            CardStyle::Tab,
+            Action::Category {
+                source: "source-id".into(),
+                id: "1".into(),
+                page: 1,
+                filters: Value::Object(serde_json::Map::new()),
+            },
+        )];
+        assert!(ui.show_home(
+            generation,
+            HomeData {
+                source: "source-id".into(),
+                name: "饭太硬".into(),
+                wallpaper: None,
+                categories,
+                recommendations: Vec::new(),
+                recommendation_grid: false,
+                recommendation_history: false,
+            },
+            String::new(),
+        ));
+        assert!(matches!(
+            ui.select_home_tab(1),
+            Some(Action::Category { source, id, .. }) if source == "source-id" && id == "1"
+        ));
+        let mut result = item(
+            "电影条目",
+            CardStyle::Poster,
+            Action::Detail {
+                source: "source-id".into(),
+                id: "movie-1".into(),
+            },
+        );
+        result.card.poster_url = Some("https://example.test/poster.jpg".into());
+        assert!(ui.show(
+            generation,
+            Page::Catalog,
+            "影视目录 · 第 1 页".into(),
+            vec![result],
+            String::new(),
+        ));
+        assert_eq!(ui.page(), &Page::Home);
+        let scene = ui.scene();
+        assert_eq!(
+            scene
+                .items
+                .iter()
+                .filter(|card| card.style == CardStyle::Tab)
+                .map(|card| card.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["主页", "电影"]
+        );
+        assert_eq!(
+            scene
+                .items
+                .iter()
+                .filter(|card| card.style == CardStyle::HomeAction)
+                .count(),
+            0
+        );
+        assert_eq!(
+            scene
+                .items
+                .iter()
+                .filter(|card| card.style == CardStyle::Poster)
+                .map(|card| card.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["电影条目"]
+        );
+    }
+
+    #[test]
+    fn category_filter_options_stay_out_of_home_poster_waterfall() {
+        let mut ui = UiController::new();
+        let generation = ui.generation();
+        assert!(ui.show_home(
+            generation,
+            HomeData {
+                source: "source-id".into(),
+                name: "饭太硬".into(),
+                wallpaper: None,
+                categories: vec![item("电影", CardStyle::Tab, Action::HomeTab(1))],
+                recommendations: Vec::new(),
+                recommendation_grid: false,
+                recommendation_history: false,
+            },
+            String::new(),
+        ));
+        let filter = item(
+            "地区 · 日本",
+            CardStyle::FilterAction,
+            Action::Category {
+                source: "source-id".into(),
+                id: "1".into(),
+                page: 1,
+                filters: serde_json::json!({"area": "日本"}),
+            },
+        );
+        let poster = item(
+            "电影条目",
+            CardStyle::Poster,
+            Action::Detail {
+                source: "source-id".into(),
+                id: "movie-1".into(),
+            },
+        );
+        assert!(ui.show(
+            generation,
+            Page::Catalog,
+            "影视目录 · 第 1 页".into(),
+            vec![filter, poster],
+            String::new(),
+        ));
+        let scene = ui.scene();
+        let filter_index = scene
+            .items
+            .iter()
+            .position(|card| card.style == CardStyle::FilterAction)
+            .unwrap();
+        let poster_index = scene
+            .items
+            .iter()
+            .position(|card| card.title == "电影条目")
+            .unwrap();
+        let layout = UiLayout::new(1280, 720, &scene);
+        assert!(layout.rect(filter_index).unwrap().y < 230.0);
+        assert!(layout.rect(poster_index).unwrap().y >= 296.0);
+    }
     #[test]
     fn detail_keeps_metadata_lines_and_reverse_actions_separate() {
         let mut ui = UiController::new();
@@ -3872,6 +4753,24 @@ mod tests {
         assert!(matches!(ui.commit_text(), Some(Action::Search(s)) if s == "原文"));
     }
     #[test]
+    fn search_only_catalog_rows_open_search_instead_of_disabled_detail() {
+        let items = catalog_items(
+            "source",
+            &json!({
+                "list": [
+                    {"vod_id": "msearch:飞车", "vod_name": "搜索提示", "vod_remarks": "搜索"},
+                    {"vod_name": "无 ID 搜索提示"},
+                    {"vod_id": "  ", "vod_name": "空白 ID 搜索提示"}
+                ]
+            }),
+        );
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().all(|item| item.card.enabled));
+        assert!(matches!(&items[0].action, Action::Search(value) if value == "搜索提示"));
+        assert!(matches!(&items[1].action, Action::Search(value) if value == "无 ID 搜索提示"));
+        assert!(matches!(&items[2].action, Action::Search(value) if value == "空白 ID 搜索提示"));
+    }
+    #[test]
     fn search_history_items_are_bounded_deduplicated_and_trimmed() {
         let values = vec![
             "  第一   部  ".into(),
@@ -3914,6 +4813,87 @@ mod tests {
         assert_eq!(filters["area"], "全部");
         assert_eq!(filters["year"], "2025");
     }
+
+    #[test]
+    fn category_items_do_not_submit_filter_option_definitions_as_selections() {
+        let items = category_items(
+            "source",
+            &serde_json::json!({
+                "class": [{
+                    "type_id": "movie",
+                    "type_name": "电影",
+                    "filters": {
+                        "area": [{"n": "全部", "v": ""}, {"n": "日本", "v": "日本"}],
+                        "year": "2025"
+                    }
+                }]
+            }),
+        );
+        let Action::Category { filters, .. } = &items[0].action else {
+            panic!("category action missing");
+        };
+        assert!(filters.get("area").is_none());
+        assert_eq!(filters["year"], "2025");
+    }
+
+    #[test]
+    fn ordered_categories_follow_legacy_source_order() {
+        let items = category_items(
+            "source",
+            &json!({
+                "class": [
+                    {"type_id": "1", "type_name": "电视剧"},
+                    {"type_id": "2", "type_name": "电影"},
+                    {"type_id": "3", "type_name": "综艺"}
+                ]
+            }),
+        );
+        let ordered = order_category_items(items, &["电影".into(), "电视剧".into()]);
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|item| item.card.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["电影", "电视剧"]
+        );
+        let ordered_by_id = order_category_items(
+            category_items(
+                "source",
+                &json!({
+                    "class": [
+                        {"type_id": "1", "type_name": "电视剧"},
+                        {"type_id": "2", "type_name": "电影"}
+                    ]
+                }),
+            ),
+            &["2".into(), "1".into()],
+        );
+        assert_eq!(
+            ordered_by_id
+                .iter()
+                .map(|item| item.card.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["电影", "电视剧"]
+        );
+    }
+
+    #[test]
+    fn douban_home_items_open_search_and_keep_cover_headers() {
+        let items = douban_items(&json!({
+            "data": [
+                {"title": "热门影片", "rate": "8.8", "cover": "https://img.test/a.jpg"},
+                {"title": "", "rate": "9.0", "cover": "https://img.test/empty.jpg"}
+            ]
+        }));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].card.title, "热门影片");
+        assert_eq!(items[0].card.subtitle, "8.8 分");
+        assert!(matches!(items[0].action, Action::Search(ref title) if title == "热门影片"));
+        assert_eq!(
+            items[0].card.poster_url.as_deref(),
+            Some("https://img.test/a.jpg@User-Agent=Mozilla/5.0@Referer=https://www.douban.com/")
+        );
+    }
     #[test]
     fn category_filter_items_build_selected_category_actions() {
         let items = category_filter_items(
@@ -3954,6 +4934,28 @@ mod tests {
             panic!("clear action missing");
         };
         assert!(filters.as_object().is_some_and(|fields| fields.is_empty()));
+    }
+
+    #[test]
+    fn category_filter_items_accept_object_option_maps() {
+        let items = category_filter_items(
+            "source",
+            "movie",
+            &serde_json::json!({
+                "filters": {
+                    "area": {
+                        "全部": "",
+                        "日本": "jp"
+                    }
+                }
+            }),
+            &serde_json::json!({}),
+        );
+        assert_eq!(items.len(), 2);
+        let Action::Category { filters, .. } = &items[1].action else {
+            panic!("object filter option missing");
+        };
+        assert_eq!(filters["area"], "jp");
     }
     #[test]
     fn remote_and_touch_select_the_same_physical_target_at_4k() {
@@ -4179,7 +5181,9 @@ mod tests {
                 name: "".into(),
                 wallpaper: None,
                 categories: vec![],
-                recommendations: vec![]
+                recommendations: vec![],
+                recommendation_grid: false,
+                recommendation_history: false,
             },
             "".into()
         ));
@@ -4201,6 +5205,8 @@ mod tests {
                 wallpaper: None,
                 categories: vec![],
                 recommendations: catalog_items("s", &json!({"list":videos})),
+                recommendation_grid: false,
+                recommendation_history: false,
             },
             String::new(),
         );
@@ -4223,6 +5229,7 @@ mod tests {
                 name: "一台".into(),
                 group: "分组".into(),
                 urls: vec!["https://a/1".into(), "https://a/2".into()],
+                source_names: vec![],
                 logo: None,
                 epg_id: None,
                 epg_now: None,
@@ -4232,6 +5239,7 @@ mod tests {
                 name: "二台".into(),
                 group: "分组".into(),
                 urls: vec!["https://b/1".into()],
+                source_names: vec![],
                 logo: None,
                 epg_id: None,
                 epg_now: None,
@@ -4267,6 +5275,7 @@ mod tests {
             name: "一台".into(),
             group: "分组".into(),
             urls: vec!["https://a/1".into()],
+            source_names: vec![],
             logo: None,
             epg_id: None,
             epg_now: None,
@@ -4285,6 +5294,7 @@ mod tests {
             name: "一台".into(),
             group: "分组".into(),
             urls: vec!["https://a/1".into()],
+            source_names: vec![],
             logo: None,
             epg_id: None,
             epg_now: None,
@@ -4310,6 +5320,7 @@ mod tests {
             name: "一台".into(),
             group: "分组".into(),
             urls: vec!["https://a/1".into()],
+            source_names: vec![],
             logo: None,
             epg_id: None,
             epg_now: None,
@@ -4326,6 +5337,7 @@ mod tests {
             name: "一台".into(),
             group: "分组".into(),
             urls: vec!["https://a/1".into()],
+            source_names: vec![],
             logo: None,
             epg_id: None,
             epg_now: None,
@@ -4374,6 +5386,34 @@ mod tests {
                 favorites: false,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn pointer_long_press_reaches_history_delete_toggle() {
+        let mut ui = UiController::new();
+        let generation = ui.open(Page::History, "观看历史", vec![]);
+        let entry = Item {
+            card: UiCard::glass("影片", "").styled(CardStyle::Poster),
+            action: Action::Detail {
+                source: "source".into(),
+                id: "id".into(),
+            },
+        };
+        assert!(ui.show(
+            generation,
+            Page::History,
+            "观看历史".into(),
+            vec![entry],
+            "".into()
+        ));
+        let viewport = UiViewport::new(1280, 720);
+        let scene = ui.scene();
+        let rect = UiLayout::for_viewport(viewport, &scene).rect(0).unwrap();
+        let point = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+        assert!(matches!(
+            ui.pointer_long_press(point, point, viewport),
+            Some(Action::ToggleLibraryDelete { favorites: false })
         ));
     }
 }

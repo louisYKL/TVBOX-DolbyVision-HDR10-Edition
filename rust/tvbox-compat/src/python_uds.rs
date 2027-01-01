@@ -606,9 +606,13 @@ mod platform {
             {
                 return Err(PythonUdsError::Limit("source registry bound".into()));
             }
-            let slot = (0..state.slots.len())
+            let Some(slot) = (0..state.slots.len())
                 .min_by_key(|slot| state.sources.values().filter(|s| s.slot == *slot).count())
-                .unwrap();
+            else {
+                return Err(PythonUdsError::InvalidConfig(
+                    "at least one Python worker is required".into(),
+                ));
+            };
             if state.sources.values().filter(|s| s.slot == slot).count() >= 16 {
                 return Err(PythonUdsError::Limit("16 sources per child".into()));
             }
@@ -638,7 +642,9 @@ mod platform {
                 if s.slots[slot].active || s.queue.iter().any(|(_, n)| *n == slot) {
                     return Err(PythonUdsError::Busy);
                 }
-                let old = s.sources.remove(source_id).unwrap();
+                let Some(old) = s.sources.remove(source_id) else {
+                    return Err(PythonUdsError::UnknownSource);
+                };
                 s.bytes -= old.bytes;
                 s.slots[slot].active = true; // Keep the slot reserved until its old process has been reaped.
                 (slot, s.slots[slot].worker.take())
@@ -715,14 +721,12 @@ mod platform {
                         if lease.worker.is_none() {
                             lease.worker = Some(spawn(&inner, child, &thread_ctx)?);
                         }
-                        exchange(
-                            lease.worker.as_mut().unwrap(),
-                            &inner,
-                            &source,
-                            id,
-                            &call,
-                            &thread_ctx,
-                        )
+                        let Some(worker) = lease.worker.as_mut() else {
+                            return Err(PythonUdsError::Process(
+                                "Python worker was not created".into(),
+                            ));
+                        };
+                        exchange(worker, &inner, &source, id, &call, &thread_ctx)
                     })();
                     if !matches!(
                         &result,

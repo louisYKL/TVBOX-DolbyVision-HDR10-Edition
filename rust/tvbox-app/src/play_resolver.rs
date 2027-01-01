@@ -2,6 +2,7 @@
 //! JSON parse endpoints; WebView sniffer and arbitrary Java parser plug-ins are
 //! separate compatibility inputs, never approximated by guessing media URLs.
 
+use regex::Regex;
 use serde_json::Value;
 use std::fmt;
 
@@ -229,8 +230,21 @@ pub fn purify_m3u8(base_url: &str, body: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn resolve(
+    result: Value,
+    parsers: Option<&Value>,
+    http: &ReqwestTransport,
+    token: CancellationToken,
+) -> Result<Value, String> {
+    resolve_with_rules(result, parsers, None, http, token)
+}
+
+/// Resolve a parser result while applying the subscription's host sniff rules.
+/// The four argument `resolve` entry point remains available for callers that
+/// do not have the full subscription document.
+pub fn resolve_with_rules(
     mut result: Value,
     parsers: Option<&Value>,
+    rules: Option<&Value>,
     http: &ReqwestTransport,
     token: CancellationToken,
 ) -> Result<Value, String> {
@@ -340,7 +354,7 @@ pub fn resolve(
             if !(200..=299).contains(&response.status()) {
                 return Err(format!("解析返回 HTTP {}", response.status()));
             }
-            let decoded = decode_parser_response(response.body(), &target)?;
+            let decoded = decode_parser_response_with_rules(response.body(), &target, rules, &url)?;
             let decoded = decoded
                 .get("data")
                 .filter(|value| value.is_object())
@@ -381,7 +395,17 @@ pub fn resolve(
 /// fallback for parser endpoints that return a player page. The fallback only
 /// returns explicit media attributes or absolute URLs with a media extension,
 /// which avoids treating arbitrary page links as playable streams.
+#[cfg(test)]
 fn decode_parser_response(body: &[u8], base_url: &str) -> Result<Value, String> {
+    decode_parser_response_with_rules(body, base_url, None, base_url)
+}
+
+fn decode_parser_response_with_rules(
+    body: &[u8],
+    base_url: &str,
+    rules: Option<&Value>,
+    page_url: &str,
+) -> Result<Value, String> {
     if let Ok(value) = serde_json::from_slice::<Value>(body) {
         if let Some(url) = value.as_str().filter(|url| !url.is_empty()) {
             return Ok(serde_json::json!({ "url": url }));
@@ -406,7 +430,7 @@ fn decode_parser_response(body: &[u8], base_url: &str) -> Result<Value, String> 
         let selector = scraper::Selector::parse(selector).map_err(|_| "解析选择器无效")?;
         for element in document.select(&selector) {
             if let Some(value) = element.value().attr(attr) {
-                if let Some(url) = resolve_media_url(value, base_url) {
+                if let Some(url) = resolve_media_url_with_rules(value, base_url, rules, page_url) {
                     return Ok(serde_json::json!({ "url": url }));
                 }
             }
@@ -432,7 +456,7 @@ fn decode_parser_response(body: &[u8], base_url: &str) -> Result<Value, String> 
             })
             .unwrap_or(tail.len());
         let candidate = tail[..end].trim_end_matches([';', ',', ')']);
-        if let Some(url) = resolve_media_url(candidate, base_url) {
+        if let Some(url) = resolve_media_url_with_rules(candidate, base_url, rules, page_url) {
             return Ok(serde_json::json!({ "url": url }));
         }
         offset = begin.saturating_add(end.max(1));
@@ -440,7 +464,12 @@ fn decode_parser_response(body: &[u8], base_url: &str) -> Result<Value, String> 
     Err("解析 HTML 未找到媒体 URL".into())
 }
 
-fn resolve_media_url(value: &str, base_url: &str) -> Option<String> {
+fn resolve_media_url_with_rules(
+    value: &str,
+    base_url: &str,
+    rules: Option<&Value>,
+    page_url: &str,
+) -> Option<String> {
     let url = match url::Url::parse(value) {
         Ok(url) => url,
         Err(_) => url::Url::parse(base_url).ok()?.join(value).ok()?,
@@ -458,7 +487,111 @@ fn resolve_media_url(value: &str, base_url: &str) -> Option<String> {
     .any(|suffix| lower.contains(suffix))
         || value.contains("stream")
         || value.contains("playurl");
-    media.then(|| value.to_owned())
+    if media || host_rule_matches(value, base_url, page_url, rules) {
+        Some(value.to_owned())
+    } else {
+        None
+    }
+}
+
+fn host_rule_matches(
+    candidate: &str,
+    base_url: &str,
+    page_url: &str,
+    rules: Option<&Value>,
+) -> bool {
+    let Some(rules) = rules.and_then(Value::as_array) else {
+        return false;
+    };
+    let candidate_host = url::Url::parse(candidate)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase));
+    let page_host = url::Url::parse(page_url)
+        .or_else(|_| url::Url::parse(base_url))
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase));
+    for rule in rules.iter().take(128) {
+        let hosts = rule.get("hosts").and_then(Value::as_array).map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_ascii_lowercase)
+                .collect::<Vec<_>>()
+        });
+        let host = rule
+            .get("host")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase);
+        let matches_host = hosts.as_ref().is_some_and(|values| {
+            values.iter().any(|value| {
+                value == "*"
+                    || page_host.as_deref() == Some(value.as_str())
+                    || candidate_host.as_deref() == Some(value.as_str())
+            })
+        }) || host.as_deref().is_some_and(|value| {
+            value == "*"
+                || page_host.as_deref() == Some(value)
+                || candidate_host.as_deref() == Some(value)
+        });
+        if !matches_host {
+            continue;
+        }
+        if matches_all_patterns(rule.get("filter"), candidate)
+            || matches_any_pattern(rule.get("regex"), candidate)
+        {
+            continue;
+        }
+        if let Some(groups) = rule.get("rule").and_then(Value::as_array) {
+            if groups.is_empty() {
+                continue;
+            }
+            if groups.iter().any(|group| {
+                group.as_array().is_some_and(|patterns| {
+                    !patterns.is_empty()
+                        && patterns.iter().all(|pattern| {
+                            pattern
+                                .as_str()
+                                .is_some_and(|pattern| pattern_matches(pattern, candidate))
+                        })
+                })
+            }) || groups.iter().filter_map(Value::as_str).count() == groups.len()
+                && groups
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .all(|pattern| pattern_matches(pattern, candidate))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn matches_any_pattern(value: Option<&Value>, candidate: &str) -> bool {
+    value.and_then(Value::as_array).is_some_and(|patterns| {
+        patterns
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|pattern| pattern_matches(pattern, candidate))
+    })
+}
+
+fn matches_all_patterns(value: Option<&Value>, candidate: &str) -> bool {
+    let Some(patterns) = value.and_then(Value::as_array) else {
+        return false;
+    };
+    !patterns.is_empty()
+        && patterns.iter().filter_map(Value::as_str).count() == patterns.len()
+        && patterns
+            .iter()
+            .filter_map(Value::as_str)
+            .all(|pattern| pattern_matches(pattern, candidate))
+}
+
+fn pattern_matches(pattern: &str, candidate: &str) -> bool {
+    Regex::new(pattern)
+        .map(|regex| regex.is_match(candidate))
+        .unwrap_or_else(|_| candidate.contains(pattern))
 }
 
 #[cfg(test)]

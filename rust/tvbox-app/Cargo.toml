@@ -22,6 +22,7 @@ sha1 = "=0.10.6"
 md4 = "=0.11.0"
 jni = { version = "=0.21.1", default-features = false }
 scraper = { version = "=0.24.0", default-features = false }
+regex = "=1.13.2"
 html5ever = "=0.35.0"
 cssparser = "=0.35.0"
 quick-xml = "=0.37.5"

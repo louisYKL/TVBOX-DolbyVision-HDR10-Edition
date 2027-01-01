@@ -638,7 +638,7 @@ fn parse_timing_line(
     let parse_timestamp = match format {
         SubtitleFormat::Srt => parse_srt_timestamp,
         SubtitleFormat::Vtt => parse_vtt_timestamp,
-        SubtitleFormat::Ass | SubtitleFormat::Pgs => unreachable!(),
+        SubtitleFormat::Ass | SubtitleFormat::Pgs => return Err(ParseError::InvalidCue),
     };
     let start = parse_timestamp(start_text).ok_or(ParseError::InvalidTimestamp)?;
     let end = parse_timestamp(end_text).ok_or(ParseError::InvalidTimestamp)?;

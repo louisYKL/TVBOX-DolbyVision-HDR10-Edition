@@ -8,7 +8,7 @@ use crate::shell::TvboxShellSnapshot;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DrawResult {
     Complete,
     /// Submitted frame with an active finite focus/press transition. Retain only
@@ -80,10 +80,7 @@ impl<T: FrameTarget> RenderWorker<T> {
         if state.stopping {
             return;
         }
-        state.submitted = state
-            .submitted
-            .checked_add(1)
-            .expect("frame sequence exhausted");
+        state.submitted = state.submitted.saturating_add(1);
         let sequence = state.submitted;
         state.pending = Some(Job {
             target,
@@ -142,6 +139,7 @@ impl<T: FrameTarget> Drop for RenderWorker<T> {
 fn render_loop<T: FrameTarget>(shared: Arc<Shared<T>>) {
     // Owner (including !Send EGL/GL state) is born and destroyed on this thread.
     let mut owner = T::Owner::default();
+    crate::ndk::android_log("render thread started");
     loop {
         let command = {
             let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -166,6 +164,7 @@ fn render_loop<T: FrameTarget>(shared: Arc<Shared<T>>) {
             }
         };
         let Some(mut job) = command else {
+            crate::ndk::android_log("render reset");
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| T::reset(&mut owner)));
             let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
             state.reset = false;
@@ -174,12 +173,17 @@ fn render_loop<T: FrameTarget>(shared: Arc<Shared<T>>) {
             continue;
         };
         let sequence = job.sequence;
+        crate::ndk::android_log(&format!(
+            "render job seq={} surface={}x{}",
+            sequence, job.snapshot.surface_width, job.snapshot.surface_height
+        ));
         // Host/test panics must not strand a Surface destruction waiter. Android
         // release builds use panic=abort; platform callbacks must never panic.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             job.target.render(&job.snapshot, &mut owner)
         }))
         .unwrap_or(DrawResult::Failed);
+        crate::ndk::android_log(&format!("render result seq={} {:?}", sequence, result));
         if result == DrawResult::Retry || result == DrawResult::Animate {
             let animate = result == DrawResult::Animate;
             let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());

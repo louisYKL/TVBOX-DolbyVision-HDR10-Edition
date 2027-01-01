@@ -181,10 +181,16 @@ impl CpuPool {
             let handle = thread::Builder::new()
                 .name(format!("tvbox-cpu-worker-{index}"))
                 .stack_size(stack_size)
-                .spawn(move || worker_loop(worker_shared))
-                .expect("failed to spawn tvbox CPU worker");
+                .spawn(move || worker_loop(worker_shared));
+            // Thread creation can fail under Android process limits. Keep the
+            // pool usable with the workers that did start and fall back to
+            // inline execution when none could be created.
+            let Ok(handle) = handle else {
+                break;
+            };
             workers.push(handle);
         }
+        let worker_count = workers.len();
         Self {
             shared,
             workers,
@@ -247,7 +253,7 @@ impl CpuPool {
                 .unwrap_or_else(|p| p.into_inner());
             guard = next;
         }
-        guard.take().expect("result checked")
+        guard.take().ok_or(CpuPoolError::Shutdown)?
     }
 
     fn is_worker_thread(&self) -> bool {

@@ -91,22 +91,55 @@ pub fn parse_compact_tracker_peers(body: &[u8]) -> Result<Vec<SocketAddr>, Downl
         return Err(DownloadParseError::TrailingBytes);
     }
     let dict = as_dict(&value)?;
-    let peers4 = dict.get(b"peers".as_slice()).map(bytes).transpose()?;
-    let peers6 = dict.get(b"peers6".as_slice()).map(bytes).transpose()?;
+    // BEP 23 compact peers are preferred, but older HTTP trackers may return
+    // the original list of dictionaries. Accept both forms so a valid tracker
+    // response does not get rejected solely because it omitted `compact=1`.
+    let peers4 = dict.get(b"peers".as_slice());
+    let peers6 = dict.get(b"peers6".as_slice());
     if peers4.is_none() && peers6.is_none() {
-        return Err(DownloadParseError::Invalid("tracker has no compact peers"));
+        if let Some(BValue::Bytes(reason)) = dict.get(b"failure reason".as_slice()) {
+            return Err(DownloadParseError::Invalid(if reason.is_empty() {
+                "tracker returned an error"
+            } else {
+                "tracker returned a failure reason"
+            }));
+        }
+        return Err(DownloadParseError::Invalid("tracker has no peers"));
     }
-    let count4 = peers4.map_or(0, |value| value.len() / 6);
-    let count6 = peers6.map_or(0, |value| value.len() / 18);
-    if peers4.is_some_and(|value| value.len() % 6 != 0)
-        || peers6.is_some_and(|value| value.len() % 18 != 0)
-        || count4.saturating_add(count6) > 4096
-    {
-        return Err(DownloadParseError::Invalid("invalid compact peer list"));
-    }
-    let mut output = Vec::with_capacity(count4 + count6);
-    if let Some(peers) = peers4 {
-        for chunk in peers.chunks_exact(6) {
+    let mut output = Vec::with_capacity(4096);
+    if let Some(BValue::List(entries)) = peers4 {
+        for entry in entries.iter().take(4096) {
+            let entry = as_dict(entry)?;
+            let host = bytes_string(
+                entry
+                    .get(b"ip".as_slice())
+                    .ok_or(DownloadParseError::Invalid("tracker peer has no address"))?,
+            )?;
+            let port = integer(
+                entry
+                    .get(b"port".as_slice())
+                    .ok_or(DownloadParseError::Invalid("tracker peer has no port"))?,
+            )?;
+            if !(1..=u16::MAX as i64).contains(&port) || host.is_empty() || host.len() > 255 {
+                continue;
+            }
+            let address = host
+                .parse::<IpAddr>()
+                .ok()
+                .map(|ip| SocketAddr::new(ip, port as u16))
+                .or_else(|| (host.as_str(), port as u16).to_socket_addrs().ok()?.next());
+            if let Some(address) = address {
+                if !output.contains(&address) {
+                    output.push(address);
+                }
+            }
+        }
+    } else if let Some(value) = peers4 {
+        let peers4 = bytes(value)?;
+        if peers4.len() % 6 != 0 {
+            return Err(DownloadParseError::Invalid("invalid compact peer list"));
+        }
+        for chunk in peers4.chunks_exact(6) {
             let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
             let port = u16::from_be_bytes([chunk[4], chunk[5]]);
             if port != 0 {
@@ -114,14 +147,31 @@ pub fn parse_compact_tracker_peers(body: &[u8]) -> Result<Vec<SocketAddr>, Downl
             }
         }
     }
-    if let Some(peers) = peers6 {
-        for chunk in peers.chunks_exact(18) {
-            let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&chunk[..16]).unwrap());
+    if let Some(value) = peers6 {
+        let peers6 = bytes(value)?;
+        if peers6.len() % 18 != 0 {
+            return Err(DownloadParseError::Invalid("invalid compact peer list"));
+        }
+        for chunk in peers6.chunks_exact(18) {
+            let ip = Ipv6Addr::from(
+                <[u8; 16]>::try_from(&chunk[..16])
+                    .map_err(|_| DownloadParseError::Invalid("invalid IPv6 peer"))?,
+            );
             let port = u16::from_be_bytes([chunk[16], chunk[17]]);
             if port != 0 {
                 output.push(SocketAddr::new(IpAddr::V6(ip), port));
             }
         }
+    }
+    if output.len() > 4096 {
+        output.truncate(4096);
+    }
+    output.sort_unstable();
+    output.dedup();
+    if output.is_empty() {
+        return Err(DownloadParseError::Invalid(
+            "tracker returned no usable peers",
+        ));
     }
     Ok(output)
 }
@@ -228,8 +278,16 @@ fn query_udp_tracker(
         .recv_from(&mut response)
         .map_err(|_| DownloadParseError::Invalid("UDP tracker connect timeout"))?;
     if received < 16
-        || u32::from_be_bytes(response[..4].try_into().unwrap()) != 0
-        || u32::from_be_bytes(response[4..8].try_into().unwrap()) != transaction
+        || u32::from_be_bytes(
+            response[..4]
+                .try_into()
+                .map_err(|_| DownloadParseError::Invalid("invalid UDP tracker response"))?,
+        ) != 0
+        || u32::from_be_bytes(
+            response[4..8]
+                .try_into()
+                .map_err(|_| DownloadParseError::Invalid("invalid UDP tracker response"))?,
+        ) != transaction
     {
         return Err(DownloadParseError::Invalid(
             "invalid UDP tracker connect response",
@@ -259,8 +317,16 @@ fn query_udp_tracker(
         .recv_from(&mut response)
         .map_err(|_| DownloadParseError::Invalid("UDP tracker announce timeout"))?;
     if received < 20
-        || u32::from_be_bytes(response[..4].try_into().unwrap()) != 1
-        || u32::from_be_bytes(response[4..8].try_into().unwrap()) != transaction
+        || u32::from_be_bytes(
+            response[..4]
+                .try_into()
+                .map_err(|_| DownloadParseError::Invalid("invalid UDP tracker response"))?,
+        ) != 1
+        || u32::from_be_bytes(
+            response[4..8]
+                .try_into()
+                .map_err(|_| DownloadParseError::Invalid("invalid UDP tracker response"))?,
+        ) != transaction
     {
         return Err(DownloadParseError::Invalid(
             "invalid UDP tracker announce response",
@@ -273,8 +339,14 @@ fn query_udp_tracker(
     let mut output = Vec::new();
     if address.is_ipv6() {
         for chunk in peers.chunks_exact(18) {
-            let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&chunk[..16]).unwrap());
-            let port = u16::from_be_bytes(<[u8; 2]>::try_from(&chunk[16..]).unwrap());
+            let ip = Ipv6Addr::from(
+                <[u8; 16]>::try_from(&chunk[..16])
+                    .map_err(|_| DownloadParseError::Invalid("invalid IPv6 peer"))?,
+            );
+            let port = u16::from_be_bytes(
+                <[u8; 2]>::try_from(&chunk[16..])
+                    .map_err(|_| DownloadParseError::Invalid("invalid peer port"))?,
+            );
             if port != 0 {
                 output.push(SocketAddr::new(IpAddr::V6(ip), port));
             }
@@ -339,6 +411,33 @@ fn ftp_response(reader: &mut BufReader<TcpStream>) -> Result<String, DownloadPar
     Ok(line)
 }
 
+fn ftp_pasv_address(response: &str) -> Option<SocketAddr> {
+    let body = response.split_once('(')?.1.split_once(')')?.0;
+    let values = body
+        .split(',')
+        .filter_map(|value| value.trim().parse::<u16>().ok())
+        .collect::<Vec<_>>();
+    if values.len() != 6 || values[..4].iter().any(|value| *value > 255) {
+        return None;
+    }
+    Some(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(
+            values[0] as u8,
+            values[1] as u8,
+            values[2] as u8,
+            values[3] as u8,
+        )),
+        values[4].checked_mul(256)?.checked_add(values[5])?,
+    ))
+}
+
+fn ftp_epsv_port(response: &str) -> Option<u16> {
+    let body = response.split_once('(')?.1.split_once(')')?.0;
+    let delimiter = body.chars().next()?;
+    let port = body.split(delimiter).nth(3)?;
+    port.parse().ok()
+}
+
 fn ftp_download(url: &Url, token: CancellationToken) -> Result<Vec<u8>, DownloadParseError> {
     let host = url
         .host_str()
@@ -391,29 +490,29 @@ fn ftp_download(url: &Url, token: CancellationToken) -> Result<Vec<u8>, Download
         .write_all(b"TYPE I\r\n")
         .map_err(|_| DownloadParseError::Invalid("FTP TYPE failed"))?;
     let _ = ftp_response(&mut reader)?;
-    stream
-        .write_all(b"PASV\r\n")
-        .map_err(|_| DownloadParseError::Invalid("FTP PASV failed"))?;
-    let response = ftp_response(&mut reader)?;
-    let values = response
-        .split_once('(')
-        .and_then(|(_, rest)| rest.split_once(')'))
-        .map(|(body, _)| {
-            body.split(',')
-                .filter_map(|value| value.trim().parse::<u16>().ok())
-                .collect::<Vec<_>>()
-        })
-        .filter(|values| values.len() == 6)
-        .ok_or(DownloadParseError::Invalid("FTP PASV response invalid"))?;
-    let data_address = SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::new(
-            values[0] as u8,
-            values[1] as u8,
-            values[2] as u8,
-            values[3] as u8,
-        )),
-        values[4] * 256 + values[5],
-    );
+    let data_address = {
+        stream
+            .write_all(b"PASV\r\n")
+            .map_err(|_| DownloadParseError::Invalid("FTP PASV failed"))?;
+        match ftp_response(&mut reader)
+            .ok()
+            .and_then(|response| ftp_pasv_address(&response))
+        {
+            Some(address) => address,
+            None => {
+                // IPv6 servers commonly reject PASV and require EPSV. Keep
+                // the control connection's address so the data socket stays
+                // on the same host while accepting the server supplied port.
+                stream
+                    .write_all(b"EPSV\r\n")
+                    .map_err(|_| DownloadParseError::Invalid("FTP EPSV failed"))?;
+                let response = ftp_response(&mut reader)?;
+                let port = ftp_epsv_port(&response)
+                    .ok_or(DownloadParseError::Invalid("FTP EPSV response invalid"))?;
+                SocketAddr::new(address.ip(), port)
+            }
+        }
+    };
     let mut data = TcpStream::connect_timeout(&data_address, std::time::Duration::from_secs(8))
         .map_err(|_| DownloadParseError::Invalid("FTP data connection failed"))?;
     data.set_read_timeout(Some(std::time::Duration::from_secs(8)))
@@ -978,7 +1077,11 @@ fn read_ed2k_frame(stream: &mut TcpStream) -> Result<(u8, u8, Vec<u8>), Download
     stream
         .read_exact(&mut header)
         .map_err(|_| DownloadParseError::Invalid("ed2k peer frame header failed"))?;
-    let length = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
+    let length = u32::from_le_bytes(
+        header[1..5]
+            .try_into()
+            .map_err(|_| DownloadParseError::Invalid("invalid ed2k frame header"))?,
+    ) as usize;
     if !(1..=ED2K_MAX_FRAME_BYTES).contains(&length) {
         return Err(DownloadParseError::Invalid("ed2k peer frame is oversized"));
     }
@@ -1109,13 +1212,29 @@ fn request_ed2k_range(
         }
         let (part_start, part_end) = if opcode == 0xa2 {
             (
-                u64::from_le_bytes(body[16..24].try_into().unwrap()),
-                u64::from_le_bytes(body[24..32].try_into().unwrap()),
+                u64::from_le_bytes(
+                    body[16..24]
+                        .try_into()
+                        .map_err(|_| DownloadParseError::Invalid("invalid ed2k range"))?,
+                ),
+                u64::from_le_bytes(
+                    body[24..32]
+                        .try_into()
+                        .map_err(|_| DownloadParseError::Invalid("invalid ed2k range"))?,
+                ),
             )
         } else {
             (
-                u64::from(u32::from_le_bytes(body[16..20].try_into().unwrap())),
-                u64::from(u32::from_le_bytes(body[20..24].try_into().unwrap())),
+                u64::from(u32::from_le_bytes(
+                    body[16..20]
+                        .try_into()
+                        .map_err(|_| DownloadParseError::Invalid("invalid ed2k range"))?,
+                )),
+                u64::from(u32::from_le_bytes(
+                    body[20..24]
+                        .try_into()
+                        .map_err(|_| DownloadParseError::Invalid("invalid ed2k range"))?,
+                )),
             )
         };
         if part_end <= part_start || part_start >= end || part_end <= start {
@@ -1261,7 +1380,11 @@ fn query_ed2k_peer_sources(
         if !(1..=4).contains(&version) {
             continue;
         }
-        let count = usize::from(u16::from_le_bytes(body[17..19].try_into().unwrap())).min(64);
+        let count =
+            usize::from(u16::from_le_bytes(body[17..19].try_into().map_err(
+                |_| DownloadParseError::Invalid("invalid ed2k source list"),
+            )?))
+            .min(64);
         let entry_size = match version {
             1 => 12,
             2 | 3 => 28,
@@ -1272,12 +1395,18 @@ fn query_ed2k_peer_sources(
         let mut cursor = &body[19..];
         let mut output = Vec::with_capacity(count);
         for _ in 0..count {
-            let client_id = u32::from_le_bytes(cursor[..4].try_into().unwrap());
+            let client_id = u32::from_le_bytes(
+                cursor[..4]
+                    .try_into()
+                    .map_err(|_| DownloadParseError::Invalid("invalid ed2k source"))?,
+            );
             let ip = if client_id < 0x0100_0000 {
                 // Low-ID peers require callback through their server. The
                 // advertised server address is the next four bytes in the
                 // source record, while the direct TCP port remains bytes 4..6.
-                cursor[6..10].try_into().unwrap()
+                cursor[6..10]
+                    .try_into()
+                    .map_err(|_| DownloadParseError::Invalid("invalid ed2k source"))?
             } else if version < 3 {
                 client_id.to_le_bytes()
             } else {
@@ -1285,7 +1414,11 @@ fn query_ed2k_peer_sources(
             };
             let address = SocketAddr::new(
                 IpAddr::V4(Ipv4Addr::from(ip)),
-                u16::from_le_bytes(cursor[4..6].try_into().unwrap()),
+                u16::from_le_bytes(
+                    cursor[4..6]
+                        .try_into()
+                        .map_err(|_| DownloadParseError::Invalid("invalid ed2k source"))?,
+                ),
             );
             cursor = &cursor[entry_size..];
             if address.port() != 0 && !output.contains(&address) && address != source {
@@ -1425,8 +1558,16 @@ fn query_ed2k_server_sources(
             if cursor.len() < 6 {
                 break;
             }
-            let client_id = u32::from_le_bytes(cursor[..4].try_into().unwrap());
-            let port = u16::from_le_bytes(cursor[4..6].try_into().unwrap());
+            let client_id = u32::from_le_bytes(
+                cursor[..4]
+                    .try_into()
+                    .map_err(|_| DownloadParseError::Invalid("invalid ed2k server source"))?,
+            );
+            let port = u16::from_le_bytes(
+                cursor[4..6]
+                    .try_into()
+                    .map_err(|_| DownloadParseError::Invalid("invalid ed2k server source"))?,
+            );
             cursor = &cursor[6..];
             if port == 0 {
                 continue;
@@ -1659,8 +1800,16 @@ fn download_piece_from_peer(
             0 => return Err(DownloadParseError::Invalid("torrent peer choked")),
             1 => unchoked = true,
             7 if message.len() >= 9 => {
-                let index = u32::from_be_bytes(message[1..5].try_into().unwrap());
-                let begin = u32::from_be_bytes(message[5..9].try_into().unwrap()) as usize;
+                let index = u32::from_be_bytes(
+                    message[1..5]
+                        .try_into()
+                        .map_err(|_| DownloadParseError::Invalid("invalid torrent piece"))?,
+                );
+                let begin = u32::from_be_bytes(
+                    message[5..9]
+                        .try_into()
+                        .map_err(|_| DownloadParseError::Invalid("invalid torrent piece"))?,
+                ) as usize;
                 if index == piece_index && begin < piece_length {
                     let data = &message[9..];
                     let expected = std::cmp::min(16 * 1024, piece_length - begin);
@@ -1904,7 +2053,11 @@ pub fn parse_torrent(input: &[u8]) -> Result<TorrentMeta, DownloadParseError> {
     }
     let mut pieces = Vec::with_capacity(piece_bytes.len() / 20);
     for chunk in piece_bytes.chunks_exact(20) {
-        pieces.push(chunk.try_into().expect("chunks_exact has fixed size"));
+        pieces.push(
+            chunk
+                .try_into()
+                .map_err(|_| DownloadParseError::Invalid("invalid torrent piece hashes"))?,
+        );
     }
     let mut files = Vec::new();
     let total_length = if let Some(length) = info_dict.get(b"length".as_slice()) {
@@ -2311,5 +2464,14 @@ mod tests {
             parse_compact_tracker_peers(body),
             Err(DownloadParseError::Invalid("invalid compact peer list"))
         ));
+    }
+
+    #[test]
+    fn accepts_legacy_noncompact_tracker_peers() {
+        let body = b"d5:peersld2:ip9:127.0.0.14:porti6881eeee";
+        assert_eq!(
+            parse_compact_tracker_peers(body).unwrap(),
+            vec!["127.0.0.1:6881".parse().unwrap()]
+        );
     }
 }

@@ -40,7 +40,8 @@ pub fn search_url(query: &str, page: u32) -> Result<String, SubtitleSearchError>
     if !(1..=10_000).contains(&page) {
         return Err(SubtitleSearchError::InvalidPage);
     }
-    let mut url = Url::parse("https://secure.assrt.net/sub/").unwrap();
+    let mut url = Url::parse("https://secure.assrt.net/sub/")
+        .map_err(|_| SubtitleSearchError::InvalidLink)?;
     url.query_pairs_mut()
         .append_pair("searchword", query)
         .append_pair("sort", "rank")
@@ -54,7 +55,8 @@ pub fn parse_search_html(html: &str, page: u32) -> Result<SubtitleSearchPage, Su
         return Err(SubtitleSearchError::HtmlTooLarge);
     }
     let document = Html::parse_document(html);
-    let item_selector = Selector::parse(".resultcard .sublist_box_title a.introtitle").unwrap();
+    let item_selector = Selector::parse(".resultcard .sublist_box_title a.introtitle")
+        .map_err(|_| SubtitleSearchError::InvalidLink)?;
     let mut items = Vec::new();
     for element in document.select(&item_selector).take(MAX_RESULTS) {
         let Some(url) = assrt_link(element.value().attr("href")) else {
@@ -79,7 +81,8 @@ pub fn parse_search_html(html: &str, page: u32) -> Result<SubtitleSearchPage, Su
             is_zip: true,
         });
     }
-    let pages_selector = Selector::parse(".pagelinkcard a").unwrap();
+    let pages_selector =
+        Selector::parse(".pagelinkcard a").map_err(|_| SubtitleSearchError::InvalidLink)?;
     let total_pages = document
         .select(&pages_selector)
         .filter_map(|item| {
@@ -106,7 +109,8 @@ pub fn parse_detail_html(html: &str) -> Result<Vec<SubtitleSearchItem>, Subtitle
         return Err(SubtitleSearchError::HtmlTooLarge);
     }
     let document = Html::parse_document(html);
-    let file_selector = Selector::parse("#detail-filelist .waves-effect").unwrap();
+    let file_selector = Selector::parse("#detail-filelist .waves-effect")
+        .map_err(|_| SubtitleSearchError::InvalidLink)?;
     let mut result = Vec::new();
     for item in document.select(&file_selector).take(MAX_RESULTS) {
         let Some(onclick) = item.value().attr("onclick") else {
@@ -115,7 +119,8 @@ pub fn parse_detail_html(html: &str) -> Result<Vec<SubtitleSearchItem>, Subtitle
         let Some((id, token, name)) = parse_onthefly(onclick) else {
             continue;
         };
-        let label_selector = Selector::parse("#filelist-name").unwrap();
+        let label_selector =
+            Selector::parse("#filelist-name").map_err(|_| SubtitleSearchError::InvalidLink)?;
         let label = item
             .select(&label_selector)
             .next()
@@ -131,7 +136,8 @@ pub fn parse_detail_html(html: &str) -> Result<Vec<SubtitleSearchItem>, Subtitle
     if !result.is_empty() {
         return Ok(result);
     }
-    let download_selector = Selector::parse(".download a#btn_download").unwrap();
+    let download_selector = Selector::parse(".download a#btn_download")
+        .map_err(|_| SubtitleSearchError::InvalidLink)?;
     let Some(href) = document
         .select(&download_selector)
         .next()

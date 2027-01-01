@@ -170,7 +170,9 @@ impl Drop for CpuPermit {
     fn drop(&mut self) {
         let last = HELD.with(|held| {
             let mut held = held.borrow_mut();
-            let count = held.get_mut(&self.key).expect("CPU permit owner");
+            let Some(count) = held.get_mut(&self.key) else {
+                return false;
+            };
             *count -= 1;
             if *count == 0 {
                 held.remove(&self.key);

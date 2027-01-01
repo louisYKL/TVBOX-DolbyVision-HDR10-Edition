@@ -105,9 +105,49 @@ fn fill_rect(
     }
 }
 
+fn render_shell_rgb565(
+    snapshot: &TvboxShellSnapshot,
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    stride_pixels: usize,
+) -> bool {
+    let Some(pixel_count) = stride_pixels.checked_mul(height) else {
+        return false;
+    };
+    // The temporary source remains RGBA8888 before conversion to RGB565.
+    let Some(byte_len) = pixel_count.checked_mul(4) else {
+        return false;
+    };
+    // RGB565 is still used by several Android TV NativeActivity themes. Keep
+    // the existing bounded scene rasterizer and convert its small shell frame
+    // once, instead of rejecting the only producer format and leaving a black
+    // window when the SurfaceControl overlay is unavailable.
+    let mut rgba = vec![0u8; byte_len];
+    if !render_shell_rgba(snapshot, &mut rgba, width, height, stride_pixels) {
+        return false;
+    }
+    for y in 0..height {
+        for x in 0..width {
+            let src = (y * stride_pixels + x) * 4;
+            let dst = (y * stride_pixels + x) * 2;
+            if dst + 1 >= pixels.len() || src + 3 >= rgba.len() {
+                return false;
+            }
+            let r = (rgba[src] as u16 >> 3) << 11;
+            let g = (rgba[src + 1] as u16 >> 2) << 5;
+            let b = rgba[src + 2] as u16 >> 3;
+            let value = r | g | b;
+            pixels[dst] = value as u8;
+            pixels[dst + 1] = (value >> 8) as u8;
+        }
+    }
+    true
+}
+
 #[cfg(target_os = "android")]
 pub mod android {
-    use super::render_shell_rgba;
+    use super::{render_shell_rgb565, render_shell_rgba};
     use crate::ndk::{ANativeWindow_lock, ANativeWindow_unlockAndPost, NativeWindowBuffer};
     use crate::shell::{tvbox_shell_snapshot, TvboxShellSnapshot};
     use std::ffi::c_void;
@@ -153,11 +193,22 @@ pub mod android {
             reserved: [0; 6],
         };
         if unsafe { ANativeWindow_lock(window, &mut buffer, std::ptr::null_mut()) } != 0 {
+            crate::ndk::android_log("CPU window lock failed");
             return false;
         }
         let _locked = LockedWindow(window);
+        crate::ndk::android_log(&format!(
+            "CPU window buffer {}x{} stride={} format={} bits={:p}",
+            buffer.width, buffer.height, buffer.stride, buffer.format, buffer.bits
+        ));
         if !buffer.bits.is_null()
-            && buffer.format == 1
+            // Android TV devices commonly expose RGBX_8888 (format 2) even
+            // when the activity requests an opaque fullscreen surface.  The
+            // RGB channels have the same four byte layout as RGBA_8888, and
+            // the unused X byte can safely receive the renderer's alpha.
+            // Rejecting format 2 leaves a successfully locked window black
+            // whenever the GPU child renderer is unavailable.
+            && (buffer.format == 1 || buffer.format == 2 || buffer.format == 4)
             && buffer.width > 0
             && buffer.height > 0
             && buffer.stride >= buffer.width
@@ -165,14 +216,19 @@ pub mod android {
             let w = buffer.width as usize;
             let h = buffer.height as usize;
             let stride = buffer.stride as usize;
+            let bytes_per_pixel = if buffer.format == 4 { 2 } else { 4 };
             if let Some(byte_len) = stride
                 .checked_mul(h)
-                .and_then(|v| v.checked_mul(4))
+                .and_then(|v| v.checked_mul(bytes_per_pixel))
                 .filter(|len| *len <= isize::MAX as usize)
             {
                 let slice =
                     unsafe { std::slice::from_raw_parts_mut(buffer.bits.cast::<u8>(), byte_len) };
-                render_shell_rgba(snapshot, slice, w, h, stride)
+                if buffer.format == 4 {
+                    render_shell_rgb565(snapshot, slice, w, h, stride)
+                } else {
+                    render_shell_rgba(snapshot, slice, w, h, stride)
+                }
             } else {
                 false
             }

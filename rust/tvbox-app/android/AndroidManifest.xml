@@ -1,12 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.github.tvbox.osc"
-    android:versionCode="30023"
-    android:versionName="0.3.23">
+    android:versionCode="30024"
+    android:versionName="0.3.24">
 
     <uses-sdk
         android:minSdkVersion="29"
         android:targetSdkVersion="34" />
+
+    <!-- Android 11+ package visibility for the legacy external-player routes. -->
+    <queries>
+        <package android:name="com.brouken.player" />
+        <package android:name="com.mxtech.videoplayer.pro" />
+        <package android:name="com.mxtech.videoplayer.ad" />
+        <package android:name="xyz.re.player.ex" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="video/*" />
+        </intent>
+    </queries>
 
     <uses-feature
         android:name="android.software.leanback"
@@ -25,18 +37,21 @@
         android:banner="@drawable/app_banner"
         android:extractNativeLibs="true"
         android:hasCode="false"
+        android:hardwareAccelerated="true"
         android:icon="@drawable/app_icon"
         android:label="@string/app_name"
         android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
+        android:theme="@style/TvBoxTheme"
         android:usesCleartextTraffic="true">
 
         <activity
             android:name="android.app.NativeActivity"
-            android:configChanges="orientation|keyboardHidden|screenSize|uiMode"
+            android:colorMode="hdr"
+            android:configChanges="orientation|keyboardHidden|screenLayout|screenSize|smallestScreenSize|uiMode|density"
             android:exported="true"
             android:label="@string/app_name"
+            android:resizeableActivity="true"
             android:screenOrientation="sensorLandscape">
             <meta-data
                 android:name="android.app.lib_name"

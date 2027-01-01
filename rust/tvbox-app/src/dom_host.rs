@@ -194,7 +194,7 @@ impl<H: QuickJsHost> QuickJsHost for DomHost<H> {
                     }
                     Value::Array(rows)
                 }
-                _ => unreachable!(),
+                _ => return Err(failed("unsupported DOM operation")),
             }
         };
         // Count JSON escaping too, without allocating another serialized copy.
@@ -612,11 +612,14 @@ impl ExtractRule {
         }
         let parts = split_top(rule, "&&")?;
         let (selector, option) = if parts.len() > 1 {
-            let option = parts.last().unwrap().trim();
+            let Some(last_part) = parts.last() else {
+                return Err(failed("missing DOM extraction option"));
+            };
+            let option = last_part.trim();
             if option.is_empty() || option.chars().any(char::is_control) {
                 return Err(failed("empty or invalid DOM extraction option"));
             }
-            let end = rule.len() - parts.last().unwrap().len() - 2;
+            let end = rule.len() - last_part.len() - 2;
             (&rule[..end], Some(option.to_string()))
         } else {
             (rule, None)
@@ -842,7 +845,10 @@ fn legacy_steps(css: &str) -> Result<Vec<Step>> {
         } else if steps.is_empty() {
             steps.push(make_step("*")?);
         }
-        steps.last_mut().unwrap().indexes.push(index);
+        let Some(last) = steps.last_mut() else {
+            return Err(failed("legacy index has no selector"));
+        };
+        last.indexes.push(index);
         start = end;
     }
     let tail = &css[start..];
@@ -1042,7 +1048,10 @@ fn select(doc: &mut Html, rule: &SelectionRule, budget: &mut Budget<'_>) -> Resu
             // Exclusions may have detached a selected root. Preserve those
             // independent request-local subtrees after connected document nodes.
             for &root in &roots {
-                for node in doc.tree.get(root).unwrap().descendants() {
+                let Some(root_node) = doc.tree.get(root) else {
+                    return Err(failed("missing DOM node"));
+                };
+                for node in root_node.descendants() {
                     budget.tick()?;
                     if wanted.contains(&node.id()) && seen.insert(node.id()) {
                         ordered.push(node.id());
@@ -1060,7 +1069,9 @@ fn select(doc: &mut Html, rule: &SelectionRule, budget: &mut Budget<'_>) -> Resu
         for exclusion in &step.excludes {
             let mut removed = HashSet::new();
             for &root in &matched {
-                let node = doc.tree.get(root).unwrap();
+                let Some(node) = doc.tree.get(root) else {
+                    return Err(failed("missing DOM node"));
+                };
                 let scope = ElementRef::wrap(node);
                 for child in node.descendants() {
                     budget.tick()?;
@@ -1075,7 +1086,10 @@ fn select(doc: &mut Html, rule: &SelectionRule, budget: &mut Budget<'_>) -> Resu
             }
             for id in removed {
                 budget.tick()?;
-                doc.tree.get_mut(id).unwrap().detach();
+                let Some(mut node) = doc.tree.get_mut(id) else {
+                    return Err(failed("missing DOM node"));
+                };
+                node.detach();
             }
         }
         roots = matched;
@@ -1159,9 +1173,10 @@ fn extract(html: &str, rule: &ExtractRule, base: &str, budget: &mut Budget<'_>) 
             // Elements.attr uses the first element which has the attribute.
             for id in nodes {
                 budget.tick()?;
-                if let Some(value) =
-                    ElementRef::wrap(doc.tree.get(id).unwrap()).and_then(|e| e.attr(&attribute))
-                {
+                let Some(node) = doc.tree.get(id) else {
+                    return Err(failed("missing DOM node"));
+                };
+                if let Some(value) = ElementRef::wrap(node).and_then(|e| e.attr(&attribute)) {
                     append(&mut result, value, MAX_QUICKJS_JSON_BYTES)?;
                     break;
                 }
@@ -1236,7 +1251,7 @@ fn serialize_node(doc: &Html, id: NodeId, inner: bool, budget: &mut Budget<'_>) 
     let serialized = if id == doc.tree.root().id() {
         serialize(&mut writer, doc, options)
     } else {
-        let element = ElementRef::wrap(doc.tree.get(id).unwrap())
+        let element = ElementRef::wrap(doc.tree.get(id).ok_or_else(|| failed("missing DOM node"))?)
             .ok_or_else(|| failed("not an HTML element"))?;
         serialize(&mut writer, &element, options)
     };
@@ -1305,7 +1320,9 @@ fn text_node(doc: &Html, id: NodeId, budget: &mut Budget<'_>) -> Result<String> 
     let mut stack = vec![(id, false)];
     while let Some((id, closing)) = stack.pop() {
         budget.tick()?;
-        let node = doc.tree.get(id).unwrap();
+        let Some(node) = doc.tree.get(id) else {
+            return Err(failed("missing DOM node"));
+        };
         match node.value() {
             Node::Element(element) => {
                 let name = element.name();

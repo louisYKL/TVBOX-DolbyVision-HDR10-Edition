@@ -51,7 +51,11 @@ pub struct SourceRef<'a> {
 }
 impl<'a> SourceRef<'a> {
     pub fn key(self) -> &'a str {
-        self.fields["key"].as_str().unwrap()
+        // `Subscription::parse` only indexes validated source objects, but a
+        // caller can still hold a `SourceRef` while inspecting a document
+        // produced by an older migration. Returning an empty key keeps the
+        // accessor total if that invariant is ever violated.
+        self.fields.get("key").and_then(Value::as_str).unwrap_or("")
     }
     pub fn name(self) -> &'a str {
         self.fields
@@ -60,7 +64,7 @@ impl<'a> SourceRef<'a> {
             .unwrap_or_else(|| self.key())
     }
     pub fn api(self) -> &'a str {
-        self.fields["api"].as_str().unwrap()
+        self.fields.get("api").and_then(Value::as_str).unwrap_or("")
     }
     pub fn kind(self) -> i32 {
         self.fields.get("type").and_then(integer).unwrap_or(0) as i32

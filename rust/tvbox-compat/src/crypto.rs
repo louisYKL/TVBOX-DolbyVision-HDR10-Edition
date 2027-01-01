@@ -369,7 +369,7 @@ pub fn hash_hex(
         let mut hex = String::with_capacity(bytes.len() * 2);
         for byte in bytes {
             use std::fmt::Write;
-            write!(hex, "{byte:02x}").unwrap();
+            let _ = write!(hex, "{byte:02x}");
         }
         context.check()?;
         Ok(hex)

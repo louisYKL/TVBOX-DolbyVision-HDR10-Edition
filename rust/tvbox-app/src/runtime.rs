@@ -25,30 +25,139 @@ use tvbox_compat::{
     QuickJsOutput, QuickJsPool, QuickJsSource,
 };
 use tvbox_config::model::Subscription;
-use tvbox_config::store::JsonStore;
+use tvbox_config::store::{JsonStore, StoreError};
 use tvbox_config::user_state::UserStateStore;
 use tvbox_network::{
-    HttpMethod, LocalResponse, NetworkClient, Request, ReqwestTransport, Transport,
+    HttpMethod, LocalResponse, NetworkClient, RedirectPolicy, Request, ReqwestTransport, Transport,
 };
 
 const COMMAND_CAPACITY: usize = 8;
 const EVENT_CAPACITY: usize = 8;
-/// Built-in sources used on a fresh installation. User supplied values and an
-/// explicit empty value always take precedence over these fallbacks.
-pub const DEFAULT_SUBSCRIPTION_URL: &str = "http://www.饭太硬.cc/tv";
-pub const DEFAULT_LIVE_URL: &str = "http://tvlive.995116.xyz/";
+/// Built-in addresses used on a fresh installation. User supplied values and
+/// an explicit empty value always take precedence over this address.
+// The official 饭太硬 configuration is published by the qist/tvbox project
+// and mirrored through its Cloudflare Pages endpoint. It is a direct JSON
+// document, updated with the upstream source, and keeps relative JAR assets
+// under the same origin for Android TV firmware that cannot reach GitHub raw.
+pub const DEFAULT_SUBSCRIPTION_URL: &str = "https://qist.wyfc.qzz.io/fty.json";
+/// Single built-in playlist of mainland China channels used on a fresh
+/// installation. The jsDelivr mirror is maintained upstream and the parser
+/// supplies Chinese groups when the playlist omits group-title metadata.
+/// User supplied values and an explicit empty value take precedence.
+pub const DEFAULT_LIVE_URL: &str = "http://193.123.86.190:14888/TV/iptv.php";
 
 const MAX_WRAPPED_CONFIG_BYTES: usize = tvbox_config::MAX_DOCUMENT;
 
+#[cfg(target_os = "android")]
+fn runtime_android_log(message: &str) {
+    crate::ndk::android_log(message);
+}
+
+#[cfg(not(target_os = "android"))]
+fn runtime_android_log(_: &str) {}
+
 fn legacy_config_url(value: &str) -> Result<(String, Option<String>), String> {
     let Some((base, key)) = value.split_once(";pk;") else {
-        return Ok((value.to_owned(), None));
+        return Ok((legacy_clan_to_http(value), None));
     };
     if base.is_empty() || key.is_empty() || key.len() > 256 || key.contains(';') {
         return Err("订阅密钥无效".into());
     }
-    tvbox_network::ValidatedUrl::new(base).map_err(|error| error.to_string())?;
-    Ok((base.to_owned(), Some(key.to_owned())))
+    let base = legacy_clan_to_http(base);
+    if let Err(error) = tvbox_network::ValidatedUrl::new(&base) {
+        runtime_android_log(&format!(
+            "subscription URL validation failed {base}: {error}"
+        ));
+        return Err(error.to_string());
+    }
+    Ok((base, Some(key.to_owned())))
+}
+
+/// The legacy client exposes its private file server through `clan://` and
+/// accepts `file://` as an alias. Convert those addresses before the Rust
+/// HTTP layer validates a request. The native management server listens on
+/// the same loopback port as the original implementation.
+fn legacy_clan_to_http(value: &str) -> String {
+    let normalized = value
+        .strip_prefix("file://")
+        .map(|path| return_value_with_prefix("clan://localhost/", path));
+    let value = normalized.as_deref().unwrap_or(value);
+    let Some(rest) = value.strip_prefix("clan://") else {
+        return value.to_owned();
+    };
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if authority.is_empty() {
+        return value.to_owned();
+    }
+    let authority = if authority.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1:9978"
+    } else {
+        authority
+    };
+    format!("http://{authority}/file/{}", path.trim_start_matches('/'))
+}
+
+fn return_value_with_prefix(prefix: &str, value: &str) -> String {
+    let mut output = String::with_capacity(prefix.len().saturating_add(value.len()));
+    output.push_str(prefix);
+    output.push_str(value.trim_start_matches('/'));
+    output
+}
+
+/// Public navigation pages sometimes wrap a raw GitHub URL in a proxy host.
+/// The proxy certificate is unavailable on some Android 10 TV firmware even
+/// though the origin is reachable. Keep the bounded discovery behavior while
+/// removing only the known wrapper prefixes.
+fn unwrap_navigation_proxy(value: &str) -> String {
+    for (prefix, scheme) in [
+        ("https://gh-proxy.net/https://", "https://"),
+        ("https://ghproxy.net/https://", "https://"),
+        ("http://gh-proxy.net/http://", "http://"),
+        ("http://ghproxy.net/http://", "http://"),
+    ] {
+        if let Some(origin) = value.strip_prefix(prefix) {
+            return return_value_with_prefix(scheme, origin);
+        }
+    }
+    value.to_owned()
+}
+
+fn legacy_clan_content_fix(mut content: Vec<u8>) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(&content) else {
+        return content;
+    };
+    if !text.contains("clan://") && !text.contains("file://") {
+        return content;
+    }
+    let mut fixed = text.replace("clan://localhost/", "http://127.0.0.1:9978/file/");
+    fixed = fixed.replace("file://", "http://127.0.0.1:9978/file/");
+    if fixed.len() <= MAX_WRAPPED_CONFIG_BYTES {
+        content = fixed.into_bytes();
+    }
+    content
+}
+
+fn legacy_live_source_url(value: &str, token: &CancellationToken) -> Result<String, String> {
+    let value = if let Some(query) = value.strip_prefix("proxy://") {
+        let encoded = url::form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == "ext" || key == "url")
+            .map(|(_, value)| value.into_owned())
+            .ok_or("直播代理 URL 缺少地址")?;
+        if encoded.starts_with("http://")
+            || encoded.starts_with("https://")
+            || encoded.starts_with("clan://")
+            || encoded.starts_with("file://")
+        {
+            encoded
+        } else {
+            let context = CryptoContext::new(token);
+            let decoded = decode_base64(&encoded, &context).map_err(|error| error.to_string())?;
+            String::from_utf8(decoded).map_err(|_| "直播代理地址不是 UTF-8")?
+        }
+    } else {
+        value.to_owned()
+    };
+    Ok(legacy_clan_to_http(&value))
 }
 
 fn legacy_right_pad(value: &str) -> Option<Vec<u8>> {
@@ -158,7 +267,7 @@ fn legacy_config_content(
 /// bounded attributes and validate every candidate as an HTTP(S) URL. Generic
 /// links, scripts and inline text are intentionally ignored.
 fn navigation_candidates(input: &[u8], base_url: &str) -> Vec<String> {
-    const MAX_CANDIDATES: usize = 8;
+    const MAX_CANDIDATES: usize = 32;
     let Ok(document) = std::str::from_utf8(input) else {
         return Vec::new();
     };
@@ -183,10 +292,10 @@ fn navigation_candidates(input: &[u8], base_url: &str) -> Vec<String> {
                 .replace("&#39;", "'")
                 .replace("&lt;", "<")
                 .replace("&gt;", ">");
-            let value = value.trim();
-            let resolved = url::Url::parse(value)
+            let value = unwrap_navigation_proxy(value.trim());
+            let resolved = url::Url::parse(&value)
                 .ok()
-                .or_else(|| base.as_ref().and_then(|base| base.join(value).ok()));
+                .or_else(|| base.as_ref().and_then(|base| base.join(&value).ok()));
             let Some(resolved) = resolved else {
                 continue;
             };
@@ -207,6 +316,54 @@ fn navigation_candidates(input: &[u8], base_url: &str) -> Vec<String> {
             }
         }
     }
+    // Several maintained navigation pages moved their interface list into an
+    // inline JavaScript array. The legacy client accepted those pages because
+    // it inspected the resolved WebView links. Accept bounded URL literals as
+    // well, while requiring a configuration looking path so analytics, image,
+    // stylesheet and script hosts are never queued as subscriptions.
+    for prefix in ["http://", "https://"] {
+        for (index, _) in document.match_indices(prefix) {
+            if candidates.len() >= MAX_CANDIDATES {
+                return candidates;
+            }
+            let rest = &document[index..];
+            let end = rest
+                .find(|character: char| {
+                    character.is_whitespace()
+                        || matches!(character, '\"' | '\'' | '<' | '>' | ')' | ']' | '`')
+                })
+                .unwrap_or(rest.len());
+            let raw = rest[..end].replace("\\/", "/");
+            let raw = unwrap_navigation_proxy(
+                raw.trim_end_matches(|character| character == ';' || character == ','),
+            );
+            let Ok(parsed) = url::Url::parse(&raw) else {
+                continue;
+            };
+            if !matches!(parsed.scheme(), "http" | "https") {
+                continue;
+            }
+            let path = parsed.path().to_ascii_lowercase();
+            let likely_config = path.ends_with(".json")
+                || path.ends_with(".txt")
+                || path.ends_with(".bmp")
+                || path.ends_with("/tv")
+                || path.contains("config")
+                || path.contains("/api/");
+            if !likely_config {
+                continue;
+            }
+            let candidate = parsed.to_string();
+            let Ok(candidate) = tvbox_network::ValidatedUrl::new(&candidate) else {
+                continue;
+            };
+            let candidate = candidate.as_str().to_owned();
+            if candidate == base_url || candidates.iter().any(|item| item == &candidate) {
+                continue;
+            }
+            candidates.push(candidate);
+        }
+    }
     candidates
 }
 
@@ -225,27 +382,58 @@ fn fetch_subscription(
         }
         let candidate = attempts[index].clone();
         index += 1;
+        runtime_android_log(&format!("subscription candidate {candidate}"));
         let (request_url, config_key) = legacy_config_url(&candidate)?;
-        let request = Request::builder(&request_url)
-            .map_err(|error| error.to_string())?
-            .max_response_body_bytes(tvbox_config::MAX_DOCUMENT)
-            .cancellation_token(network_token(token))
-            .build()
-            .map_err(|error| error.to_string())?;
+        let request = match Request::builder(&request_url) {
+            Ok(request) => request,
+            Err(error) => {
+                runtime_android_log(&format!(
+                    "subscription request URL invalid {request_url}: {error}"
+                ));
+                return Err(error.to_string());
+            }
+        }
+        // Public TVBox subscription endpoints commonly redirect a short
+        // HTTP address to a canonical host or HTTPS. Follow a small,
+        // bounded chain for subscription discovery, including a host
+        // change, just like the legacy client did.
+        .redirect_policy(RedirectPolicy {
+            max_redirects: 5,
+            allow_cross_origin: true,
+            preserve_method: false,
+        })
+        .max_response_body_bytes(tvbox_config::MAX_DOCUMENT)
+        .cancellation_token(network_token(token))
+        .build()
+        .map_err(|error| error.to_string())?;
         let response = NetworkClient::new(http.clone())
             .execute(request)
             .map_err(|error| error.to_string())?;
+        runtime_android_log(&format!(
+            "subscription response {} {}",
+            response.status(),
+            response.url().as_str()
+        ));
         if !(200..=299).contains(&response.status()) {
             last_error = format!("订阅返回 HTTP {}", response.status());
             continue;
         }
-        let body = legacy_config_content(response.body(), config_key.as_deref(), token)?;
-        match Subscription::parse(&request_url, &body) {
-            Ok(subscription) => return Ok((request_url, subscription)),
+        // Resolve navigation links relative to the final URL after the bounded
+        // redirect chain. Using the pre-redirect candidate breaks common
+        // `/tv` endpoints that redirect to a different host or directory.
+        let effective_url = response.url().as_str().to_owned();
+        let body = legacy_clan_content_fix(legacy_config_content(
+            response.body(),
+            config_key.as_deref(),
+            token,
+        )?);
+        match Subscription::parse(&effective_url, &body) {
+            Ok(subscription) => return Ok((effective_url, subscription)),
             Err(error) => {
                 last_error = format!("订阅无效: {error:?}");
+                runtime_android_log(&format!("subscription parse failed: {error:?}"));
                 if index == 1 && config_key.is_none() {
-                    attempts.extend(navigation_candidates(&body, &request_url));
+                    attempts.extend(navigation_candidates(&body, &effective_url));
                 }
             }
         }
@@ -280,6 +468,11 @@ pub enum Command {
     LiveSetting {
         key: String,
         value: Value,
+    },
+    LiveEpg {
+        channel_name: String,
+        group: String,
+        epg_id: Option<String>,
     },
     LiveUrl(String),
     Sources,
@@ -453,6 +646,14 @@ impl Command {
             Self::LiveSetting { key, value } => {
                 key.capacity().saturating_add(crate::footprint::json(value))
             }
+            Self::LiveEpg {
+                channel_name,
+                group,
+                epg_id,
+            } => channel_name
+                .capacity()
+                .saturating_add(group.capacity())
+                .saturating_add(epg_id.as_ref().map_or(0, String::capacity)),
             Self::RemoveAddressHistory {
                 value, protected, ..
             } => value.capacity().saturating_add(protected.capacity()),
@@ -517,6 +718,11 @@ pub enum Event {
     LiveHistoryApplied {
         generation: u64,
         value: String,
+    },
+    LiveEpg {
+        generation: u64,
+        channel_name: String,
+        title: Option<String>,
     },
     Form {
         generation: u64,
@@ -598,6 +804,13 @@ impl Event {
             }
             Self::AddressHistory { config, .. } => config.retained_bytes(),
             Self::LiveHistoryApplied { value, .. } => value.capacity(),
+            Self::LiveEpg {
+                channel_name,
+                title,
+                ..
+            } => channel_name
+                .capacity()
+                .saturating_add(title.as_ref().map_or(0, String::capacity)),
             Self::Form { config, .. } => config.retained_bytes(),
             Self::WebDavSaved { .. } => 0,
             Self::Home { data, message, .. } => {
@@ -640,6 +853,7 @@ impl Event {
             | Self::DavSubtitle { generation, .. }
             | Self::AddressHistory { generation, .. }
             | Self::LiveHistoryApplied { generation, .. }
+            | Self::LiveEpg { generation, .. }
             | Self::Form { generation, .. }
             | Self::WebDavSaved { generation }
             | Self::Home { generation, .. }
@@ -790,7 +1004,8 @@ impl Runtime {
                     if worker.stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let auxiliary = matches!(job.command, Command::History(_));
+                    let auxiliary =
+                        matches!(job.command, Command::History(_) | Command::LiveEpg { .. });
                     let ready = {
                         let _guard = worker.active.lock().unwrap_or_else(|p| p.into_inner());
                         !worker.stop.load(Ordering::Acquire)
@@ -802,12 +1017,10 @@ impl Runtime {
                         continue;
                     }
                     let result = backend.run(job.generation, job.command, &job.cancellation);
-                    if auxiliary {
-                        continue;
-                    }
                     let _guard = worker.active.lock().unwrap_or_else(|p| p.into_inner());
                     if job.cancellation.is_cancelled()
-                        || worker.generation.load(Ordering::Acquire) != job.generation
+                        || (!auxiliary
+                            && worker.generation.load(Ordering::Acquire) != job.generation)
                     {
                         continue;
                     }
@@ -858,6 +1071,28 @@ impl Runtime {
             Err(TrySendError::Full(_)) => Err(SubmitError::Busy),
             Err(TrySendError::Disconnected(_)) => Err(SubmitError::Closed),
         }
+    }
+    /// Submit a non-blocking result such as EPG metadata without replacing the
+    /// active page task or advancing the UI generation.
+    pub fn submit_auxiliary(&self, generation: u64, command: Command) -> Result<(), SubmitError> {
+        let sender = self.sender.as_ref().ok_or(SubmitError::Closed)?;
+        let cancellation = CancellationToken::new();
+        let bytes = self
+            .shared
+            .command_bytes
+            .try_acquire(command.retained_bytes())
+            .map_err(|_| SubmitError::Busy)?;
+        sender
+            .try_send(Job {
+                generation,
+                command,
+                cancellation,
+                _bytes: bytes,
+            })
+            .map_err(|error| match error {
+                TrySendError::Full(_) => SubmitError::Busy,
+                TrySendError::Disconnected(_) => SubmitError::Closed,
+            })
     }
     pub fn record_history(
         &self,
@@ -1098,6 +1333,7 @@ struct Backend {
     proxy: crate::proxy::ProxyBridge,
     m3u8_source: Option<String>,
     hot_words: Option<(std::time::Instant, Vec<String>)>,
+    home_hot: Option<(u64, Vec<ui::Item>)>,
 }
 impl Backend {
     fn wallpaper_url(&self) -> Result<Option<String>, String> {
@@ -1126,7 +1362,27 @@ impl Backend {
         // state. The importer is bounded and never overwrites an existing
         // state document, so an interrupted first launch can be retried.
         let _ = user.import_legacy_directory(directory);
-        user.ensure_defaults().map_err(|error| error.to_string())?;
+        let user = match user.ensure_defaults() {
+            Ok(()) => user,
+            Err(StoreError::Json(_) | StoreError::TooLarge | StoreError::InvalidDocument) => {
+                // Preserve a damaged state file for recovery, then start with
+                // a clean schema so one bad preference cannot block launch.
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(0);
+                let original = directory.join("rust-user-state.json");
+                let backup = directory.join(format!(
+                    "rust-user-state.corrupt-{stamp}-{}.json",
+                    std::process::id()
+                ));
+                std::fs::rename(&original, &backup).map_err(|error| error.to_string())?;
+                let fresh = UserStateStore::open(directory).map_err(|error| error.to_string())?;
+                fresh.ensure_defaults().map_err(|error| error.to_string())?;
+                fresh
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         // Room migration stores auxiliary source tables as bounded arrays.
         // Rehydrate the first usable URL when no explicit Rust value exists,
         // preserving the old app's immediate live entry after upgrade.
@@ -1225,23 +1481,31 @@ impl Backend {
             proxy,
             m3u8_source: None,
             hot_words: None,
+            home_hot: None,
         };
-        if let Some(stored) = backend
-            .configuration
-            .read()
-            .map_err(|error| error.to_string())?
-        {
+        // A truncated or manually edited runtime cache must not prevent the
+        // application from starting. Keep the file for forensic recovery and
+        // let the next successful subscription write replace it atomically.
+        let stored = match backend.configuration.read() {
+            Ok(value) => value,
+            Err(StoreError::Json(_) | StoreError::TooLarge) => None,
+            Err(error) => return Err(error.to_string()),
+        };
+        if let Some(stored) = stored {
+            // A damaged cache must not prevent NativeActivity from starting.
+            // Leave the subscription empty so Startup can retry the stored URL
+            // (or the built-in default) and report a recoverable UI message.
             let url = stored
                 .get("url")
                 .and_then(Value::as_str)
-                .ok_or("invalid stored subscription URI")?;
-            if !url.is_empty() {
-                let document = stored
-                    .get("subscription")
-                    .ok_or("invalid stored subscription")?;
-                let bytes = serde_json::to_vec(document).map_err(|error| error.to_string())?;
-                let subscription = Subscription::parse(url, &bytes)
-                    .map_err(|error| format!("invalid subscription: {error:?}"))?;
+                .map(str::trim)
+                .filter(|url| !url.is_empty());
+            let parsed = url.and_then(|url| {
+                let document = stored.get("subscription")?;
+                let bytes = serde_json::to_vec(document).ok()?;
+                Subscription::parse(url, &bytes).ok()
+            });
+            if let Some(subscription) = parsed {
                 if backend
                     .user
                     .setting("wallpaper")
@@ -1256,6 +1520,10 @@ impl Backend {
                     }
                 }
                 backend.subscription = Some(Arc::new(subscription));
+            } else {
+                runtime_android_log(
+                    "stored subscription cache is invalid; will recover on Startup",
+                );
             }
         }
         Ok(backend)
@@ -1321,34 +1589,49 @@ impl Backend {
         })
     }
     fn configured_live_url(&self) -> Result<Option<String>, String> {
-        // Explicit empty Rust value is a clear, not permission to resurrect a
-        // stale legacy alias. Only a missing key falls back to live_api_url.
-        let value = match self
+        // An explicit empty Rust value is a clear. A malformed value from an
+        // older build must not poison the live page, so fall back to a valid
+        // legacy alias before allowing the built in source to be selected.
+        let primary = self
             .user
             .setting("live_url")
-            .map_err(|error| error.to_string())?
-        {
-            Some(value) => Some(value),
-            None => self
-                .user
-                .setting("live_api_url")
-                .map_err(|error| error.to_string())?,
+            .map_err(|error| error.to_string())?;
+        let legacy = self
+            .user
+            .setting("live_api_url")
+            .map_err(|error| error.to_string())?;
+        let valid = |value: Option<Value>| {
+            value
+                .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
+                .filter(|value| !value.is_empty())
+                .filter(|value| tvbox_network::ValidatedUrl::new(value).is_ok())
         };
-        Ok(value
-            .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
-            .filter(|value| !value.is_empty()))
+        Ok(valid(primary).or_else(|| {
+            valid(legacy).filter(|_| {
+                // Preserve the explicit clear semantics when live_url exists but
+                // is empty. A missing or malformed primary may use the alias.
+                self.user
+                    .setting("live_url")
+                    .ok()
+                    .flatten()
+                    .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
+                    .is_none_or(|value| !value.is_empty())
+            })
+        }))
     }
     fn live_url_is_unconfigured(&self) -> Result<bool, String> {
-        Ok(self
-            .user
-            .setting("live_url")
-            .map_err(|error| error.to_string())?
-            .is_none()
-            && self
-                .user
-                .setting("live_api_url")
-                .map_err(|error| error.to_string())?
-                .is_none())
+        if self.configured_live_url()?.is_some() {
+            return Ok(false);
+        }
+        let explicit_empty = ["live_url", "live_api_url"].into_iter().any(|key| {
+            self.user
+                .setting(key)
+                .ok()
+                .flatten()
+                .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
+                .is_some_and(|value| value.is_empty())
+        });
+        Ok(!explicit_empty)
     }
     fn save_live_url(&self, url: &str) -> Result<(), String> {
         self.remember_history("live_api_history", url, 30)?;
@@ -1636,24 +1919,23 @@ impl Backend {
         if !self.loaded.contains(source_id) {
             self.initialize_script(source_id, &subscription, token)?;
         }
-        let output =
-            match self
-                .scripts
-                .as_mut()
-                .unwrap()
-                .call(source_id, method.clone(), token.clone())
-            {
-                Err(tvbox_compat::QuickJsError::NotLoaded(_)) => {
-                    self.loaded.remove(source_id);
-                    self.initialize_script(source_id, &subscription, token)?;
-                    self.scripts
-                        .as_mut()
-                        .unwrap()
-                        .call(source_id, method, token.clone())
-                }
-                other => other,
+        let output = match self.scripts.as_mut().ok_or("QuickJS 运行时未初始化")?.call(
+            source_id,
+            method.clone(),
+            token.clone(),
+        ) {
+            Err(tvbox_compat::QuickJsError::NotLoaded(_)) => {
+                self.loaded.remove(source_id);
+                self.initialize_script(source_id, &subscription, token)?;
+                self.scripts
+                    .as_mut()
+                    .ok_or(tvbox_compat::QuickJsError::NotLoaded(source_id.to_string()))
+                    .map_err(|error| error.to_string())?
+                    .call(source_id, method, token.clone())
             }
-            .map_err(|error| error.to_string())?;
+            other => other,
+        }
+        .map_err(|error| error.to_string())?;
         match output {
             QuickJsOutput::Json(Value::String(text)) => {
                 serde_json::from_str(&text).map_err(|error| error.to_string())
@@ -1743,7 +2025,7 @@ impl Backend {
             }
             self.python
                 .as_ref()
-                .unwrap()
+                .ok_or("Python 运行时未初始化")?
                 .register_source(tvbox_compat::PythonSource {
                     source_id: id.into(),
                     module: tvbox_compat::PythonModule {
@@ -1790,7 +2072,7 @@ impl Backend {
                 ],
             ),
         };
-        let pool = self.python.as_ref().unwrap();
+        let pool = self.python.as_ref().ok_or("Python 运行时未初始化")?;
         // Runtime/protocol failures reset the child slot: re-init before a new
         // operation so persistent crawler fields are never assumed still valid.
         if !self.loaded.contains(id) {
@@ -1800,8 +2082,13 @@ impl Backend {
         }
         let result = pool.execute(id, call, token);
         if result.is_err() {
+            // A failed worker can retain interpreter state from a partially
+            // executed module. Recreate the pool before the next source call
+            // instead of allowing stale globals or closed sockets to survive.
+            self.python.take();
             self.loaded
                 .retain(|source| !self.python_sources.contains(source));
+            self.python_sources.clear();
         }
         match result.map_err(|error| error.to_string())? {
             Value::String(text) => serde_json::from_str(&text).map_err(|error| error.to_string()),
@@ -1881,13 +2168,18 @@ impl Backend {
                 self.jar_artifacts
                     .insert(reference.location.clone(), artifact);
             }
+            let artifact = self
+                .jar_artifacts
+                .get(&reference.location)
+                .cloned()
+                .ok_or("JAR 缓存对象丢失")?;
             let binding = JarSource::new(
                 subscription.base().as_str(),
                 source.key(),
                 source.api(),
                 source.ext().cloned(),
                 source.jar().unwrap_or(""),
-                self.jar_artifacts[&reference.location].clone(),
+                artifact,
             )
             .map_err(|error| error.to_string())?;
             if self.jar_sources.len() >= tvbox_compat::MAX_JAR_SOURCES {
@@ -1895,8 +2187,12 @@ impl Backend {
             }
             self.jar_sources.insert(id.to_string(), binding);
         }
-        let pool = self.jars.as_ref().unwrap();
-        let binding = self.jar_sources[id].clone();
+        let pool = self.jars.as_ref().ok_or("JAR 运行时未初始化")?;
+        let binding = self
+            .jar_sources
+            .get(id)
+            .cloned()
+            .ok_or("JAR 来源实例丢失")?;
         let wait = |call: JarCall| -> Result<JarOutput, String> {
             let ticket = pool
                 .submit(binding.clone(), pool.generation(), call)
@@ -1979,7 +2275,12 @@ impl Backend {
     ) -> Result<(), String> {
         let source = subscription.source(id).ok_or("来源不存在")?;
         if !self.modules.contains_key(id) {
-            if self.modules.len() >= self.scripts.as_ref().unwrap().capacity() {
+            let capacity = self
+                .scripts
+                .as_ref()
+                .ok_or("QuickJS 运行时未初始化")?
+                .capacity();
+            if self.modules.len() >= capacity {
                 let evict = self
                     .modules
                     .keys()
@@ -1988,7 +2289,7 @@ impl Backend {
                     .ok_or("JS 模块缓存状态无效")?;
                 self.scripts
                     .as_mut()
-                    .unwrap()
+                    .ok_or("QuickJS 运行时未初始化")?
                     .unload(&evict, token.clone())?;
                 self.modules.remove(&evict);
                 self.loaded.remove(&evict);
@@ -2040,13 +2341,9 @@ impl Backend {
             }
             self.modules.insert(id.to_string(), module);
         }
-        self.scripts
-            .as_mut()
-            .unwrap()
-            .load(id, self.modules[id].clone(), token.clone())?;
-        self.scripts
-            .as_mut()
-            .unwrap()
+        let scripts = self.scripts.as_mut().ok_or("QuickJS 运行时未初始化")?;
+        scripts.load(id, self.modules[id].clone(), token.clone())?;
+        scripts
             .call(
                 id,
                 QuickJsMethod::Init {
@@ -2134,7 +2431,10 @@ impl Backend {
             .collect::<Vec<_>>();
         for id in &api_ids {
             if !self.apis.contains_key(id) {
-                let source = subscription.source(id).unwrap();
+                let Some(source) = subscription.source(id) else {
+                    append(id, Err("来源在搜索期间已失效".into()));
+                    continue;
+                };
                 self.apis.insert(
                     id.clone(),
                     ApiSource::with_transport(source, self.http.clone())
@@ -2261,7 +2561,10 @@ impl Backend {
             let mut js_tasks = Vec::new();
             let mut jar_tasks = Vec::new();
             for id in chunk {
-                let source = subscription.source(id).unwrap();
+                let Some(source) = subscription.source(id) else {
+                    append(id, Err("来源在搜索期间已失效".into()));
+                    continue;
+                };
                 match tvbox_compat::engine(source.api()) {
                     Some(Engine::QuickJs) => {
                         if !self.loaded.contains(id) {
@@ -2274,7 +2577,11 @@ impl Backend {
                             key: keyword.clone(),
                             quick: quick_search,
                         };
-                        match self.scripts.as_mut().unwrap() {
+                        let Some(scripts) = self.scripts.as_mut() else {
+                            append(id, Err("QuickJS 运行时未初始化".into()));
+                            continue;
+                        };
+                        match scripts {
                             Scripts::Pool(pool) => match pool.call(id, method, token.clone()) {
                                 Ok(task) => js_tasks.push((id, task)),
                                 Err(error) => append(id, Err(error.to_string())),
@@ -2306,7 +2613,10 @@ impl Backend {
                             );
                             continue;
                         }
-                        let pool = self.jars.as_ref().unwrap();
+                        let Some(pool) = self.jars.as_ref() else {
+                            append(id, Err("JAR 运行时未初始化".into()));
+                            continue;
+                        };
                         match pool.submit(
                             self.jar_sources[id].clone(),
                             pool.generation(),
@@ -2417,7 +2727,7 @@ impl Backend {
             .execute(request)
             .map_err(|error| error.to_string())?;
         if !(200..=299).contains(&response.status()) {
-            return Err(format!("hot words returned HTTP {}", response.status()));
+            return Err(format!("热词请求返回 HTTP {}", response.status()));
         }
         let document: Value =
             serde_json::from_slice(response.body()).map_err(|error| error.to_string())?;
@@ -2433,6 +2743,79 @@ impl Backend {
             .collect();
         self.hot_words = Some((std::time::Instant::now(), words.clone()));
         Ok(words)
+    }
+
+    /// Load the default home recommendation rail used by the legacy
+    /// `UserFragment` when `HOME_REC` is set to Douban hot titles. Keep one
+    /// bounded day cache in the runtime so source refreshes do not repeat the
+    /// same request, and fall back to source recommendations on any failure.
+    fn remote_home_recommendations(
+        &mut self,
+        token: &CancellationToken,
+    ) -> Result<Vec<ui::Item>, String> {
+        let day = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_secs()
+            / 86_400;
+        if let Some((cached_day, items)) = &self.home_hot {
+            if *cached_day == day && !items.is_empty() {
+                return Ok(items.clone());
+            }
+        }
+        if self
+            .user
+            .setting("home_hot_day")
+            .map_err(|error| error.to_string())?
+            .and_then(|value| value.as_u64())
+            == Some(day)
+        {
+            if let Some(document) = self
+                .user
+                .setting("home_hot")
+                .map_err(|error| error.to_string())?
+            {
+                let items = ui::douban_items(&document);
+                if !items.is_empty() {
+                    self.home_hot = Some((day, items.clone()));
+                    return Ok(items);
+                }
+            }
+        }
+        let transport = self
+            .http
+            .with_maximum_timeout(std::time::Duration::from_secs(3))
+            .map_err(|error| error.to_string())?;
+        let request = Request::builder(
+            "https://movie.douban.com/j/new_search_subjects?sort=U&range=0,10&tags=&playable=1&start=0",
+        )
+        .map_err(|error| error.to_string())?
+        .header("User-Agent", "Mozilla/5.0")
+        .map_err(|error| error.to_string())?
+        .header("Referer", "https://www.douban.com/")
+        .map_err(|error| error.to_string())?
+        .max_response_body_bytes(512 * 1024)
+        .cancellation_token(network_token(token))
+        .build()
+        .map_err(|error| error.to_string())?;
+        let response = NetworkClient::new(transport)
+            .execute(request)
+            .map_err(|error| error.to_string())?;
+        if !(200..=299).contains(&response.status()) {
+            return Err(format!("热播请求返回 HTTP {}", response.status()));
+        }
+        let document: Value =
+            serde_json::from_slice(response.body()).map_err(|error| error.to_string())?;
+        let items = ui::douban_items(&document);
+        if items.is_empty() {
+            return Err("热播接口没有可用内容".into());
+        }
+        let _ = self.user.set_settings(vec![
+            ("home_hot_day".into(), Value::from(day)),
+            ("home_hot".into(), document),
+        ]);
+        self.home_hot = Some((day, items.clone()));
+        Ok(items)
     }
 
     fn purify_m3u8_result(
@@ -2778,6 +3161,110 @@ impl Backend {
                 }
                 return Ok(event);
             }
+            Command::LiveEpg {
+                channel_name,
+                group,
+                epg_id,
+            } => {
+                let subscription = self.subscription.as_ref();
+                let configured = self
+                    .user
+                    .setting("epg_url")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| {
+                        value
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_owned)
+                    });
+                let custom_live = self.configured_live_url()?.is_some();
+                let group_url = (!custom_live)
+                    .then(|| {
+                        subscription
+                            .and_then(|subscription| subscription.live_config())
+                            .and_then(Value::as_array)
+                            .and_then(|groups| {
+                                groups.iter().find_map(|value| {
+                                    let same_group = value
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|name| name == group);
+                                    if !same_group {
+                                        return None;
+                                    }
+                                    value
+                                        .get("epg")
+                                        .or_else(|| value.get("epg_url"))
+                                        .or_else(|| value.get("epgUrl"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                })
+                            })
+                    })
+                    .flatten();
+                let template = group_url
+                    .or(configured)
+                    .unwrap_or_else(|| crate::live::DEFAULT_EPG_ADDRESS.to_owned());
+                let epg_url = if template.contains("{name}") || template.contains("{date}") {
+                    crate::live::expand_epg_url(
+                        &template,
+                        &crate::live::normalize_epg_name(&channel_name),
+                        &crate::live::current_epg_date(),
+                    )
+                } else {
+                    template
+                };
+                let timeout = self
+                    .user
+                    .setting("live_connect_timeout")
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.as_u64())
+                    .filter(|seconds| (1..=120).contains(seconds))
+                    .unwrap_or(10);
+                let http = self
+                    .http
+                    .with_maximum_timeout(std::time::Duration::from_secs(timeout))
+                    .map_err(|error| error.to_string())?;
+                let Ok(request) = Request::builder(&epg_url).and_then(|builder| {
+                    builder
+                        .max_response_body_bytes(crate::live::MAX_EPG_BYTES)
+                        .cancellation_token(network_token(token))
+                        .build()
+                }) else {
+                    return Ok(Event::LiveEpg {
+                        generation,
+                        channel_name,
+                        title: None,
+                    });
+                };
+                let title = match NetworkClient::new(http).execute(request) {
+                    Ok(response) if (200..=299).contains(&response.status()) => {
+                        let programmes =
+                            crate::live::parse_epg(response.body()).unwrap_or_default();
+                        let normalized_name = crate::live::normalize_epg_name(&channel_name);
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .ok()
+                            .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+                            .unwrap_or(0);
+                        epg_id
+                            .as_deref()
+                            .into_iter()
+                            .chain(std::iter::once(channel_name.as_str()))
+                            .chain(std::iter::once(normalized_name.as_str()))
+                            .find_map(|id| crate::live::current_epg_title(&programmes, id, now_ms))
+                            .or_else(|| crate::live::current_epg_title_any(&programmes, now_ms))
+                            .map(str::to_owned)
+                    }
+                    _ => None,
+                };
+                return Ok(Event::LiveEpg {
+                    generation,
+                    channel_name,
+                    title,
+                });
+            }
             Command::AddressHistory { kind } => {
                 let config = self.address_history(kind)?;
                 if token.is_cancelled() {
@@ -2860,23 +3347,62 @@ impl Backend {
                 return Ok(Event::WebDavSaved { generation });
             }
             Command::Startup => {
-                if self.subscription.is_none()
-                    && self
+                if self.subscription.is_none() {
+                    let stored = self
                         .configuration
                         .read()
-                        .map_err(|error| error.to_string())?
-                        .is_none()
-                {
-                    let configured = self
-                        .user
-                        .setting("api_url")
-                        .map_err(|error| error.to_string())?
-                        .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
-                        .filter(|value| !value.is_empty());
-                    let url = configured.unwrap_or_else(|| DEFAULT_SUBSCRIPTION_URL.to_owned());
+                        .map_err(|error| error.to_string())?;
+                    let explicit_empty = stored.as_ref().is_some_and(|value| {
+                        value
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|url| url.trim().is_empty())
+                    });
+                    let stored_url = stored.as_ref().and_then(|value| {
+                        value
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|url| {
+                                !url.is_empty() && tvbox_network::ValidatedUrl::new(url).is_ok()
+                            })
+                            .map(str::to_owned)
+                    });
+                    let configured = if stored.is_none() {
+                        self.user
+                            .setting("api_url")
+                            .map_err(|error| error.to_string())?
+                            .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
+                            .filter(|value| {
+                                !value.is_empty() && tvbox_network::ValidatedUrl::new(value).is_ok()
+                            })
+                    } else {
+                        None
+                    };
+                    let url = stored_url
+                        .or(configured)
+                        .or_else(|| (!explicit_empty).then(|| DEFAULT_SUBSCRIPTION_URL.to_owned()));
+                    let Some(url) = url else {
+                        // An explicit empty configuration is a user choice. Keep
+                        // the sources page empty until the user supplies a URL.
+                        return Ok(Event::Home {
+                            generation,
+                            data: ui::HomeData {
+                                source: String::new(),
+                                name: "影视仓".into(),
+                                wallpaper: self.wallpaper_url()?,
+                                categories: Vec::new(),
+                                recommendations: Vec::new(),
+                                recommendation_grid: false,
+                                recommendation_history: false,
+                            },
+                            message: "请点击左上角来源名称，设置订阅与首页来源".into(),
+                        });
+                    };
                     match self.run(generation, Command::Subscription { url }, token) {
                         Ok(event) => return Ok(event),
                         Err(error) => {
+                            runtime_android_log(&format!("startup subscription failed: {error}"));
                             return Ok(Event::Home {
                                 generation,
                                 data: ui::HomeData {
@@ -2885,8 +3411,13 @@ impl Backend {
                                     wallpaper: self.wallpaper_url()?,
                                     categories: Vec::new(),
                                     recommendations: Vec::new(),
+                                    recommendation_grid: false,
+                                    recommendation_history: false,
                                 },
-                                message: format!("默认订阅加载失败，请在设置中更换地址: {error}"),
+                                // Keep the user facing status in the selected UI language.
+                                // Raw transport errors contain English platform text and made
+                                // the home screen mix languages when DNS was unavailable.
+                                message: "默认订阅加载失败，请在设置中更换地址".to_owned(),
                             });
                         }
                     }
@@ -2937,6 +3468,8 @@ impl Backend {
                             .and_then(|value| value.as_str().map(str::to_owned)),
                         categories: Vec::new(),
                         recommendations: Vec::new(),
+                        recommendation_grid: false,
+                        recommendation_history: false,
                     },
                     message: "请点击左上角来源名称，设置订阅与首页来源".into(),
                 });
@@ -2998,6 +3531,13 @@ impl Backend {
                     .setting("search_sources")
                     .map_err(|e| e.to_string())?
                     .unwrap_or_else(|| serde_json::json!({}));
+                // Fresh installs historically stored this preference as an
+                // empty array. Treat that legacy empty shape as an unset
+                // selection map so the first source toggle works instead of
+                // failing before the user can open search.
+                if !selected.is_object() {
+                    selected = serde_json::json!({});
+                }
                 let fields = selected.as_object_mut().ok_or("搜索源设置无效")?;
                 if source == "__all__" {
                     let sources = self
@@ -3188,7 +3728,13 @@ impl Backend {
                 match result {
                     Ok(mut event) => {
                         if live_changed {
-                            if let Event::Items { message, .. } = &mut event {
+                            let message = match &mut event {
+                                Event::Items { message, .. } | Event::Home { message, .. } => {
+                                    Some(message)
+                                }
+                                _ => None,
+                            };
+                            if let Some(message) = message {
                                 let prefix = "直播地址已保存";
                                 *message = if message.is_empty() {
                                     prefix.into()
@@ -3219,6 +3765,7 @@ impl Backend {
                 let subscription = self.subscription.as_ref().cloned();
                 let override_url = self.configured_live_url()?;
                 let use_builtin_live = self.live_url_is_unconfigured()?;
+                let builtin_sources = override_url.is_none() && use_builtin_live;
                 let external = override_url
                     .map(|url| serde_json::json!([{"name":"自定义直播","url":url}]))
                     .or_else(|| {
@@ -3262,30 +3809,60 @@ impl Backend {
                     else {
                         continue;
                     };
-                    if let Some(query) = url.strip_prefix("proxy://") {
-                        url = url::form_urlencoded::parse(query.as_bytes())
-                            .find(|(key, _)| key == "ext" || key == "url")
-                            .map(|(_, value)| value.into_owned())
-                            .ok_or("直播代理 URL 缺少地址")?;
-                    }
-                    let (request_url, config_key) = legacy_config_url(&url)?;
-                    let base = url::Url::parse(&request_url).map_err(|_| "直播 URL 无效")?;
-                    let request = Request::builder(&request_url)
-                        .map_err(|error| error.to_string())?
-                        .max_response_body_bytes(crate::live::MAX_LIVE_BYTES)
-                        .cancellation_token(network_token(token))
-                        .build()
-                        .map_err(|error| error.to_string())?;
-                    let response = NetworkClient::new(live_http.clone())
-                        .execute(request)
-                        .map_err(|error| error.to_string())?;
+                    url = legacy_live_source_url(&url, token)?;
+                    let (request_url, config_key) = match legacy_config_url(&url) {
+                        Ok(value) => value,
+                        Err(_) => {
+                            // One malformed group in a subscription must not
+                            // hide every valid channel from the remaining
+                            // groups. Older configs commonly contain a bare
+                            // placeholder or an empty URL here.
+                            continue;
+                        }
+                    };
+                    let request = match Request::builder(&request_url).and_then(|builder| {
+                        builder
+                            .redirect_policy(tvbox_network::RedirectPolicy {
+                                max_redirects: 5,
+                                allow_cross_origin: true,
+                                preserve_method: false,
+                            })
+                            .max_response_body_bytes(crate::live::MAX_LIVE_BYTES)
+                            .cancellation_token(network_token(token))
+                            .build()
+                    }) {
+                        Ok(request) => request,
+                        Err(_) => continue,
+                    };
+                    runtime_android_log("live fetch start");
+                    let response = match NetworkClient::new(live_http.clone()).execute(request) {
+                        Ok(response) => response,
+                        Err(error) if builtin_sources => {
+                            runtime_android_log(&format!("live fetch failed builtin: {error}"));
+                            continue;
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    };
+                    runtime_android_log(&format!(
+                        "live fetch response status={}",
+                        response.status()
+                    ));
                     if !(200..=299).contains(&response.status()) {
+                        if builtin_sources {
+                            continue;
+                        }
                         return Err(format!("直播配置返回 HTTP {}", response.status()));
                     }
+                    let effective_url = response.url().as_str().to_owned();
+                    let base = url::Url::parse(&effective_url).map_err(|_| "直播 URL 无效")?;
                     let body =
                         legacy_config_content(response.body(), config_key.as_deref(), token)?;
+                    runtime_android_log(&format!("live fetch body bytes={}", body.len()));
                     match crate::live::parse(&body, Some(&base)) {
-                        Ok(mut loaded) => channels.append(&mut loaded),
+                        Ok(mut loaded) => {
+                            runtime_android_log(&format!("live parse channels={}", loaded.len()));
+                            channels.append(&mut loaded)
+                        }
                         Err(crate::live::LiveError::HlsPlaylist) => {
                             channels.push(crate::live::Channel {
                                 name: group
@@ -3294,12 +3871,17 @@ impl Backend {
                                     .unwrap_or("直播")
                                     .into(),
                                 group: String::new(),
-                                urls: vec![request_url],
+                                urls: vec![effective_url],
+                                source_names: vec![String::new()],
                                 logo: None,
                                 epg_id: None,
                                 epg_now: None,
                                 password: None,
                             })
+                        }
+                        Err(error) if builtin_sources => {
+                            runtime_android_log(&format!("live parse failed builtin: {error}"));
+                            continue;
                         }
                         Err(error) => return Err(error.to_string()),
                     }
@@ -3307,50 +3889,13 @@ impl Backend {
                         return Err("直播频道数量超过上限".into());
                     }
                 }
-                // Fetch an optional XMLTV endpoint declared by a live group
-                // and attach the programme active at the current wall clock.
-                // Keep the parsed windows until all channels have been
-                // processed so feeds with overlapping entries remain
-                // deterministic.
-                let mut epg_programmes = Vec::new();
-                for group in lives.as_array().ok_or("直播配置不是数组")? {
-                    let Some(epg_url) = group
-                        .get("epg")
-                        .or_else(|| group.get("epg_url"))
-                        .or_else(|| group.get("epgUrl"))
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty())
-                    else {
-                        continue;
-                    };
-                    let request = Request::builder(epg_url)
-                        .map_err(|error| error.to_string())?
-                        .max_response_body_bytes(crate::live::MAX_EPG_BYTES)
-                        .cancellation_token(network_token(token))
-                        .build()
-                        .map_err(|error| error.to_string())?;
-                    let response = NetworkClient::new(live_http.clone())
-                        .execute(request)
-                        .map_err(|error| error.to_string())?;
-                    if !(200..=299).contains(&response.status()) {
-                        continue;
+                if channels.is_empty() {
+                    return Err(if builtin_sources {
+                        "默认直播源暂时不可用，请在设置中更换直播地址"
+                    } else {
+                        "直播源没有可用频道"
                     }
-                    epg_programmes
-                        .extend(crate::live::parse_xmltv(response.body()).unwrap_or_default());
-                }
-                if !epg_programmes.is_empty() {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .ok()
-                        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
-                        .unwrap_or(0);
-                    for channel in &mut channels {
-                        if let Some(epg_id) = channel.epg_id.as_deref() {
-                            channel.epg_now =
-                                crate::live::current_epg_title(&epg_programmes, epg_id, now_ms)
-                                    .map(str::to_owned);
-                        }
-                    }
+                    .into());
                 }
                 if reverse_channels {
                     channels.reverse();
@@ -3361,10 +3906,17 @@ impl Backend {
             }
             Command::Subscription { url } => {
                 let url = url.trim().to_owned();
-                if url.len() > 8192
-                    || (!url.is_empty() && tvbox_network::ValidatedUrl::new(&url).is_err())
-                {
+                if url.len() > 8192 {
+                    runtime_android_log("subscription URL exceeds length limit");
                     return Err("订阅 URL 无效".into());
+                }
+                if !url.is_empty() {
+                    if let Err(error) = tvbox_network::ValidatedUrl::new(&url) {
+                        runtime_android_log(&format!(
+                            "subscription command URL invalid {url}: {error}"
+                        ));
+                        return Err("订阅 URL 无效".into());
+                    }
                 }
                 if url.is_empty() {
                     self.reset_sources(token)?;
@@ -3404,6 +3956,52 @@ impl Backend {
                 page = Page::Sources;
                 title = "订阅与来源".into();
                 items = self.sources()?;
+                // HomeActivity reloads the selected source immediately after a
+                // subscription is accepted. Keep the same flow so a successful
+                // subscription lands on the real home rail with its source
+                // header, category tabs and recommendations instead of leaving
+                // the user on a configuration-only page. A source whose home
+                // endpoint is temporarily unavailable is skipped so the next
+                // usable source can still open the real home rail. If every
+                // source fails, fall back to the source list with a bounded
+                // status message.
+                let home_sources = self
+                    .subscription
+                    .as_ref()
+                    .map(|subscription| {
+                        subscription
+                            .sources()
+                            .filter(|source| source.selectable())
+                            .map(|source| source.key().to_owned())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                for source in home_sources {
+                    match self.run(generation, Command::Home { source }, token) {
+                        Ok(Event::Home {
+                            generation,
+                            data,
+                            message,
+                        }) => {
+                            return Ok(Event::Home {
+                                generation,
+                                data,
+                                message: if message.is_empty() {
+                                    "订阅已更新".into()
+                                } else {
+                                    format!("订阅已更新\n{message}")
+                                },
+                            });
+                        }
+                        Ok(event) => return Ok(event),
+                        Err(error) => {
+                            message = format!(
+                                "订阅已更新，首页暂不可用: {}",
+                                error.chars().take(192).collect::<String>()
+                            );
+                        }
+                    }
+                }
             }
             Command::Sources => {
                 page = Page::Sources;
@@ -3418,7 +4016,23 @@ impl Backend {
                     .activate_source(&id)
                     .map_err(|error| error.to_string())?;
                 let result = self.fetch(&id, ApiOperation::Home, token)?;
-                let categories = ui::category_items(&id, &result);
+                let category_order = self
+                    .subscription
+                    .as_ref()
+                    .and_then(|subscription| subscription.source(&id))
+                    .and_then(|source| source.fields().get("categories"))
+                    .and_then(Value::as_array)
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .take(127)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let categories =
+                    ui::order_category_items(ui::category_items(&id, &result), &category_order);
                 let name = self
                     .subscription
                     .as_ref()
@@ -3432,14 +4046,15 @@ impl Backend {
                     .and_then(|value| value.as_u64())
                     .filter(|value| *value < 3)
                     .unwrap_or(0);
-                let home_rec_style = self
+                let recommendation_grid = self
                     .user
                     .setting("home_rec_style")
                     .map_err(|error| error.to_string())?
                     .and_then(|value| value.as_bool())
                     .unwrap_or(false);
-                let mut recommendations = if home_rec == 2 {
-                    self.user
+                let mut recommendations = match home_rec {
+                    2 => self
+                        .user
                         .history_page(0, 30)
                         .map_err(|error| error.to_string())?
                         .into_iter()
@@ -3461,9 +4076,18 @@ impl Backend {
                                 (!record.poster.is_empty()).then_some(record.poster);
                             entry
                         })
-                        .collect::<Vec<_>>()
-                } else {
-                    ui::catalog_items(&id, &result)
+                        .collect::<Vec<_>>(),
+                    0 => match self.remote_home_recommendations(token) {
+                        Ok(items) => items,
+                        Err(error) => {
+                            message = format!(
+                                "豆瓣热播暂不可用: {}",
+                                error.chars().take(256).collect::<String>()
+                            );
+                            ui::catalog_items(&id, &result)
+                        }
+                    },
+                    _ => ui::catalog_items(&id, &result),
                 };
                 if home_rec == 1 || (recommendations.is_empty() && !token.is_cancelled()) {
                     match self.fetch(&id, ApiOperation::HomeVideos, token) {
@@ -3481,10 +4105,15 @@ impl Backend {
                 // screen shows a bounded first window and category paging is
                 // still available for the complete catalogue.
                 recommendations.truncate(30);
-                if !home_rec_style {
-                    for entry in &mut recommendations {
-                        entry.card.style = crate::ui_scene::CardStyle::GlassButton;
-                    }
+                // `item_user_hot_vod.xml` is the single recommendation item
+                // used by the legacy home screen. `HOME_REC_STYLE` changes
+                // its list/grid orientation and span count, while the card
+                // itself always remains a poster with its footer, cover and
+                // focus treatment. Keep the model as Poster here so the Rust
+                // renderer cannot replace the original poster rail with a
+                // text-only glass button when the list mode is selected.
+                for entry in &mut recommendations {
+                    entry.card.style = crate::ui_scene::CardStyle::Poster;
                 }
                 return Ok(Event::Home {
                     generation,
@@ -3498,6 +4127,8 @@ impl Backend {
                             .and_then(|value| value.as_str().map(str::to_owned)),
                         categories,
                         recommendations,
+                        recommendation_grid,
+                        recommendation_history: home_rec == 2,
                     },
                     message,
                 });
@@ -3807,9 +4438,12 @@ impl Backend {
                     }
                 }
                 let mut result = if parse_webview || parse_requested {
-                    crate::play_resolver::resolve(
+                    crate::play_resolver::resolve_with_rules(
                         result,
                         parsers,
+                        self.subscription
+                            .as_ref()
+                            .and_then(|subscription| subscription.document().get("rules")),
                         &self.http,
                         network_token(token),
                     )?
@@ -4176,6 +4810,9 @@ impl Backend {
                     ));
                 } else if key == "restore_backup" {
                     let backup_dir = self.directory.join("backups");
+                    if !backup_dir.is_dir() {
+                        return Err("没有可恢复的备份".into());
+                    }
                     let mut bundles = std::fs::read_dir(&backup_dir)
                         .map_err(|error| error.to_string())?
                         .filter_map(Result::ok)
@@ -4332,6 +4969,23 @@ impl Backend {
                             std::fs::remove_dir_all(&path).map_err(|error| error.to_string())?;
                         }
                     }
+                    // Drop owners of deleted runtime files before the next
+                    // source call. A live Python worker or JAR binding keeps
+                    // stale paths and would otherwise fail after the cache
+                    // clear until the process restarted.
+                    self.python.take();
+                    self.python_sources.clear();
+                    self.jars.take();
+                    self.jar_sources.clear();
+                    self.jar_artifacts.clear();
+                    // QuickJS workers retain compiled modules and native
+                    // handles outside `modules`. Drop the owner as part of a
+                    // cache clear so deleted artifacts cannot stay reachable
+                    // and so the next request starts with a clean pool.
+                    self.scripts.take();
+                    self.modules.clear();
+                    self.loaded.clear();
+                    self.apis.clear();
                     notice = Some("播放与脚本缓存已清理".into());
                 } else if key == "doh_url" {
                     let url = value.as_str().ok_or("DoH 地址必须是字符串")?.trim();
@@ -4628,9 +5282,9 @@ impl Backend {
                 let doh_label = if doh_url.is_empty() {
                     "系统 DNS"
                 } else if doh_url.contains("cloudflare") {
-                    "Cloudflare DoH"
+                    "Cloudflare DNS"
                 } else if doh_url.contains("google") {
-                    "Google DoH"
+                    "Google DNS"
                 } else {
                     "自定义 DoH"
                 };
@@ -4840,9 +5494,9 @@ impl Backend {
                             match play_type {
                                 10 => "MX 播放器",
                                 11 => "Reex 播放器",
-                                12 => "Just Player",
+                                12 => "Just 播放器",
                                 13 => "附近 TVBox",
-                                _ => "内置 Rust 播放器",
+                                _ => "内置播放器",
                             },
                             ui::Action::Setting {
                                 key: "play_type".into(),
@@ -4860,9 +5514,9 @@ impl Backend {
                             match live_play_type {
                                 10 => "MX 播放器",
                                 11 => "Reex 播放器",
-                                12 => "Just Player",
+                                12 => "Just 播放器",
                                 13 => "附近 TVBox",
-                                _ => "内置 Rust 播放器",
+                                _ => "内置播放器",
                             },
                             ui::Action::Setting {
                                 key: "live_play_type".into(),
@@ -4987,7 +5641,7 @@ impl Backend {
                         ),
                         item(
                             "恢复最近备份",
-                            "恢复 backups 目录中的最新快照",
+                                "恢复备份目录中的最新快照",
                             ui::Action::Setting {
                                 key: "restore_backup".into(),
                                 value: Value::Bool(true),
@@ -5091,7 +5745,7 @@ impl Backend {
                         value
                     }
                     "password" => value,
-                    _ => unreachable!(),
+                    _ => return Err("WebDAV 设置字段无效".into()),
                 };
                 let mut settings = self
                     .user
@@ -5209,7 +5863,7 @@ impl Backend {
                 return self.select_dav(generation, listing, index, token);
             }
             Command::RemotePush { .. } | Command::RemoteDiscover => {
-                unreachable!("remote commands are handled before the page command dispatch")
+                return Err("远程命令不能在页面调度器中执行".into());
             }
         }
         Ok(Event::Items {

@@ -14,6 +14,9 @@ pub enum CardStyle {
     HeaderAction,
     HomeAction,
     Tab,
+    /// Provider category filter option shown in the home top rail. The
+    /// legacy app uses a dialog, but it must never enter the poster waterfall.
+    FilterAction,
     Poster,
     DetailAction,
     Episode,
@@ -192,6 +195,7 @@ pub enum SceneKind {
         source_name: String,
         clock_text: String,
         quick_count: usize,
+        recommendation_grid: bool,
     },
     Detail(Box<DetailHeader>),
     Search {
@@ -528,11 +532,12 @@ mod tests {
     fn rejects_bad_selection_and_pixel_buffers() {
         let mut scene = UiScene::notice(1, "", "");
         scene.kind = SceneKind::Home {
-            tabs: vec!["我的".into()],
+            tabs: vec!["主页".into()],
             active_tab: 1,
             source_name: String::new(),
             clock_text: String::new(),
             quick_count: 7,
+            recommendation_grid: false,
         };
         assert!(!scene.validate());
         scene.kind = SceneKind::Grid;

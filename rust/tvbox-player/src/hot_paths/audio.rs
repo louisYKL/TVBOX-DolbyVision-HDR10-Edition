@@ -1,5 +1,3 @@
-use std::convert::TryInto;
-
 const PCM8: i32 = 3;
 const PCM16: i32 = 2;
 const PCM24: i32 = 0x2000_0000;
@@ -18,14 +16,18 @@ fn sample_bytes(encoding: i32) -> Option<usize> {
 
 #[inline]
 fn read_sample(data: &[u8], encoding: i32) -> f64 {
+    let required = sample_bytes(encoding).unwrap_or(0);
+    if required == 0 || data.len() < required {
+        return 0.0;
+    }
     match encoding {
         PCM8 => ((data[0] as i32 - 128) * 256) as f64,
-        PCM16 => i16::from_le_bytes(data[..2].try_into().unwrap()) as f64,
+        PCM16 => i16::from_le_bytes([data[0], data[1]]) as f64,
         // The Java/ExoPlayer PCM24 path takes the high 16 bits of the signed 24-bit sample.
-        PCM24 => i16::from_le_bytes(data[1..3].try_into().unwrap()) as f64,
-        PCM32 => (i32::from_le_bytes(data[..4].try_into().unwrap()) >> 16) as f64,
+        PCM24 => i16::from_le_bytes([data[1], data[2]]) as f64,
+        PCM32 => (i32::from_le_bytes([data[0], data[1], data[2], data[3]]) >> 16) as f64,
         PCM_FLOAT => {
-            let value = f32::from_le_bytes(data[..4].try_into().unwrap());
+            let value = f32::from_le_bytes([data[0], data[1], data[2], data[3]]);
             if value.is_nan() {
                 0.0
             } else if value >= 1.0 {

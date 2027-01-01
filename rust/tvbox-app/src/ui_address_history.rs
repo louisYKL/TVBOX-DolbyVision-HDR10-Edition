@@ -80,7 +80,7 @@ impl AddressHistoryState {
                 .rev()
                 .nth(86)
                 .map(|(index, _)| index)
-                .unwrap();
+                .unwrap_or(0);
             let mut text = value.chars().take(72).collect::<String>();
             text.push('…');
             text.push_str(&value[end..]);

@@ -52,6 +52,21 @@ pub trait RenderSink: Send + Sync + 'static {
     fn on_hdr_action(&self, action: OutputAction);
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PipelineError {
+    Thread(String),
+}
+
+impl std::fmt::Display for PipelineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Thread(error) => write!(f, "failed to start playback worker: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for PipelineError {}
+
 struct PipelineShared {
     generation: AtomicU64,
     released: AtomicBool,
@@ -76,7 +91,7 @@ impl PlaybackPipeline {
         sink: Arc<S>,
         display_caps: u32,
         queue_capacity: usize,
-    ) -> Self
+    ) -> Result<Self, PipelineError>
     where
         V: PacketDecoder,
         A: PacketDecoder,
@@ -94,25 +109,37 @@ impl PlaybackPipeline {
 
         let video_shared = Arc::clone(&shared);
         let video_sink = Arc::clone(&sink);
-        let video_thread = thread::Builder::new()
+        let video_thread = match thread::Builder::new()
             .name("tvbox-video-decode".into())
             .spawn(move || decode_loop(video_decoder, video_rx, video_shared, video_sink))
-            .expect("failed to start video decode thread");
+        {
+            Ok(thread) => thread,
+            Err(error) => return Err(PipelineError::Thread(error.to_string())),
+        };
 
         let audio_shared = Arc::clone(&shared);
         let audio_sink = Arc::clone(&sink);
-        let audio_thread = thread::Builder::new()
+        let audio_thread = match thread::Builder::new()
             .name("tvbox-audio-decode".into())
             .spawn(move || decode_loop(audio_decoder, audio_rx, audio_shared, audio_sink))
-            .expect("failed to start audio decode thread");
+        {
+            Ok(thread) => thread,
+            Err(error) => {
+                shared.released.store(true, Ordering::Release);
+                drop(audio_tx);
+                drop(video_tx);
+                let _ = video_thread.join();
+                return Err(PipelineError::Thread(error.to_string()));
+            }
+        };
 
-        Self {
+        Ok(Self {
             shared,
             video_tx: Some(video_tx),
             audio_tx: Some(audio_tx),
             video_thread: Some(video_thread),
             audio_thread: Some(audio_thread),
-        }
+        })
     }
 
     pub fn generation(&self) -> u64 {
@@ -304,7 +331,8 @@ mod tests {
             Arc::clone(&sink),
             hdr10_cap,
             8,
-        );
+        )
+        .expect("test playback workers should start");
 
         let g1 = pipeline.generation();
         for i in 0..4 {

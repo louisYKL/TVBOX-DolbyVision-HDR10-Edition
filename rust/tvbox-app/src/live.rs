@@ -9,6 +9,61 @@ pub const MAX_LIVE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CHANNELS: usize = 4096;
 pub const MAX_CHANNEL_URLS: usize = 16;
 pub const MAX_EPG_BYTES: usize = 4 * 1024 * 1024;
+/// Default DIYP-compatible EPG endpoint used by the legacy TVBox client.
+/// The endpoint accepts a channel name and date in the URL template.
+pub const DEFAULT_EPG_ADDRESS: &str = "http://epg.51zmt.top:8000/api/diyp/?ch={name}&date={date}";
+
+/// Expand the placeholders accepted by the legacy EPG setting. Channel names
+/// are percent encoded so Chinese names and punctuation remain valid query
+/// values. Unknown placeholders are preserved for provider-specific URLs.
+pub fn expand_epg_url(template: &str, channel_name: &str, date: &str) -> String {
+    let encoded_name: String =
+        url::form_urlencoded::byte_serialize(channel_name.as_bytes()).collect();
+    template
+        .replace("{name}", &encoded_name)
+        .replace("{date}", date)
+}
+
+/// Match the legacy EPG query cleanup. Providers commonly append quality or
+/// stream labels to the visible channel name, while DIYP keys use the first
+/// plain token.
+pub fn normalize_epg_name(value: &str) -> String {
+    let mut name = value.split_whitespace().next().unwrap_or(value).trim();
+    for suffix in ["超高清", "高清", "标清", "HD", "SD"] {
+        if let Some(stripped) = name.strip_suffix(suffix) {
+            name = stripped.trim();
+        }
+    }
+    name.to_owned()
+}
+
+/// Return the current China Standard Time date in the format expected by DIYP
+/// EPG services. The legacy client formats EPG requests in GMT+8 regardless of
+/// the device's local timezone.
+pub fn current_epg_date() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    // The legacy EPG endpoint formats dates in China Standard Time.
+    let days = seconds.saturating_add(8 * 3_600) / 86_400;
+    let (year, month, day) = civil_from_days(days as i64);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+// Howard Hinnant's public-domain civil calendar conversion, using a day count
+// relative to 1970-01-01. It avoids pulling a date/time crate into the APK.
+fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
 pub const MAX_EPG_PROGRAMS: usize = 16_384;
 pub const MAX_TIMESHIFT_SECONDS: u64 = 7 * 24 * 60 * 60;
 #[derive(Clone, Debug)]
@@ -16,11 +71,87 @@ pub struct Channel {
     pub name: String,
     pub group: String,
     pub urls: Vec<String>,
+    /// Optional `$线路名` labels aligned with `urls`.
+    pub source_names: Vec<String>,
     pub logo: Option<String>,
     pub epg_id: Option<String>,
     pub epg_now: Option<String>,
     pub password: Option<String>,
 }
+/// A bounded XMLTV programme entry. Timestamps retain the source text so the
+/// caller can apply the device timezone and clock policy at display time.
+fn split_source(value: &str) -> (&str, &str) {
+    value
+        .split_once('$')
+        .map_or((value.trim(), ""), |(url, name)| (url.trim(), name.trim()))
+}
+
+/// The maintained iptv-org China stream list intentionally leaves
+/// `group-title` empty. Derive stable Chinese groups from the channel name so
+/// the live drawer remains organized while the upstream playlist keeps its
+/// broad HTTP/HLS coverage.
+fn inferred_group(name: &str) -> String {
+    let compact = name.to_ascii_lowercase();
+    if compact.contains("cctv") || name.contains("中央") {
+        return "央视".into();
+    }
+    if name.contains("卫视") {
+        return "卫视".into();
+    }
+    for (needle, group) in [
+        ("北京", "北京"),
+        ("上海", "上海"),
+        ("广东", "广东"),
+        ("湖南", "湖南"),
+        ("浙江", "浙江"),
+        ("江苏", "江苏"),
+        ("安徽", "安徽"),
+        ("山东", "山东"),
+        ("河南", "河南"),
+        ("湖北", "湖北"),
+        ("四川", "四川"),
+        ("福建", "福建"),
+        ("江西", "江西"),
+        ("广西", "广西"),
+        ("云南", "云南"),
+        ("贵州", "贵州"),
+        ("陕西", "陕西"),
+        ("辽宁", "辽宁"),
+        ("吉林", "吉林"),
+        ("黑龙江", "黑龙江"),
+        ("天津", "天津"),
+        ("重庆", "重庆"),
+        ("河北", "河北"),
+        ("山西", "山西"),
+        ("内蒙古", "内蒙古"),
+        ("新疆", "新疆"),
+        ("西藏", "西藏"),
+        ("甘肃", "甘肃"),
+        ("宁夏", "宁夏"),
+        ("青海", "青海"),
+        ("海南", "海南"),
+    ] {
+        if name.contains(needle) {
+            return group.into();
+        }
+    }
+    for (needle, group) in [
+        ("新闻", "新闻"),
+        ("体育", "体育"),
+        ("少儿", "少儿"),
+        ("儿童", "少儿"),
+        ("财经", "财经"),
+        ("电影", "电影"),
+        ("音乐", "音乐"),
+        ("纪录", "纪录片"),
+    ] {
+        if name.contains(needle) {
+            return group.into();
+        }
+    }
+    "其他".into()
+}
+
 /// A bounded XMLTV programme entry. Timestamps retain the source text so the
 /// caller can apply the device timezone and clock policy at display time.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,6 +311,22 @@ pub fn current_epg_title<'a>(
         .min_by_key(|(duration, _)| *duration)
         .map(|(_, title)| title)
 }
+
+/// Select an active programme when a single channel request omits a usable
+/// channel ID. DIYP endpoints commonly return the queried channel name as a
+/// display alias and leave each item without a channel field.
+pub fn current_epg_title_any<'a>(programmes: &'a [EpgProgram], now_ms: i64) -> Option<&'a str> {
+    programmes
+        .iter()
+        .filter_map(|programme| {
+            let start = epg_timestamp_ms(&programme.start)?;
+            let stop = epg_timestamp_ms(&programme.stop)?;
+            (start <= now_ms && now_ms < stop)
+                .then_some((stop.saturating_sub(start), programme.title.as_str()))
+        })
+        .min_by_key(|(duration, _)| *duration)
+        .map(|(_, title)| title)
+}
 #[derive(Debug)]
 pub enum LiveError {
     TooLarge,
@@ -190,7 +337,14 @@ pub enum LiveError {
 }
 impl fmt::Display for LiveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "live source error: {self:?}")
+        let message = match self {
+            Self::TooLarge => "直播源内容超过大小限制",
+            Self::InvalidUtf8 => "直播源不是有效文本",
+            Self::InvalidChannel => "直播源格式无效",
+            Self::HlsPlaylist => "直播地址是 HLS 播放列表",
+            Self::InvalidUrl => "直播源地址无效",
+        };
+        f.write_str(message)
     }
 }
 impl std::error::Error for LiveError {}
@@ -215,6 +369,11 @@ fn push(channels: &mut Vec<Channel>, channel: Channel) -> Result<(), LiveError> 
         || channel.group.len() > 4096
         || channel.urls.is_empty()
         || channel.urls.len() > MAX_CHANNEL_URLS
+        || (!channel.source_names.is_empty() && channel.source_names.len() != channel.urls.len())
+        || channel
+            .source_names
+            .iter()
+            .any(|name| name.len() > 512 || name.chars().any(char::is_control))
     {
         return Err(LiveError::InvalidChannel);
     }
@@ -290,9 +449,11 @@ fn m3u(text: &str, base: Option<&Url>) -> Result<Vec<Channel>, LiveError> {
     let mut group = String::new();
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         if let Some(info) = line.strip_prefix("#EXTINF:") {
-            if pending.is_some() {
-                return Err(LiveError::InvalidChannel);
-            }
+            // Some maintained playlists contain a second EXTINF before the
+            // previous entry's URL. The original TVBox importer discards the
+            // incomplete entry and keeps scanning, so one malformed row does
+            // not hide the remaining channels.
+            pending.take();
             let mut quote = None;
             let mut comma = None;
             for (index, character) in info.char_indices() {
@@ -311,6 +472,7 @@ fn m3u(text: &str, base: Option<&Url>) -> Result<Vec<Channel>, LiveError> {
                 name: info[split + 1..].trim().to_string(),
                 group: group.clone(),
                 urls: Vec::new(),
+                source_names: Vec::new(),
                 logo: None,
                 epg_id: None,
                 epg_now: None,
@@ -333,6 +495,9 @@ fn m3u(text: &str, base: Option<&Url>) -> Result<Vec<Channel>, LiveError> {
                     _ => {}
                 }
             }
+            if channel.group.is_empty() {
+                channel.group = inferred_group(&channel.name);
+            }
             pending = Some(channel);
         } else if let Some(value) = line.strip_prefix("#EXTGRP:") {
             group = value.trim().to_string();
@@ -341,29 +506,73 @@ fn m3u(text: &str, base: Option<&Url>) -> Result<Vec<Channel>, LiveError> {
             }
         } else if !line.starts_with('#') {
             let mut channel = pending.take().ok_or(LiveError::InvalidChannel)?;
-            channel.urls.push(absolute(base, line)?);
+            // IPTV M3U exporters use the same `$source name` suffix as the
+            // JSON/TXT formats. The suffix is display metadata and must not
+            // become part of the URL sent to the player.
+            let (source_url, source_name) = split_source(line);
+            channel.urls.push(absolute(base, source_url)?);
+            channel.source_names.push(source_name.to_owned());
             push(&mut channels, channel)?;
         }
-    }
-    if pending.is_some() {
-        return Err(LiveError::InvalidChannel);
     }
     Ok(channels)
 }
 fn txt(text: &str, base: Option<&Url>) -> Result<Vec<Channel>, LiveError> {
     let mut channels = Vec::new();
     let mut group = String::new();
+    let mut pending = None::<Channel>;
+    let finish = |pending: &mut Option<Channel>, channels: &mut Vec<Channel>| {
+        let Some(channel) = pending.take() else {
+            return Ok::<(), LiveError>(());
+        };
+        if channel.urls.is_empty() {
+            return Ok(());
+        }
+        match push(channels, channel) {
+            Ok(()) | Err(LiveError::InvalidChannel) => Ok(()),
+            Err(error) => Err(error),
+        }
+    };
     for line in text
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
     {
-        let (name, urls) = line.split_once(',').ok_or(LiveError::InvalidChannel)?;
+        // Public TXT lists frequently contain a wrapped URL continuation or a
+        // stray status line. The legacy importer keeps the valid channels and
+        // ignores those rows, so one malformed line must not discard the list.
+        let Some((name, urls)) = line.split_once(',') else {
+            if let Some(channel) = pending.as_mut() {
+                let (source_url, source_name) = split_source(line);
+                if let Ok(url) = absolute(base, source_url) {
+                    channel.urls.push(url);
+                    channel.source_names.push(source_name.to_owned());
+                }
+            }
+            continue;
+        };
+        finish(&mut pending, &mut channels)?;
         if urls.trim() == "#genre#" {
             group = name.trim().to_string();
             continue;
         }
+        if name.trim().is_empty() || urls.trim().is_empty() {
+            if !name.trim().is_empty() && urls.trim().is_empty() {
+                pending = Some(Channel {
+                    name: name.trim().to_owned(),
+                    group: group.clone(),
+                    urls: Vec::new(),
+                    source_names: Vec::new(),
+                    logo: None,
+                    epg_id: None,
+                    epg_now: None,
+                    password: None,
+                });
+            }
+            continue;
+        }
         let mut alternatives = Vec::new();
+        let mut source_names = Vec::new();
         let mut remainder = urls.trim();
         // Split only a '#' that begins another absolute URL; keep ordinary URI
         // fragments intact instead of corrupting signed/proxy channel addresses.
@@ -379,25 +588,39 @@ fn txt(text: &str, base: Option<&Url>) -> Result<Vec<Channel>, LiveError> {
                 None
             }
         }) {
-            alternatives.push(absolute(base, remainder[..index].trim())?);
+            let (source_url, source_name) = split_source(&remainder[..index]);
+            let Ok(url) = absolute(base, source_url) else {
+                alternatives.clear();
+                break;
+            };
+            alternatives.push(url);
+            source_names.push(source_name.to_owned());
             remainder = &remainder[index + 1..];
             if alternatives.len() >= MAX_CHANNEL_URLS {
                 return Err(LiveError::TooLarge);
             }
         }
-        alternatives.push(absolute(base, remainder)?);
-        push(
-            &mut channels,
-            Channel {
-                name: name.trim().to_string(),
-                group: group.clone(),
-                urls: alternatives,
-                logo: None,
-                epg_id: None,
-                epg_now: None,
-                password: None,
-            },
-        )?;
+        let (source_url, source_name) = split_source(remainder);
+        let Ok(url) = absolute(base, source_url) else {
+            continue;
+        };
+        alternatives.push(url);
+        source_names.push(source_name.to_owned());
+        pending = Some(Channel {
+            name: name.trim().to_string(),
+            group: group.clone(),
+            urls: alternatives,
+            source_names,
+            logo: None,
+            epg_id: None,
+            epg_now: None,
+            password: None,
+        });
+        finish(&mut pending, &mut channels)?;
+    }
+    finish(&mut pending, &mut channels)?;
+    if channels.is_empty() {
+        return Err(LiveError::InvalidChannel);
     }
     Ok(channels)
 }
@@ -405,11 +628,24 @@ pub fn inline_json(value: &Value, base: Option<&Url>) -> Result<Vec<Channel>, Li
     let groups = value.as_array().ok_or(LiveError::InvalidChannel)?;
     let mut channels = Vec::new();
     for group in groups {
-        let group_name = group
+        let raw_group_name = group
             .get("group")
             .or_else(|| group.get("name"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        // Legacy TVBox encodes a protected group as `name_password`.
+        // Preserve explicit JSON password fields when present, otherwise
+        // decode the suffix before exposing the group label.
+        let (group_name, suffix_password) = raw_group_name
+            .split_once('_')
+            .map(|(name, password)| (name.trim(), Some(password.trim())))
+            .unwrap_or((raw_group_name.trim(), None));
+        let group_password = group
+            .get("password")
+            .or_else(|| group.get("pwd"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty() && value.len() <= 128)
+            .or_else(|| suffix_password.filter(|value| !value.is_empty() && value.len() <= 128));
         let Some(items) = group.get("channels").and_then(Value::as_array) else {
             continue;
         };
@@ -419,18 +655,32 @@ pub fn inline_json(value: &Value, base: Option<&Url>) -> Result<Vec<Channel>, Li
                 .and_then(Value::as_str)
                 .ok_or(LiveError::InvalidChannel)?;
             let mut urls = Vec::new();
-            if let Some(values) = item.get("urls").and_then(Value::as_array) {
-                for value in values {
+            let mut source_names = Vec::new();
+            if let Some(values) = item.get("urls") {
+                let mut append = |value: &str| -> Result<(), LiveError> {
                     if urls.len() == MAX_CHANNEL_URLS {
                         return Err(LiveError::TooLarge);
                     }
-                    urls.push(absolute(
-                        base,
-                        value.as_str().ok_or(LiveError::InvalidUrl)?,
-                    )?);
+                    let (source_url, source_name) = split_source(value);
+                    urls.push(absolute(base, source_url)?);
+                    source_names.push(source_name.to_owned());
+                    Ok(())
+                };
+                match values {
+                    Value::Array(values) => {
+                        for value in values {
+                            append(value.as_str().ok_or(LiveError::InvalidUrl)?)?;
+                        }
+                    }
+                    // A few legacy feeds emit one URL as a scalar instead of
+                    // the array accepted by the original safeJsonStringList.
+                    Value::String(value) => append(value)?,
+                    _ => return Err(LiveError::InvalidUrl),
                 }
             } else if let Some(value) = item.get("url").and_then(Value::as_str) {
-                urls.push(absolute(base, value)?);
+                let (source_url, source_name) = split_source(value);
+                urls.push(absolute(base, source_url)?);
+                source_names.push(source_name.to_owned());
             }
             let logo = item
                 .get("logo")
@@ -444,18 +694,19 @@ pub fn inline_json(value: &Value, base: Option<&Url>) -> Result<Vec<Channel>, Li
                     name: name.into(),
                     group: group_name.into(),
                     urls,
+                    source_names,
                     logo,
                     epg_id: item
                         .get("tvg-id")
+                        .or_else(|| item.get("tvg_id"))
+                        .or_else(|| item.get("epg_id"))
+                        .or_else(|| item.get("epgId"))
+                        .or_else(|| item.get("id"))
                         .and_then(Value::as_str)
-                        .map(str::to_string),
+                        .map(str::to_string)
+                        .or_else(|| Some(name.to_owned())),
                     epg_now: None,
-                    password: group
-                        .get("password")
-                        .or_else(|| group.get("pwd"))
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty() && value.len() <= 128)
-                        .map(str::to_owned),
+                    password: group_password.map(str::to_owned),
                 },
             )?;
         }
@@ -546,6 +797,163 @@ pub fn parse_xmltv(bytes: &[u8]) -> Result<Vec<EpgProgram>, LiveError> {
     Ok(output)
 }
 
+/// Parse either XMLTV or the JSON EPG shape used by the legacy DIYP endpoint.
+/// JSON entries accept `epg_data`, `data`, or `list` arrays and the common
+/// `start`/`end` and `*_time` field spellings.
+pub fn parse_epg(bytes: &[u8]) -> Result<Vec<EpgProgram>, LiveError> {
+    if let Ok(programmes) = parse_xmltv(bytes) {
+        if !programmes.is_empty() {
+            return Ok(programmes);
+        }
+    }
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| LiveError::InvalidChannel)?;
+    let root = value.as_object();
+    let channel = root
+        .and_then(|root| root.get("channel_name").or_else(|| root.get("channel")))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let array = root
+        .and_then(|root| {
+            [root.get("epg_data"), root.get("data"), root.get("list")]
+                .into_iter()
+                .flatten()
+                .find_map(Value::as_array)
+        })
+        .or_else(|| value.as_array())
+        .or_else(|| {
+            root.and_then(|root| {
+                root.get("data")
+                    .and_then(Value::as_object)
+                    .and_then(|data| {
+                        [data.get("epg_data"), data.get("list")]
+                            .into_iter()
+                            .flatten()
+                            .find_map(Value::as_array)
+                    })
+            })
+        })
+        .ok_or(LiveError::InvalidChannel)?;
+    let mut output = Vec::new();
+    for item in array.iter().take(MAX_EPG_PROGRAMS) {
+        let object = item.as_object().ok_or(LiveError::InvalidChannel)?;
+        let title = object
+            .get("title")
+            .or_else(|| object.get("name"))
+            .or_else(|| object.get("program"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let title = title
+            .trim_end_matches(" --免费使用")
+            .trim_end_matches("--免费使用")
+            .trim();
+        if title.is_empty() || title.contains("未提供") || title.contains("暂无") {
+            continue;
+        }
+        let start = object
+            .get("start")
+            .or_else(|| object.get("start_time"))
+            .or_else(|| object.get("starttime"))
+            .and_then(epg_value_timestamp);
+        let stop = object
+            .get("end")
+            .or_else(|| object.get("end_time"))
+            .or_else(|| object.get("endtime"))
+            .and_then(epg_value_timestamp);
+        if title.is_empty() || start.is_none() || stop.is_none() {
+            continue;
+        }
+        let start = start.unwrap_or_default();
+        let mut stop = stop.unwrap_or_default();
+        if let (Some(start_ms), Some(stop_ms)) = (epg_timestamp_ms(&start), epg_timestamp_ms(&stop))
+        {
+            if stop_ms <= start_ms {
+                stop = format_epg_timestamp_ms(stop_ms.saturating_add(86_400_000));
+            }
+        }
+        output.push(EpgProgram {
+            channel_id: object
+                .get("channel")
+                .or_else(|| object.get("channel_id"))
+                .and_then(Value::as_str)
+                .unwrap_or(channel)
+                .to_owned(),
+            start,
+            stop,
+            title: title.to_owned(),
+        });
+    }
+    Ok(output)
+}
+
+fn format_epg_timestamp_ms(value: i64) -> String {
+    let seconds = value.div_euclid(1_000);
+    let days = seconds.div_euclid(86_400);
+    let day_seconds = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}{month:02}{day:02}{:02}{:02}{:02}",
+        day_seconds / 3_600,
+        (day_seconds / 60) % 60,
+        day_seconds % 60
+    )
+}
+
+fn normalize_epg_timestamp(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.len() >= 14 && value.as_bytes()[..14].iter().all(u8::is_ascii_digit) {
+        return Some(value[..14].to_owned());
+    }
+    let digits: String = value.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() == 12 {
+        return Some(format!("{digits}00"));
+    }
+    if digits.len() == 4 && value.contains(':') {
+        let date = current_epg_date().replace('-', "");
+        return Some(format!("{date}{digits}00"));
+    }
+    if digits.len() == 6 && value.contains(':') {
+        let date = current_epg_date().replace('-', "");
+        return Some(format!("{date}{digits}"));
+    }
+    if digits.len() < 14 {
+        return None;
+    }
+    Some(digits[..14].to_owned())
+}
+
+fn epg_value_timestamp(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return normalize_epg_timestamp(text);
+    }
+    let number = value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|number| i64::try_from(number).ok()))?;
+    if number <= 0 {
+        return None;
+    }
+    // DIYP providers sometimes return Unix seconds or milliseconds instead
+    // of an XMLTV timestamp. Convert those values to the same bounded form.
+    if number >= 1_000_000_000 {
+        let seconds = if number >= 1_000_000_000_000 {
+            number / 1_000
+        } else {
+            number
+        };
+        let days = seconds.div_euclid(86_400);
+        let day_seconds = seconds.rem_euclid(86_400);
+        let (year, month, day) = civil_from_days(days);
+        return Some(format!(
+            "{year:04}{month:02}{day:02}{:02}{:02}{:02}",
+            day_seconds / 3_600,
+            (day_seconds / 60) % 60,
+            day_seconds % 60
+        ));
+    }
+    normalize_epg_timestamp(&number.to_string())
+}
+
 #[cfg(test)]
 mod epg_tests {
     use super::*;
@@ -598,6 +1006,38 @@ mod epg_tests {
         let channels = parse(input, None).unwrap();
         assert_eq!(channels.len(), 1);
         assert_eq!(channels[0].password.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn m3u_without_group_title_gets_chinese_channel_group() {
+        let input = "#EXTM3U\n#EXTINF:-1 tvg-id=1,CCTV-1 综合\nhttps://example.test/live.m3u8\n#EXTINF:-1 tvg-id=2,湖南卫视\nhttps://example.test/live2.m3u8\n".as_bytes();
+        let channels = parse(input, None).unwrap();
+        assert_eq!(
+            channels
+                .iter()
+                .map(|c| c.group.as_str())
+                .collect::<Vec<_>>(),
+            ["央视", "卫视"]
+        );
+    }
+
+    #[test]
+    fn m3u_skips_unpaired_extinf_rows() {
+        let input =
+            b"#EXTM3U\n#EXTINF:-1,stale\n#EXTINF:-1,usable\nhttps://example.test/live.m3u8\n";
+        let channels = parse(input, None).unwrap();
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].name, "usable");
+    }
+
+    #[test]
+    fn txt_keeps_single_url_channels() {
+        let input = b"News,#genre#\nCCTV1,https://example.test/live\n";
+        let channels = parse(input, None).unwrap();
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].name, "CCTV1");
+        assert_eq!(channels[0].group, "News");
+        assert_eq!(channels[0].urls, ["https://example.test/live"]);
     }
 
     #[test]

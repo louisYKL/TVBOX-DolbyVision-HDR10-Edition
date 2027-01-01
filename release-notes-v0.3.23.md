@@ -1,4 +1,4 @@
-# TVBox 0.3.23
+# TVBox 0.3.23 源码变更记录（未发布）
 
 ## Startup stability fix
 
@@ -7,13 +7,13 @@
 
 ## Built-in subscription defaults
 
-- A new installation without a saved runtime subscription starts with `http://www.饭太硬.cc/tv` for VOD and `http://tvlive.995116.xyz/` for live TV.
+- A new installation without a saved runtime subscription starts with the official 饭太硬 configuration mirror `https://qist.wyfc.qzz.io/fty.json` for VOD and `http://193.123.86.190:14888/TV/iptv.php` for live TV. Rust supplies Chinese groups when upstream metadata is empty.
+- The built-in live entry uses one maintained China playlist. A custom live address replaces it.
+- Live line switching now stays on the native live player path and preserves the selected channel's remaining fallback URLs. EPG loading is auxiliary and lazy, with DIYP JSON aliases, unavailable-title filtering, and overnight programme windows handled.
 - Existing user addresses remain authoritative. Clearing an address remains a persistent clear operation.
 
-## Verification
+## 当前源码检查
 
-- The complete workspace test run passed with 477 tests and 0 failures using locked offline dependencies, including 239 `tvbox-app` tests. The host log is stored at `E:\tools\toolscache\tvbox\rust-parity-host-20261231-120519-6fcf5f8a.log`.
-- ARM32 and ARM64 release checks passed without compiler warnings. The logs are stored at `E:\tools\toolscache\tvbox\rust-parity-armeabi-v7a-20261231-120519-6fcf5f8a.log` and `E:\tools\toolscache\tvbox\rust-parity-arm64-v8a-20261231-120519-6fcf5f8a.log`.
-- The final APKs contain no DEX files, use the Rust NativeActivity entry, and pass ELF class, architecture, 16 KiB alignment, signature, zip alignment, and manifest checks.
-- APK build artifacts are in `E:\tools\tvbox\artifacts\20261231-120630-d917de1cb3754c67a9f7f32146335ad0`.
-- Device and emulator execution were not used for this release. The Windows x86_64 host cannot run the ARM64 AVD, and the remote ARM adb target remained offline.
+- `cargo fmt --all` 和 `cargo check --offline --locked --workspace --all-targets` 已通过，`git diff --check` 已通过。
+- 本轮没有构建 APK、签名、安装、设备/模拟器运行或 GitHub 发布。不能把静态检查写成运行验收。
+- 播放、HDR、画面、触摸、遥控器和真实直播源仍需后续源码排查及维护者实际验证。

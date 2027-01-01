@@ -5,6 +5,10 @@ param(
     [switch]$Format
 )
 $ErrorActionPreference = 'Stop'
+# Cargo and the Android toolchain use stderr for ordinary warnings. Treat the
+# process exit code as the failure signal instead of converting warnings into
+# terminating PowerShell errors.
+$PSNativeCommandUseErrorActionPreference = $false
 $repoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 . (Join-Path $repoRoot 'scripts\local-build-environment.ps1')
 $context = New-TvboxBuildEnvironment 'build'
@@ -25,11 +29,19 @@ try {
         try {
             if ($target -eq 'host') {
                 if ($Tests) {
-                    & $cargo test --offline --locked --manifest-path $manifest --workspace --quiet 2>&1 |
-                        Tee-Object -FilePath $log -Append
+                    $nativeErrorPreference = $ErrorActionPreference
+                    $ErrorActionPreference = 'Continue'
+                    $output = & $cargo test --offline --locked --manifest-path $manifest --workspace --quiet -- --test-threads=1 2>&1
+                    $commandExit = $LASTEXITCODE
+                    $ErrorActionPreference = $nativeErrorPreference
+                    $output | Tee-Object -FilePath $log -Append
                 } else {
-                    & $cargo check --offline --locked --manifest-path $manifest --workspace --quiet 2>&1 |
-                        Tee-Object -FilePath $log -Append
+                    $nativeErrorPreference = $ErrorActionPreference
+                    $ErrorActionPreference = 'Continue'
+                    $output = & $cargo check --offline --locked --manifest-path $manifest --workspace --quiet 2>&1
+                    $commandExit = $LASTEXITCODE
+                    $ErrorActionPreference = $nativeErrorPreference
+                    $output | Tee-Object -FilePath $log -Append
                 }
             } else {
                 $ndk = (Join-Path $tvboxToolsRoot 'android-sdk\ndk\26.3.11579264\toolchains\llvm\prebuilt\windows-x86_64').Replace('\', '/')
@@ -51,10 +63,14 @@ try {
                     $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
                     [Environment]::SetEnvironmentVariable($name, $envs[$name], 'Process')
                 }
-                & $cargo check --offline --locked --release --manifest-path $manifest -p tvbox-app --target $rustTarget --quiet 2>&1 |
-                    Tee-Object -FilePath $log -Append
+                $nativeErrorPreference = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                $output = & $cargo check --offline --locked --release --manifest-path $manifest -p tvbox-app --target $rustTarget --quiet 2>&1
+                $commandExit = $LASTEXITCODE
+                $ErrorActionPreference = $nativeErrorPreference
+                $output | Tee-Object -FilePath $log -Append
             }
-            if ($LASTEXITCODE -ne 0) { throw "Rust parity check failed for $target" }
+            if ($commandExit -ne 0) { throw "Rust parity check failed for $target (exit $commandExit)" }
             [System.IO.File]::AppendAllText($log, "PASS: $target`n")
             Write-Host "PASS: $target"
         } finally {

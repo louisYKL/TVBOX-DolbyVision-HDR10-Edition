@@ -531,7 +531,7 @@ impl Completion {
                 .wait(slot)
                 .unwrap_or_else(|poison| poison.into_inner());
         }
-        slot.as_ref().expect("completion was just checked").clone()
+        slot.clone().unwrap_or(Err(SchedulerError::Shutdown))
     }
 
     fn wait_timeout(&self, timeout: Duration) -> Option<Result<(), SchedulerError>> {
@@ -698,10 +698,27 @@ impl Scheduler {
             let worker = thread::Builder::new()
                 .name(format!("tvbox-compat-worker-{index}"))
                 .stack_size(stack_size)
-                .spawn(move || worker_loop(worker_shared))
-                .expect("failed to start tvbox-compat scheduler worker");
+                .spawn(move || worker_loop(worker_shared));
+            // Android may refuse a thread under process limits. Continue with
+            // the workers that did start and let foreground work run inline
+            // when no worker is available instead of panicking during startup.
+            let Ok(worker) = worker else {
+                break;
+            };
             workers.push(worker);
         }
+        let worker_count = workers.len();
+        let limits = SchedulerLimits::new(
+            worker_count,
+            limits.quickjs_workers,
+            limits.python_workers,
+            limits.cpu_permits,
+        );
+        shared
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .limits = limits;
         Self {
             shared,
             workers,

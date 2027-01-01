@@ -108,6 +108,23 @@ impl FrameTarget for WindowReference {
             snapshot.surface_width.max(1) as u32,
             snapshot.surface_height.max(1) as u32,
         );
+        crate::ndk::android_log(&format!(
+            "frame render window={:p} size={}x{} scene_items={}",
+            self.window,
+            width,
+            height,
+            self.scene.items.len()
+        ));
+        let cpu_fallback = || {
+            // The primary window belongs to MediaCodec while the player is
+            // visible. Never lock and post a CPU shell frame over video just
+            // because the optional SDR child renderer failed.
+            if self.scene.overlay {
+                false
+            } else {
+                unsafe { crate::renderer::android::render_window_snapshot(self.window, snapshot) }
+            }
+        };
         if owner.window != self.window as usize || owner.width != width || owner.height != height {
             Self::reset(owner);
             owner.retired.retain(|retired| !retired.is_detached());
@@ -121,12 +138,44 @@ impl FrameTarget for WindowReference {
                     owner.width = width;
                     owner.height = height;
                 }
-                Err(_) => return DrawResult::Failed,
+                Err(error) => {
+                    crate::ndk::android_log(&format!("renderer new failed: {error}"));
+                    return if cpu_fallback() {
+                        crate::ndk::android_log(
+                            "CPU fallback submitted after renderer init failure",
+                        );
+                        DrawResult::Complete
+                    } else {
+                        DrawResult::Failed
+                    };
+                }
             }
         }
-        let renderer = owner.renderer.as_mut().unwrap();
+        let Some(renderer) = owner.renderer.as_mut() else {
+            return if cpu_fallback() {
+                DrawResult::Complete
+            } else {
+                DrawResult::Failed
+            };
+        };
         if renderer.set_content_rect(self.content_rect).is_err() {
-            return DrawResult::Failed;
+            // A driver may accept the EGL setup and still reject the first
+            // content rectangle. Detach the child surface before posting the
+            // CPU frame, otherwise the stale child can remain above the
+            // primary window and present as a black screen.
+            if let Some(renderer) = owner.renderer.take() {
+                if let Ok(retired) = renderer.retire() {
+                    owner.retired.push(retired);
+                }
+            }
+            owner.window = self.window as usize;
+            owner.width = width;
+            owner.height = height;
+            return if cpu_fallback() {
+                DrawResult::Complete
+            } else {
+                DrawResult::Failed
+            };
         }
         let result = if let Some(handle) = &self.subtitle {
             let Some(mut track) = handle.try_lock() else {
@@ -196,10 +245,39 @@ impl FrameTarget for WindowReference {
             renderer.draw(&self.scene)
         };
         match result {
-            Ok(true) if renderer.needs_animation_frame() => DrawResult::Animate,
-            Ok(true) => DrawResult::Complete,
-            Ok(false) => DrawResult::Retry,
-            Err(_) => DrawResult::Failed,
+            Ok(true) if renderer.needs_animation_frame() => {
+                crate::ndk::android_log("renderer draw submitted animate");
+                DrawResult::Animate
+            }
+            Ok(true) => {
+                crate::ndk::android_log("renderer draw submitted");
+                DrawResult::Complete
+            }
+            Ok(false) => {
+                crate::ndk::android_log("renderer draw backpressure");
+                DrawResult::Retry
+            }
+            Err(error) => {
+                crate::ndk::android_log(&format!("renderer draw failed: {error}"));
+                // Keep the primary NativeActivity window visible when the
+                // optional SurfaceControl/EGL path fails after initialization.
+                // Retiring first removes the stale opaque child surface that
+                // would otherwise cover the CPU fallback with black pixels.
+                if let Some(renderer) = owner.renderer.take() {
+                    if let Ok(retired) = renderer.retire() {
+                        owner.retired.push(retired);
+                    }
+                }
+                owner.window = self.window as usize;
+                owner.width = width;
+                owner.height = height;
+                if cpu_fallback() {
+                    crate::ndk::android_log("CPU fallback submitted after renderer draw failure");
+                    DrawResult::Complete
+                } else {
+                    DrawResult::Failed
+                }
+            }
         }
     }
 }
@@ -572,7 +650,9 @@ fn migrate_legacy_sqlite(vm: Option<&Arc<jni::JavaVM>>, directory: &std::path::P
             if !record.is_object() {
                 record = serde_json::json!({});
             }
-            let object = record.as_object_mut().expect("object created");
+            let Some(object) = record.as_object_mut() else {
+                continue;
+            };
             object.insert("source".into(), serde_json::Value::String(source));
             object.insert("id".into(), serde_json::Value::String(id));
             object.insert(
@@ -1208,6 +1288,11 @@ struct ActivityState {
     tap_confirmation: crate::pointer_tap::TapConfirmation,
     pointer_target: Option<usize>,
     pointer_scroll: (f32, f32),
+    /// Residual drag velocity in design pixels per timer tick. It decays on
+    /// the activity timer so touch scrolling keeps moving after release while
+    /// DPAD focus navigation remains discrete.
+    pointer_inertia: (f32, f32),
+    pointer_inertia_anchor: (f32, f32),
     pointer_seek_origin: Option<u64>,
     pointer_seek_preview: Option<u64>,
     active_source: Option<String>,
@@ -1315,6 +1400,8 @@ impl ActivityState {
         self.tap_confirmation.cancel();
         self.pointer_target = None;
         self.pointer_scroll = (0.0, 0.0);
+        self.pointer_inertia = (0.0, 0.0);
+        self.pointer_inertia_anchor = (0.0, 0.0);
         self.pointer_seek_origin = None;
         self.pointer_seek_preview = None;
     }
@@ -1489,8 +1576,14 @@ impl ActivityState {
             PointerGesture::LongPress { x, y } => {
                 let start = (x, y);
                 let end = (x, y);
+                // Keep the target captured on pointer-down while clearing the
+                // rest of the gesture state. `cancel_pointer` also clears
+                // `pointer_target`, so comparing after it would reject every
+                // long press and make history/favorites deletion unreachable
+                // from touch and mouse input.
+                let target = self.pointer_target;
                 self.cancel_pointer();
-                if self.ui.pointer_hit(start.0, start.1, viewport) != self.pointer_target {
+                if self.ui.pointer_hit(start.0, start.1, viewport) != target {
                     return false;
                 }
                 if let Some(action) = self.ui.pointer_long_press(start, end, viewport) {
@@ -1531,9 +1624,6 @@ impl ActivityState {
                                 ));
                             }
                             self.pointer_seek_origin = None;
-                        } else {
-                            self.pointer_seek_origin = None;
-                            self.pointer_seek_preview = None;
                         }
                     }
                     if !horizontal && delta.1 != 0.0 {
@@ -1566,9 +1656,28 @@ impl ActivityState {
                 if scale <= 0.0 {
                     return false;
                 }
+                if finished {
+                    self.pointer_inertia_anchor = end;
+                    // Keep a bounded fraction of the final finger velocity.
+                    // The timer applies this in design coordinates and decays
+                    // it, avoiding an unbounded fling on noisy touch input.
+                    self.pointer_inertia = (
+                        (-delta.0 / scale).clamp(-180.0, 180.0) * 0.72,
+                        (-delta.1 / scale).clamp(-180.0, 180.0) * 0.72,
+                    );
+                    if self.pointer_inertia.0.abs() > 2.0 || self.pointer_inertia.1.abs() > 2.0 {
+                        self.timer(true);
+                    }
+                }
                 self.pointer_scroll.0 -= delta.0 / scale;
                 self.pointer_scroll.1 -= delta.1 / scale;
-                let step = if horizontal { 120.0 } else { 50.0 };
+                // Convert finger movement into focus movement at a modest
+                // design pixel cadence.  The old 120/50px thresholds made a
+                // touch list feel stuck on high DPI phones because a whole
+                // card had to be crossed before the next frame changed.
+                // Keeping the remainder gives a stable, continuous drag
+                // signal while DPAD navigation remains index based.
+                let step = if horizontal { 64.0 } else { 28.0 };
                 let offset = if horizontal {
                     &mut self.pointer_scroll.0
                 } else {
@@ -1589,15 +1698,47 @@ impl ActivityState {
             }
         }
     }
+    fn tick_pointer_inertia(&mut self) -> bool {
+        let (vx, vy) = self.pointer_inertia;
+        if vx.abs() <= 0.5 && vy.abs() <= 0.5 {
+            self.pointer_inertia = (0.0, 0.0);
+            if self.media.is_none() && self.retiring_media.is_none() {
+                self.timer(false);
+            }
+            return false;
+        }
+        let viewport = self.viewport();
+        // A timer tick is short, so use a small dead zone and preserve the
+        // direction of a fling.  This avoids dropping the tail of a swipe
+        // when the velocity is below one full card stride.
+        let horizontal = if vx.abs() >= 14.0 {
+            (vx / 64.0).round().clamp(-8.0, 8.0).max(vx.signum()) as i32
+        } else {
+            0
+        };
+        let vertical = if vy.abs() >= 10.0 {
+            (vy / 28.0).round().clamp(-8.0, 8.0).max(vy.signum()) as i32
+        } else {
+            0
+        };
+        let changed = if horizontal != 0 || vertical != 0 {
+            self.ui
+                .scroll_pointer(self.pointer_inertia_anchor, horizontal, vertical, viewport)
+        } else {
+            false
+        };
+        self.pointer_inertia = (vx * 0.86, vy * 0.86);
+        changed
+    }
     fn timer(&self, enabled: bool) {
         let value = TimerSpec {
             interval: Timespec {
                 seconds: 0,
-                nanos: if enabled { 250_000_000 } else { 0 },
+                nanos: if enabled { 16_000_000 } else { 0 },
             },
             initial: Timespec {
                 seconds: 0,
-                nanos: if enabled { 250_000_000 } else { 0 },
+                nanos: if enabled { 16_000_000 } else { 0 },
             },
         };
         unsafe { timerfd_settime(self.timer_fd.as_raw_fd(), 0, &value, std::ptr::null_mut()) };
@@ -1721,8 +1862,10 @@ impl ActivityState {
             .unwrap_or(30);
         let seek_step_us = (seek_step_seconds as i64).saturating_mul(1_000_000);
         let mut controls: Vec<Item> = [
-            ("暂停", MediaAction::Pause),
-            ("继续", MediaAction::Resume),
+            // The legacy VodController exposes one stateful play_toggle chip.
+            // Keep one focused action so touch and DPAD users see the same
+            // control and the label can follow the current paused state.
+            ("播放", MediaAction::Toggle),
             ("后退", MediaAction::SeekBy(-seek_step_us)),
             ("快进", MediaAction::SeekBy(seek_step_us)),
             ("跳到开头", MediaAction::SeekStart),
@@ -2171,7 +2314,14 @@ impl ActivityState {
                     | "data"
             )
         ) || path.ends_with(".m3u8")
-            || path.ends_with(".mpd");
+            || path.ends_with(".mpd")
+            // Live playlists in the wild often omit the `.m3u8` suffix
+            // (for example `/index` or `/live`).  The range reader cannot
+            // demux those adaptive streams, while FFmpeg can inspect the
+            // response and select HLS/MPEG-TS automatically.  Route every
+            // live HTTP URL through the FFmpeg path so suffix-less channels
+            // from the built-in IPTV feed remain playable.
+            || source == "__live";
         let opened = match parsed.scheme() {
             "http" | "https" if use_ffmpeg => {
                 PlaybackSession::open_ffmpeg(url.to_string(), headers, Some(window), config)
@@ -2310,6 +2460,9 @@ impl ActivityState {
             self.ui.player_status(format!("播放命令失败: {error:?}"));
         } else if let MediaAction::SetSpeed(speed_milli) = action {
             self.ui.player_speed(speed_milli);
+            if let Some((_, result)) = &mut self.current_play {
+                result["speed_milli"] = serde_json::Value::from(speed_milli);
+            }
             let mut save_speed = false;
             {
                 if let Some(record) = &mut self.history {
@@ -2441,8 +2594,23 @@ impl ActivityState {
                         if let Some(speed) = self
                             .current_play
                             .as_ref()
-                            .and_then(|(_, result)| result.get("speed_milli"))
-                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|(_, result)| {
+                                result
+                                    .get("speed_milli")
+                                    .or_else(|| result.get("playerCfg"))
+                                    .or_else(|| result.get("player_cfg"))
+                            })
+                            .and_then(|value| {
+                                value.as_u64().or_else(|| {
+                                    value.as_str().and_then(|text| {
+                                        serde_json::from_str::<serde_json::Value>(text)
+                                            .ok()
+                                            .and_then(|object| {
+                                                object.get("sp").and_then(serde_json::Value::as_u64)
+                                            })
+                                    })
+                                })
+                            })
                             .and_then(|speed| u32::try_from(speed).ok())
                             .filter(|speed| (250..=4000).contains(speed))
                         {
@@ -2468,9 +2636,9 @@ impl ActivityState {
                         let end = start.saturating_add((duration_us.max(1_000) / 1000) as u64);
                         if self.embedded_cues < 4096 && text.len() <= 4096 {
                             if self.subtitle.is_none() {
-                                self.subtitle = Some(crate::subtitle::SubtitleHandle::new(
-                                    crate::subtitle::Track::empty_text(),
-                                ));
+                                self.subtitle = crate::subtitle::Track::empty_text()
+                                    .ok()
+                                    .map(crate::subtitle::SubtitleHandle::new);
                             }
                             if self.subtitle.as_ref().is_some_and(|track| {
                                 track.append_text_cue(start, end, &text).is_ok()
@@ -2590,6 +2758,14 @@ impl ActivityState {
             }
         }
     }
+    fn request_auxiliary(&mut self, command: runtime::Command) {
+        let generation = self.ui.generation();
+        if let Some(runtime) = self.runtime.as_ref() {
+            if runtime.submit_auxiliary(generation, command).is_err() {
+                self.ui.player_status("EPG 加载任务排队失败".into());
+            }
+        }
+    }
     fn push_clipboard(&mut self) {
         if self.ui.page() != &Page::Push {
             return;
@@ -2669,6 +2845,11 @@ impl ActivityState {
                     return;
                 }
                 self.ui.select_live_channel(&channel, number);
+                self.request_auxiliary(runtime::Command::LiveEpg {
+                    channel_name: channel.name.clone(),
+                    group: channel.group.clone(),
+                    epg_id: channel.epg_id.clone(),
+                });
                 if let Some(url) = channel.urls.first() {
                     self.prepare_player(
                         self.ui.generation(),
@@ -2836,6 +3017,11 @@ impl ActivityState {
                     return;
                 }
                 self.ui.select_live_channel(&channel, number);
+                self.request_auxiliary(runtime::Command::LiveEpg {
+                    channel_name: channel.name.clone(),
+                    group: channel.group.clone(),
+                    epg_id: channel.epg_id.clone(),
+                });
                 if let Some(url) = channel.urls.first() {
                     self.prepare_player(
                         self.ui.generation(),
@@ -2917,7 +3103,16 @@ impl ActivityState {
                     Page::Settings => Some(runtime::Command::Settings),
                     _ => None,
                 };
-                self.ui.open(page, "TVBox", Vec::new());
+                let title = match page {
+                    Page::Live => "直播频道",
+                    Page::Sources => "订阅与来源",
+                    Page::History => "观看历史",
+                    Page::Favorites => "收藏",
+                    Page::Settings => "设置",
+                    Page::Catalog => "影视目录",
+                    _ => "影视仓",
+                };
+                self.ui.open(page, title, Vec::new());
                 if let Some(command) = command {
                     self.request(command);
                 } else {
@@ -2960,6 +3155,30 @@ impl ActivityState {
                 previous_id,
                 next_id,
             } => {
+                if source == "__live" {
+                    // Left/right line switching is already resolved by the UI
+                    // controller. Do not send this synthetic live action back
+                    // through the VOD source resolver.
+                    let mut fallback_urls = vec![id.clone()];
+                    fallback_urls.extend(
+                        self.ui
+                            .current_live_urls()
+                            .into_iter()
+                            .filter(|url| url != &id),
+                    );
+                    self.prepare_player(
+                        self.ui.generation(),
+                        "__live".into(),
+                        serde_json::json!({
+                            "url": id.clone(),
+                            "parse": 0,
+                            "title": title.to_string(),
+                            "fallback_urls": fallback_urls,
+                            "play_type": self.live_player_type,
+                        }),
+                    );
+                    return;
+                }
                 let play_index = self.ui.play_index_for_action(play_index);
                 if self.ui.page() == &Page::Detail {
                     self.preview_requested = true;
@@ -3018,6 +3237,11 @@ impl ActivityState {
                     return;
                 }
                 self.request(runtime::Command::Setting { key, value })
+            }
+            Action::SettingCategory(category) => {
+                if self.ui.select_setting_category(category) {
+                    self.redraw(false);
+                }
             }
             Action::Refresh => {
                 if self.ui.page() == &Page::Search {
@@ -3205,11 +3429,26 @@ impl ActivityState {
                     self.subtitle_serial = self.subtitle_serial.wrapping_add(1).max(1);
                     changed = true;
                 }
+                runtime::Event::LiveEpg {
+                    generation,
+                    channel_name,
+                    title,
+                } => {
+                    if generation == self.ui.generation() && self.ui.page() == &Page::Live {
+                        changed |= self.ui.live_epg_update(&channel_name, title);
+                    }
+                }
                 runtime::Event::Notice {
                     generation,
                     message,
                 } => {
-                    if matches!(self.ui.page(), Page::History | Page::Favorites)
+                    if self.ui.page() == &Page::Home && message.starts_with("已删除观看记录")
+                    {
+                        if let Some(source) = self.active_source.clone() {
+                            self.request(runtime::Command::Home { source });
+                        }
+                        changed = true;
+                    } else if matches!(self.ui.page(), Page::History | Page::Favorites)
                         && (message.starts_with("已删除") || message.starts_with("已清空"))
                     {
                         let favorites = self.ui.page() == &Page::Favorites;
@@ -3283,16 +3522,13 @@ impl ActivityState {
                 }
             }
         }
-        let seconds = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs() % 86_400)
-            .unwrap_or(0);
-        let clock = format!(
-            "{:02}:{:02}:{:02}",
-            seconds / 3_600,
-            (seconds / 60) % 60,
-            seconds % 60
-        );
+        let clock = unsafe { activity_home_clock(self.activity) }.unwrap_or_else(|| {
+            let seconds = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs() % 86_400)
+                .unwrap_or(0);
+            format!("{:02}:{:02}", seconds / 3_600, (seconds / 60) % 60)
+        });
         if self.ui.page() == &Page::Live {
             changed |= self.ui.live_clock(clock, self.live_network_speed.clone());
         } else if self.ui.page() == &Page::Home {
@@ -3303,9 +3539,18 @@ impl ActivityState {
     }
     fn redraw(&self, wait: bool) {
         if self.window.is_null() {
+            crate::ndk::android_log("redraw skipped null window");
             return;
         }
         let snapshot = self.shell.snapshot();
+        crate::ndk::android_log(&format!(
+            "redraw submit wait={} window={:p} surface={}x{} page={:?}",
+            wait,
+            self.window,
+            snapshot.surface_width,
+            snapshot.surface_height,
+            self.ui.page()
+        ));
         let mut scene = (*self.ui.scene()).clone();
         if let Some(posters) = &self.posters {
             for card in Arc::make_mut(&mut scene.items) {
@@ -3469,7 +3714,7 @@ unsafe fn activity_hdr_types(activity: *mut NativeActivity) -> u32 {
 fn format_hdr_capabilities(mask: u32) -> String {
     let mut modes = Vec::new();
     for (bit, name) in [
-        (1u8, "Dolby Vision"),
+        (1u8, "杜比视界"),
         (2u8, "HDR10"),
         (3u8, "HLG"),
         (4u8, "HDR10+"),
@@ -3511,6 +3756,46 @@ unsafe fn activity_layout_size(activity: *mut NativeActivity) -> Option<(i32, i3
         .filter(|(width, height)| *width > 0 && *height > 0)
 }
 
+/// Format the home clock with Android's local timezone and the same pattern as
+/// the legacy `HomeActivity`. Rust's UNIX timestamp APIs are UTC-only here,
+/// while the original `SimpleDateFormat` follows the user's device timezone.
+unsafe fn activity_home_clock(activity: *mut NativeActivity) -> Option<String> {
+    let activity = unsafe { activity.as_ref() }?;
+    if activity.env.is_null() || activity.clazz.is_null() {
+        return None;
+    }
+    let mut env = unsafe { jni::JNIEnv::from_raw(activity.env.cast()) }.ok()?;
+    let result: jni::errors::Result<Option<String>> = env.with_local_frame(16, |env| {
+        let pattern = env.new_string("yyyy/MM/dd HH:mm")?;
+        let formatter = env.new_object(
+            "java/text/SimpleDateFormat",
+            "(Ljava/lang/String;)V",
+            &[jni::objects::JValue::Object(pattern.as_ref())],
+        )?;
+        let date = env.new_object("java/util/Date", "()V", &[])?;
+        let text = env
+            .call_method(
+                &formatter,
+                "format",
+                "(Ljava/util/Date;)Ljava/lang/String;",
+                &[jni::objects::JValue::Object(date.as_ref())],
+            )?
+            .l()?;
+        if text.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(
+            env.get_string(&jni::objects::JString::from(text))?
+                .to_string_lossy()
+                .into_owned(),
+        ))
+    });
+    if result.is_err() && env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    result.ok().flatten()
+}
+
 unsafe fn state<'a>(activity: *mut NativeActivity) -> Option<&'a mut ActivityState> {
     // Only called by NativeActivity's serialized main-thread callbacks.
     unsafe { activity.as_mut()?.instance.cast::<ActivityState>().as_mut() }
@@ -3539,6 +3824,10 @@ unsafe extern "C" fn on_pause(activity: *mut NativeActivity) {
         if let Some(media) = &state.media {
             let _ = media.command(SessionCommand::Pause);
         }
+        // Huawei API29 keeps the NativeActivity window alive while another TV
+        // app is on top. Stop GL/AHardwareBuffer work before the Mali driver
+        // observes the surface as hidden. The owner is recreated on resume.
+        state.renderer.flush();
     }
 }
 unsafe extern "C" fn on_stop(activity: *mut NativeActivity) {
@@ -3547,6 +3836,7 @@ unsafe extern "C" fn on_stop(activity: *mut NativeActivity) {
         state.cancel_pointer();
         state.pointer.reset();
         state.shell.lifecycle(shell::TVBOX_SHELL_LIFECYCLE_STOPPED);
+        state.renderer.flush();
     }
 }
 unsafe extern "C" fn on_focus(activity: *mut NativeActivity, focus: c_int) {
@@ -3598,6 +3888,17 @@ unsafe extern "C" fn on_window_created(activity: *mut NativeActivity, window: *m
     if window.is_null() {
         return;
     }
+    let Some(state) = (unsafe { state(activity) }) else {
+        return;
+    };
+    // A few framework versions deliver a new window callback before the old
+    // destroy callback. Revoke the previous decoder surface first so a stale
+    // ANativeWindow cannot outlive the callback that owns it.
+    if !state.window.is_null() && state.window != window {
+        state.stop_media_for_window();
+        state.renderer.flush();
+        state.window = std::ptr::null_mut();
+    }
     let (width, height) = unsafe { activity_layout_size(activity) }.unwrap_or_else(|| unsafe {
         // Initial unowned window only: MediaCodec has not configured it yet.
         (
@@ -3605,9 +3906,6 @@ unsafe extern "C" fn on_window_created(activity: *mut NativeActivity, window: *m
             ANativeWindow_getHeight(window),
         )
     });
-    let Some(state) = (unsafe { state(activity) }) else {
-        return;
-    };
     state.renderer.flush();
     state.window = window;
     state.content_rect = None;
@@ -3673,7 +3971,8 @@ unsafe extern "C" fn on_media_timer(_: i32, _: i32, data: *mut c_void) -> i32 {
         )
     } > 0
     {}
-    if state.poll_media() {
+    let inertia_changed = state.tick_pointer_inertia();
+    if state.poll_media() || inertia_changed {
         state.redraw(false);
     }
     1
@@ -3697,6 +3996,44 @@ unsafe extern "C" fn on_services_event(_: i32, _: i32, data: *mut c_void) -> i32
     state.services();
     state.redraw(false);
     1
+}
+
+/// Normalize the transient natural-orientation coordinates reported by a few
+/// Android 10 to 12 vendor input stacks while a landscape activity resumes.
+/// Normal current-orientation points are returned unchanged.
+fn normalize_motion_point(state: &ActivityState, x: f32, y: f32) -> (f32, f32) {
+    let snapshot = state.shell.snapshot();
+    let width = snapshot.surface_width.max(0) as f32;
+    let height = snapshot.surface_height.max(0) as f32;
+    if width <= 0.0
+        || height <= 0.0
+        || !x.is_finite()
+        || !y.is_finite()
+        || ((0.0..=width).contains(&x) && (0.0..=height).contains(&y))
+    {
+        return (x, y);
+    }
+    if width > height && (0.0..=height).contains(&x) && (0.0..=width).contains(&y) {
+        let clockwise = (width - y, x);
+        let counter_clockwise = (y, height - x);
+        let viewport = state.viewport();
+        if state
+            .ui
+            .pointer_hit(clockwise.0, clockwise.1, viewport)
+            .is_some()
+        {
+            return clockwise;
+        }
+        if state
+            .ui
+            .pointer_hit(counter_clockwise.0, counter_clockwise.1, viewport)
+            .is_some()
+        {
+            return counter_clockwise;
+        }
+        return clockwise;
+    }
+    (x, y)
 }
 
 unsafe extern "C" fn on_input(_: c_int, _: c_int, data: *mut c_void) -> c_int {
@@ -3754,8 +4091,13 @@ unsafe extern "C" fn on_input(_: c_int, _: c_int, data: *mut c_void) -> c_int {
             _ => (0, 0, 0, 0.0, 0.0),
         };
         let handled = if input_type == 1
+            // Some Android TV/vehicle launchers keep NativeActivity's
+            // window-focus callback false while the input queue is already
+            // delivering hardware key events.  Dropping those events makes
+            // the custom rendered UI appear touch-only and breaks DPAD
+            // navigation.  The queue is owned by this resumed activity, so
+            // process key events whenever the lifecycle is resumed.
             && state.shell.snapshot().lifecycle == shell::TVBOX_SHELL_LIFECYCLE_RESUMED
-            && state.shell.snapshot().has_focus != 0
         {
             let confirm = matches!(code, 23 | 66 | 96 | 160);
             if action == 0 {
@@ -3779,8 +4121,12 @@ unsafe extern "C" fn on_input(_: c_int, _: c_int, data: *mut c_void) -> c_int {
                 confirm as i32
             }
         } else if input_type == 2
+            // The NativeActivity input queue is attached only while this
+            // activity owns the resumed window. Some Android 12+ launchers
+            // report has_focus=0 for the transparent content view even while
+            // touch events are delivered, so the focus bit cannot gate touch
+            // dispatch here.
             && state.shell.snapshot().lifecycle == shell::TVBOX_SHELL_LIFECYCLE_RESUMED
-            && state.shell.snapshot().has_focus != 0
         {
             use crate::pointer::{PointerEvent, PointerKind, PointerPhase};
             let phase = match action & 0xff {
@@ -3806,6 +4152,7 @@ unsafe extern "C" fn on_input(_: c_int, _: c_int, data: *mut c_void) -> c_int {
                     _ if source & 0x2002 == 0x2002 => PointerKind::Mouse,
                     _ => PointerKind::Touch,
                 };
+                let (_x, _y) = normalize_motion_point(state, _x, _y);
                 let gesture = state.pointer.event(
                     PointerEvent {
                         phase,
@@ -3834,7 +4181,15 @@ unsafe extern "C" fn on_input(_: c_int, _: c_int, data: *mut c_void) -> c_int {
                     state.pointer_seek_origin = state.ui.player_position_ms();
                     state.pointer_seek_preview = None;
                     if state.ui.page() != &Page::Player || state.controls_visible() {
-                        redraw |= state.ui.press_pointer(_x, _y, state.viewport());
+                        let pressed = state.ui.press_pointer(_x, _y, state.viewport());
+                        redraw |= pressed;
+                        if pressed {
+                            // Submit the pressed state synchronously once so a
+                            // fast touch down/up pair cannot be coalesced into
+                            // a single unpressed frame by the render worker.
+                            // The release tail remains asynchronous.
+                            state.redraw(true);
+                        }
                     }
                 } else if matches!(
                     phase,
@@ -3924,11 +4279,26 @@ unsafe extern "C" fn on_queue_destroyed(activity: *mut NativeActivity, queue: *m
 }
 unsafe extern "C" fn on_content_rect(activity: *mut NativeActivity, rect: *const Rect) {
     let extent = unsafe { activity_layout_size(activity) };
-    let content = unsafe { rect.as_ref() }.map(|rect| UiRect {
-        x: rect.left as f32,
-        y: rect.top as f32,
-        w: rect.right as f32 - rect.left as f32,
-        h: rect.bottom as f32 - rect.top as f32,
+    let content = unsafe { rect.as_ref() }.and_then(|rect| {
+        let left = rect.left as f32;
+        let top = rect.top as f32;
+        let right = rect.right as f32;
+        let bottom = rect.bottom as f32;
+        if !left.is_finite()
+            || !top.is_finite()
+            || !right.is_finite()
+            || !bottom.is_finite()
+            || right <= left
+            || bottom <= top
+        {
+            return None;
+        }
+        Some(UiRect {
+            x: left,
+            y: top,
+            w: right - left,
+            h: bottom - top,
+        })
     });
     if let Some(state) = unsafe { state(activity) } {
         if let Some((width, height)) = extent {
@@ -3945,6 +4315,16 @@ unsafe extern "C" fn on_configuration(activity: *mut NativeActivity) {
     let extent = unsafe { activity_layout_size(activity) };
     if let Some(state) = unsafe { state(activity) } {
         state.cancel_pointer();
+        // A rotation, external display move, or HDR mode change can change
+        // Display.HdrCapabilities without recreating the NativeActivity.
+        // Refresh the mask only after a real window exists, then fence the
+        // running decoder with the new capability set.
+        if !state.window.is_null() {
+            state.display_hdr_types = unsafe { activity_hdr_types(activity) };
+            if let Some(media) = &state.media {
+                let _ = media.command(SessionCommand::SetDisplayHdrTypes(state.display_hdr_types));
+            }
+        }
         if let Some((width, height)) = extent {
             state
                 .shell
@@ -4080,6 +4460,76 @@ fn provision_python_runtime(
     Some(worker)
 }
 
+/// Extract the small legacy Java compatibility bridge used by external JAR
+/// spiders.  The application UI and runtime remain Rust.  JARs published by
+/// subscriptions were compiled against the original CatVod/OkHttp/Jsoup ABI,
+/// so Android needs those ABI classes available as a private parent loader.
+/// The bridge is copied atomically into app-private storage and is never
+/// executed from the APK asset stream.
+fn provision_legacy_bridge(
+    activity_ref: &NativeActivity,
+    directory: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if activity_ref.asset_manager.is_null() {
+        return None;
+    }
+    let root = directory.join("rust-dex-cache");
+    let target = root.join("legacy-bridge.jar");
+    let asset = unsafe {
+        AAssetManager_open(
+            activity_ref.asset_manager,
+            b"legacy-bridge.jar\0".as_ptr().cast(),
+            1, // AASSET_MODE_STREAMING
+        )
+    };
+    if asset.is_null() {
+        return None;
+    }
+    let expected = unsafe { AAsset_getLength64(asset) };
+    let current = std::fs::metadata(&target)
+        .ok()
+        .filter(|metadata| metadata.is_file() && metadata.len() == expected as u64)
+        .is_some();
+    if !current && expected > 0 && std::fs::create_dir_all(&root).is_ok() {
+        let tmp = root.join("legacy-bridge.jar.tmp");
+        let extracted = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut total = 0u64;
+            loop {
+                let n = unsafe { AAsset_read(asset, buf.as_mut_ptr().cast(), buf.len()) };
+                if n < 0 {
+                    return Err(std::io::Error::other("AAsset_read failed"));
+                }
+                if n == 0 {
+                    break;
+                }
+                file.write_all(&buf[..n as usize])?;
+                total += n as u64;
+            }
+            file.sync_all()?;
+            if total != expected as u64 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated legacy bridge asset",
+                ));
+            }
+            Ok(())
+        })();
+        if extracted.is_ok() {
+            let _ = std::fs::rename(&tmp, &target);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    unsafe { AAsset_close(asset) };
+    std::fs::metadata(&target)
+        .ok()
+        .filter(|metadata| metadata.is_file() && metadata.len() == expected as u64)
+        .map(|_| target)
+}
+
 /// Called only by Android's NativeActivity framework with its valid callback
 /// table. This entry owns `activity.instance` until `onDestroy`, on the main thread.
 #[no_mangle]
@@ -4088,6 +4538,7 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
     saved: *mut c_void,
     saved_size: usize,
 ) {
+    crate::ndk::android_log("ANativeActivity_onCreate enter");
     let Some(activity_ref) = (unsafe { activity.as_mut() }) else {
         return;
     };
@@ -4179,6 +4630,7 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
         );
         migrate_legacy_sqlite(vm.as_ref(), &directory);
         migrate_legacy_hawk(vm.as_ref(), activity_ref.clazz.cast(), &directory);
+        let legacy_bridge = provision_legacy_bridge(activity_ref, &directory);
         let platform = (|| -> Result<tvbox_compat::JarPlatform, String> {
             let vm = vm
                 .as_ref()
@@ -4187,12 +4639,22 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
             let mut env = unsafe { jni::JNIEnv::from_raw(activity_ref.env.cast()) }
                 .map_err(|error| error.to_string())?;
             let activity = unsafe { jni::objects::JObject::from_raw(activity_ref.clazz.cast()) };
+            let dependencies = if let Some(path) = legacy_bridge.as_ref() {
+                let cache = tvbox_compat::JarCache::new(directory.join("rust-jar-cache"))
+                    .map_err(|error| error.to_string())?;
+                let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+                vec![cache
+                    .publish("asset://legacy-bridge.jar", file)
+                    .map_err(|error| error.to_string())?]
+            } else {
+                Vec::new()
+            };
             tvbox_compat::JarPlatform::new(
                 vm,
                 &mut env,
                 &activity,
                 directory.join("rust-dex-cache"),
-                Vec::new(),
+                dependencies,
             )
             .map_err(|error| error.to_string())
         })()
@@ -4272,6 +4734,8 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
         tap_confirmation: crate::pointer_tap::TapConfirmation::default(),
         pointer_target: None,
         pointer_scroll: (0.0, 0.0),
+        pointer_inertia: (0.0, 0.0),
+        pointer_inertia_anchor: (0.0, 0.0),
         pointer_seek_origin: None,
         pointer_seek_preview: None,
         active_source: None,
@@ -4283,7 +4747,10 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
     .cast();
     let looper = unsafe { ALooper_forThread() };
     if !looper.is_null() {
-        let state = unsafe { activity_ref.instance.cast::<ActivityState>().as_ref() }.unwrap();
+        let Some(state) = (unsafe { activity_ref.instance.cast::<ActivityState>().as_ref() })
+        else {
+            return;
+        };
         unsafe {
             ALooper_addFd(
                 looper,
@@ -4323,4 +4790,5 @@ pub(crate) unsafe extern "C" fn ANativeActivity_onCreate(
         on_configuration_changed: Some(on_configuration),
         on_low_memory: Some(on_low_memory),
     };
+    crate::ndk::android_log("ANativeActivity_onCreate callbacks installed");
 }

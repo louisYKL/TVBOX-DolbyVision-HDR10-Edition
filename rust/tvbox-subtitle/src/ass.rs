@@ -1427,9 +1427,12 @@ fn parse_transform(
     let mut acceleration = 1.0f32;
     let mut tags = args.last().copied().unwrap_or("");
     let numeric = |value: &str| value.parse::<u32>().ok();
-    if args.len() >= 3 && numeric(args[0]).is_some() && numeric(args[1]).is_some() {
-        start_ms = numeric(args[0]).unwrap();
-        end_ms = numeric(args[1]).unwrap().max(start_ms);
+    if args.len() >= 3 {
+        let (Some(start), Some(end)) = (numeric(args[0]), numeric(args[1])) else {
+            return Err(AssError::InvalidOverride);
+        };
+        start_ms = start;
+        end_ms = end.max(start_ms);
         if args.len() >= 4 {
             acceleration = args[2]
                 .parse::<f32>()

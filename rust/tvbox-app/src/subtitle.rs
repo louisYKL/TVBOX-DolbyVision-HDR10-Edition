@@ -49,15 +49,15 @@ pub enum Track {
     Pgs(tvbox_subtitle::pgs::Track),
 }
 impl Track {
-    pub fn empty_text() -> Self {
-        Self::Text(
+    pub fn empty_text() -> Result<Self, String> {
+        Ok(Self::Text(
             TextTrack::new(tvbox_subtitle::Subtitle {
                 cues: Vec::new(),
                 arena: tvbox_subtitle::StringArena::new(tvbox_subtitle::MAX_INPUT_BYTES),
                 timeline: Timeline::default(),
             })
-            .expect("empty subtitle track is valid"),
-        )
+            .map_err(|error| error.to_string())?,
+        ))
     }
     pub fn load(bytes: &[u8], format: Format) -> Result<Self, String> {
         let timeline = Timeline::default();

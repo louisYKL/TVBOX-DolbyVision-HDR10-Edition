@@ -20,12 +20,19 @@ impl UiController {
         if !listing.validate() {
             return self.error(generation, "WebDAV 目录超过界面预算或路径无效");
         }
-        if !self.current.webdav.as_mut().unwrap().apply(listing) {
+        let Some(state) = self.current.webdav.as_mut() else {
+            return false;
+        };
+        if !state.apply(listing) {
             return self.error(generation, "WebDAV 目录已变化，请刷新后重试");
         }
         self.busy = false;
-        let state = self.current.webdav.as_ref().unwrap();
-        let listing = state.listing.as_ref().unwrap();
+        let Some(state) = self.current.webdav.as_ref() else {
+            return false;
+        };
+        let Some(listing) = state.listing.as_ref() else {
+            return self.error(generation, "WebDAV 目录为空，请刷新后重试");
+        };
         self.current.message = if !listing.configured() {
             "请先在设置中填写 AList WebDAV 地址和账号".into()
         } else if listing.entries.is_empty() {
@@ -39,7 +46,9 @@ impl UiController {
             String::new()
         };
         self.rebuild_webdav();
-        let state = self.current.webdav.as_ref().unwrap();
+        let Some(state) = self.current.webdav.as_ref() else {
+            return false;
+        };
         if state
             .listing
             .as_ref()
@@ -172,7 +181,9 @@ impl UiController {
             return false;
         }
         self.error(generation, message);
-        let state = self.current.webdav.as_ref().unwrap();
+        let Some(state) = self.current.webdav.as_ref() else {
+            return false;
+        };
         self.current.focus = state.mode.header_count() + state.focus_row;
         self.current.focus = self
             .current

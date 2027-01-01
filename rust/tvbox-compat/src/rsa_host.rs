@@ -116,16 +116,14 @@ pub fn rsa_bytes(
     if input.len() > MAX_CRYPTO_BYTES {
         return Err(CryptoError::TooLarge);
     }
-    let public_key;
-    let private_key;
-    let size = if public {
-        public_key = Some(self::public_key(key, context)?);
-        private_key = None;
-        public_key.as_ref().unwrap().size()
+    let (public_key, private_key, size) = if public {
+        let key = self::public_key(key, context)?;
+        let size = key.size();
+        (Some(key), None, size)
     } else {
-        private_key = Some(self::private_key(key, context)?);
-        public_key = None;
-        private_key.as_ref().unwrap().size()
+        let key = self::private_key(key, context)?;
+        let size = key.size();
+        (None, Some(key), size)
     };
     let max_plain = size.checked_sub(11).ok_or(CryptoError::InvalidKey)?;
     let chunk_size = if encrypt {
@@ -158,18 +156,20 @@ pub fn rsa_bytes(
         let data = match (public, encrypt) {
             (true, true) => public_key
                 .as_ref()
-                .unwrap()
+                .ok_or(CryptoError::InvalidKey)?
                 .encrypt(&mut rng, Pkcs1v15Encrypt, chunk)
                 .map_err(|_| CryptoError::BadPadding)?,
-            (true, false) => recover_public(public_key.as_ref().unwrap(), chunk)?,
+            (true, false) => {
+                recover_public(public_key.as_ref().ok_or(CryptoError::InvalidKey)?, chunk)?
+            }
             (false, true) => private_key
                 .as_ref()
-                .unwrap()
+                .ok_or(CryptoError::InvalidKey)?
                 .sign_with_rng(&mut rng, Pkcs1v15Sign::new_unprefixed(), chunk)
                 .map_err(|_| CryptoError::BadPadding)?,
             (false, false) => private_key
                 .as_ref()
-                .unwrap()
+                .ok_or(CryptoError::InvalidKey)?
                 .decrypt_blinded(&mut rng, Pkcs1v15Encrypt, chunk)
                 .map_err(|_| CryptoError::BadPadding)?,
         };

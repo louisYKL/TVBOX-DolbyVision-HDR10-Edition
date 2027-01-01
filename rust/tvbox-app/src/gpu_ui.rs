@@ -454,9 +454,9 @@ mod android {
         create_image: CreateImage,
         destroy_image: DestroyImage,
         target: ImageTarget,
-        create_sync: CreateSync,
-        destroy_sync: DestroySync,
-        dup_fence: DupFence,
+        create_sync: Option<CreateSync>,
+        destroy_sync: Option<DestroySync>,
+        dup_fence: Option<DupFence>,
     }
 
     #[link(name = "EGL")]
@@ -612,12 +612,12 @@ mod android {
                 "EGL_ANDROID_image_native_buffer",
                 "EGL_KHR_image_base",
                 "EGL_KHR_fence_sync",
-                "EGL_ANDROID_native_fence_sync",
             ] {
                 if !has_extension(list, name) {
                     return Err(UiError::Unsupported(name));
                 }
             }
+            let native_fence = has_extension(list, "EGL_ANDROID_native_fence_sync");
             if !has_extension(unsafe { glGetString(0x1F03) }.cast(), "GL_OES_EGL_image") {
                 return Err(UiError::Unsupported("GL_OES_EGL_image"));
             }
@@ -635,9 +635,16 @@ mod android {
                 create_image: entry!("eglCreateImageKHR", CreateImage),
                 destroy_image: entry!("eglDestroyImageKHR", DestroyImage),
                 target: entry!("glEGLImageTargetTexture2DOES", ImageTarget),
-                create_sync: entry!("eglCreateSyncKHR", CreateSync),
-                destroy_sync: entry!("eglDestroySyncKHR", DestroySync),
-                dup_fence: entry!("eglDupNativeFenceFDANDROID", DupFence),
+                create_sync: Some(entry!("eglCreateSyncKHR", CreateSync)),
+                destroy_sync: Some(entry!("eglDestroySyncKHR", DestroySync)),
+                dup_fence: if native_fence {
+                    unsafe { eglGetProcAddress(b"eglDupNativeFenceFDANDROID\0".as_ptr().cast()) }
+                        .map(|function| unsafe {
+                            std::mem::transmute::<unsafe extern "C" fn(), DupFence>(function)
+                        })
+                } else {
+                    None
+                },
             })
         }
     }
@@ -1408,27 +1415,35 @@ mod android {
             }
             gl_check("import AHardwareBuffer FBO")
         }
-        fn acquire_fence(&self) -> Result<OwnedFd, UiError> {
-            let ext = self
-                .ext
-                .as_ref()
-                .ok_or(UiError::Unsupported("native fence extensions"))?;
-            let sync = unsafe { (ext.create_sync)(self.display, 0x3144, [EGL_NONE].as_ptr()) };
+        fn acquire_fence(&self) -> Result<Option<OwnedFd>, UiError> {
+            let Some(ext) = self.ext.as_ref() else {
+                unsafe { glFlush() };
+                return Ok(None);
+            };
+            let (Some(create_sync), Some(dup_fence), Some(destroy_sync)) =
+                (ext.create_sync, ext.dup_fence, ext.destroy_sync)
+            else {
+                // API 29 TV drivers commonly omit EGL_ANDROID_native_fence_sync
+                // while still supporting the AHardwareBuffer image path. The
+                // commands are ordered by glFlush and SurfaceControl accepts
+                // -1 as an already-signaled acquire fence.
+                unsafe { glFlush() };
+                return Ok(None);
+            };
+            let sync = unsafe { create_sync(self.display, 0x3144, [EGL_NONE].as_ptr()) };
             if sync.is_null() {
-                return Err(egl_error("eglCreateSyncKHR(native fence)"));
+                unsafe { glFlush() };
+                return Ok(None);
             }
             unsafe { glFlush() };
-            let fence = unsafe { (ext.dup_fence)(self.display, sync) };
-            let error = if fence < 0 {
-                Some(egl_error("eglDupNativeFenceFDANDROID"))
+            let fence = unsafe { dup_fence(self.display, sync) };
+            unsafe { destroy_sync(self.display, sync) };
+            if fence < 0 {
+                // A missing/invalid native fence is safe after glFlush. The
+                // transaction will use the already-signaled fence value -1.
+                Ok(None)
             } else {
-                None
-            };
-            unsafe { (ext.destroy_sync)(self.display, sync) };
-            if let Some(error) = error {
-                Err(error)
-            } else {
-                Ok(unsafe { OwnedFd::from_raw_fd(fence) })
+                Ok(Some(unsafe { OwnedFd::from_raw_fd(fence) }))
             }
         }
         fn paint(
@@ -1471,9 +1486,17 @@ mod android {
             self.animating |= page.needs_frame;
             if page.progress < 1.0 {
                 self.raw_quad(
-                    Rect { x: 0.0, y: 0.0, w: self.width as f32, h: self.height as f32 },
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: self.width as f32,
+                        h: self.height as f32,
+                    },
                     [0.02, 0.04, 0.07, (1.0 - page.progress) * 0.72],
-                    0, 1.0, 1.0, 0.0,
+                    0,
+                    1.0,
+                    1.0,
+                    0.0,
                 );
             }
             unsafe { glDisable(SCISSOR) };
@@ -1563,6 +1586,29 @@ mod android {
             color: [f32; 4],
             mask: bool,
         ) {
+            self.image_mode(poster, area, radius, color, mask, false);
+        }
+        /// Paint a background image edge to edge and crop the excess. Poster
+        /// cards use contain sizing, while the wallpaper must cover the full
+        /// window on portrait, ultrawide, and cutout displays.
+        fn cover_image(
+            &mut self,
+            poster: &crate::poster::DecodedPoster,
+            area: Rect,
+            radius: f32,
+            color: [f32; 4],
+        ) {
+            self.image_mode(poster, area, radius, color, false, true);
+        }
+        fn image_mode(
+            &mut self,
+            poster: &crate::poster::DecodedPoster,
+            area: Rect,
+            radius: f32,
+            color: [f32; 4],
+            mask: bool,
+            cover: bool,
+        ) {
             if !poster.validate() {
                 return;
             }
@@ -1577,13 +1623,15 @@ mod android {
                 self.poster_textures[index].texture
             } else {
                 let texture = if self.poster_textures.len() == MAX_POSTER_TEXTURES {
-                    let least = self
+                    let Some(least) = self
                         .poster_textures
                         .iter()
                         .enumerate()
                         .min_by_key(|(_, entry)| entry.used)
                         .map(|(i, _)| i)
-                        .unwrap();
+                    else {
+                        return;
+                    };
                     self.poster_textures.swap_remove(least).texture
                 } else {
                     let mut texture = 0;
@@ -1622,7 +1670,11 @@ mod android {
                 glDisable(SCISSOR);
                 glBindTexture(TEXTURE, texture);
             }
-            let fit = (area.w / poster.width as f32).min(area.h / poster.height as f32);
+            let fit = if cover {
+                (area.w / poster.width as f32).max(area.h / poster.height as f32)
+            } else {
+                (area.w / poster.width as f32).min(area.h / poster.height as f32)
+            };
             let w = poster.width as f32 * fit;
             let h = poster.height as f32 * fit;
             let rect = Rect {
@@ -1659,7 +1711,25 @@ mod android {
             color: [f32; 4],
             budget: &mut usize,
         ) -> Result<(), UiError> {
+            // Android's sans font has a taller ascent than its visible ink.
+            // Center the ink inside button cards instead of centering the
+            // ascent box, which otherwise leaves labels visibly high.
+            let rect = Rect {
+                y: rect.y + rect.h * 0.06,
+                ..rect
+            };
             self.single_line_text(fonts, label, rect, size, color, budget, 0.5)
+        }
+        fn right_aligned_text(
+            &self,
+            fonts: &mut FontCache,
+            label: &str,
+            rect: Rect,
+            size: f32,
+            color: [f32; 4],
+            budget: &mut usize,
+        ) -> Result<(), UiError> {
+            self.single_line_text(fonts, label, rect, size, color, budget, 1.0)
         }
         fn single_line_text(
             &self,
@@ -1717,7 +1787,7 @@ mod android {
             };
             if !scene.overlay || matches!(scene.kind, SceneKind::WebDav(_)) {
                 if let Some(wallpaper) = &scene.wallpaper {
-                    self.image(wallpaper, screen, 0.0, [0.72, 0.72, 0.72, 1.0], false);
+                    self.cover_image(wallpaper, screen, 0.0, [0.72, 0.72, 0.72, 1.0]);
                 }
                 let background = if scene.wallpaper.is_some() {
                     crate::ui_theme::alpha(crate::ui_theme::BACKGROUND, 0.64)
@@ -1761,10 +1831,10 @@ mod android {
                         26.0,
                         s,
                     );
-                    self.text(
+                    self.right_aligned_text(
                         fonts,
                         clock_text,
-                        self.design_rect(916.0, 40.0, 288.0, 34.0, s),
+                        self.design_rect(1030.0, 34.0, 190.0, 44.0, s),
                         20.0 * s,
                         secondary,
                         &mut budget,
@@ -1778,7 +1848,12 @@ mod android {
                         26.0,
                         s,
                     );
-                    let area = self.design_rect(60.0, 40.0, 540.0, 320.0, s);
+                    // The legacy detail layout gives the poster column 520
+                    // design pixels and keeps a 24 pixel gap before the
+                    // metadata column.  Keep these anchors identical so
+                    // focus, preview and action buttons line up with the
+                    // original XML on 1280x720 and scaled viewports.
+                    let area = self.design_rect(60.0, 40.0, 520.0, 320.0, s);
                     self.gradient(
                         area,
                         [0.07, 0.10, 0.15, 1.0],
@@ -1802,12 +1877,12 @@ mod android {
                     self.text(
                         fonts,
                         &scene.title,
-                        self.design_rect(624.0, 40.0, 576.0, 48.0, s),
+                        self.design_rect(604.0, 40.0, 616.0, 48.0, s),
                         32.0 * s,
                         primary,
                         &mut budget,
                     )?;
-                    let mut x = 624.0;
+                    let mut x = 604.0;
                     for label in [
                         &header.site,
                         &header.year,
@@ -1823,7 +1898,7 @@ mod android {
                             .map(|c| if c.is_ascii() { 10.0 } else { 18.0 })
                             .sum::<f32>()
                             + 20.0;
-                        if x + width > 1200.0 {
+                        if x + width > 1220.0 {
                             break;
                         }
                         let rect = self.design_rect(x, 96.0, width, 34.0, s);
@@ -1834,7 +1909,7 @@ mod android {
                     self.text(
                         fonts,
                         &format!("演员：{}", header.actor),
-                        self.design_rect(624.0, 144.0, 576.0, 28.0, s),
+                        self.design_rect(604.0, 144.0, 616.0, 28.0, s),
                         20.0 * s,
                         secondary,
                         &mut budget,
@@ -1842,7 +1917,7 @@ mod android {
                     self.text(
                         fonts,
                         &format!("导演：{}", header.director),
-                        self.design_rect(624.0, 176.0, 576.0, 28.0, s),
+                        self.design_rect(604.0, 176.0, 616.0, 28.0, s),
                         20.0 * s,
                         secondary,
                         &mut budget,
@@ -1850,7 +1925,7 @@ mod android {
                     self.text(
                         fonts,
                         &format!("内容简介：{}", header.desc),
-                        self.design_rect(624.0, 212.0, 576.0, 68.0, s),
+                        self.design_rect(604.0, 212.0, 616.0, 68.0, s),
                         20.0 * s,
                         secondary,
                         &mut budget,
@@ -1884,7 +1959,7 @@ mod android {
                         &mut budget,
                     )?;
                 }
-                SceneKind::Settings { server_url, .. } => {
+                SceneKind::Settings { .. } => {
                     self.glass(
                         self.design_rect(36.0, 24.0, 270.0, 672.0, s),
                         false,
@@ -1902,31 +1977,52 @@ mod android {
                     self.text(
                         fonts,
                         "设置",
-                        self.design_rect(60.0, 58.0, 220.0, 48.0, s),
+                        self.design_rect(60.0, 48.0, 220.0, 48.0, s),
                         32.0 * s,
                         primary,
                         &mut budget,
                     )?;
                     self.text(
                         fonts,
-                        "Source, playback and appearance",
-                        self.design_rect(60.0, 116.0, 220.0, 60.0, s),
+                        "数据源、播放与界面设置",
+                        self.design_rect(60.0, 94.0, 222.0, 28.0, s),
                         18.0 * s,
                         secondary,
                         &mut budget,
                     )?;
+                    if let SceneKind::Settings {
+                        categories,
+                        active_category,
+                        ..
+                    } = &scene.kind
+                    {
+                        for (index, label) in categories.iter().enumerate() {
+                            let rect =
+                                self.design_rect(60.0, 157.0 + index as f32 * 88.0, 222.0, 64.0, s);
+                            let active = *active_category == index;
+                            self.glass(rect, active, if active { 1.0 } else { 0.0 }, 18.0, s);
+                            self.centered_text(
+                                fonts,
+                                label,
+                                rect,
+                                22.0 * s,
+                                if active { primary } else { secondary },
+                                &mut budget,
+                            )?;
+                        }
+                    }
                     self.text(
                         fonts,
-                        "播放与体验",
-                        self.design_rect(350.0, 48.0, 860.0, 42.0, s),
+                        "通用设置",
+                        self.design_rect(354.0, 44.0, 300.0, 42.0, s),
                         28.0 * s,
                         primary,
                         &mut budget,
                     )?;
                     self.text(
                         fonts,
-                        server_url,
-                        self.design_rect(350.0, 94.0, 860.0, 32.0, s),
+                        "数据源、播放和界面选项",
+                        self.design_rect(354.0, 86.0, 850.0, 28.0, s),
                         18.0 * s,
                         secondary,
                         &mut budget,
@@ -1962,22 +2058,18 @@ mod android {
                     }
                     if *drawer_visible {
                         self.glass(
-                            self.design_rect(30.0, 112.0, 522.0, 584.0, s),
+                            // The legacy live drawer is the full-height left
+                            // channel panel. Its group and channel rails are
+                            // 220 and 340 design pixels wide, matching
+                            // activity_live_play.xml.
+                            self.design_rect(30.0, 18.0, 620.0, 684.0, s),
                             false,
                             1.0,
                             26.0,
                             s,
                         );
-                        self.text(
-                            fonts,
-                            "直播频道",
-                            self.design_rect(48.0, 130.0, 470.0, 34.0, s),
-                            24.0 * s,
-                            primary,
-                            &mut budget,
-                        )?;
                     }
-                    self.text(
+                    self.right_aligned_text(
                         fonts,
                         channel_number_osd,
                         self.design_rect(1080.0, 32.0, 150.0, 100.0, s),
@@ -1994,20 +2086,20 @@ mod android {
                         &mut budget,
                     )?;
                     if *show_time {
-                        self.text(
+                        self.right_aligned_text(
                             fonts,
                             clock_text,
-                            self.design_rect(930.0, 42.0, 130.0, 30.0, s),
+                            self.design_rect(1030.0, 34.0, 190.0, 32.0, s),
                             18.0 * s,
                             secondary,
                             &mut budget,
                         )?;
                     }
                     if *show_net_speed && !network_speed_text.is_empty() {
-                        self.text(
+                        self.right_aligned_text(
                             fonts,
                             network_speed_text,
-                            self.design_rect(930.0, 78.0, 220.0, 30.0, s),
+                            self.design_rect(1030.0, 70.0, 190.0, 30.0, s),
                             16.0 * s,
                             secondary,
                             &mut budget,
@@ -2073,38 +2165,41 @@ mod android {
                         [0.0, 0.0, 0.0, 0.9],
                         0.0,
                     );
-                    if hud.screen_display {
-                        let track = self.design_rect(150.0, 603.0, 980.0, 3.0, s);
-                        self.rectangle(track, [0.7, 0.75, 0.8, 0.46]);
-                        let fraction = if hud.duration_ms == 0 {
-                            0.0
-                        } else {
-                            (hud.position_ms as f64 / hud.duration_ms as f64).clamp(0.0, 1.0) as f32
-                        };
-                        self.rectangle(
-                            Rect {
-                                w: track.w * fraction,
-                                ..track
-                            },
-                            primary,
-                        );
-                        self.text(
-                            fonts,
-                            &format_time(hud.position_ms),
-                            self.design_rect(40.0, 586.0, 100.0, 32.0, s),
-                            20.0 * s,
-                            primary,
-                            &mut budget,
-                        )?;
-                        self.text(
-                            fonts,
-                            &format_time(hud.duration_ms),
-                            self.design_rect(1140.0, 586.0, 100.0, 32.0, s),
-                            20.0 * s,
-                            primary,
-                            &mut budget,
-                        )?;
-                    }
+                    // The legacy player always keeps the transport seekbar
+                    // in its bottom controller. `screen_display` only toggles
+                    // the top time/network OSD, so hiding this bar made touch
+                    // seeking and the DPAD controller differ from the
+                    // original whenever that setting was disabled.
+                    let track = self.design_rect(150.0, 603.0, 980.0, 3.0, s);
+                    self.rectangle(track, [0.7, 0.75, 0.8, 0.46]);
+                    let fraction = if hud.duration_ms == 0 {
+                        0.0
+                    } else {
+                        (hud.position_ms as f64 / hud.duration_ms as f64).clamp(0.0, 1.0) as f32
+                    };
+                    self.rectangle(
+                        Rect {
+                            w: track.w * fraction,
+                            ..track
+                        },
+                        primary,
+                    );
+                    self.text(
+                        fonts,
+                        &format_time(hud.position_ms),
+                        self.design_rect(40.0, 586.0, 100.0, 32.0, s),
+                        20.0 * s,
+                        primary,
+                        &mut budget,
+                    )?;
+                    self.text(
+                        fonts,
+                        &format_time(hud.duration_ms),
+                        self.design_rect(1140.0, 586.0, 100.0, 32.0, s),
+                        20.0 * s,
+                        primary,
+                        &mut budget,
+                    )?;
                     if hud.paused {
                         self.glass(
                             self.design_rect(480.0, 240.0, 320.0, 240.0, s),
@@ -2580,26 +2675,16 @@ mod android {
                         }
                         _ => card.title.as_str(),
                     };
-                    self.text(
-                        fonts,
-                        label,
-                        rect.inset(10.0 * s),
-                        20.0 * s,
-                        color,
-                        &mut budget,
-                    )?;
+                    self.centered_text(fonts, label, rect, 20.0 * s, color, &mut budget)?;
                 } else if card.style == CardStyle::HeaderAction {
-                    self.text(
+                    // tvName in the legacy home layout is a non-focusable
+                    // left-aligned title inside the top glass bar.
+                    self.left_aligned_text(
                         fonts,
                         &card.title,
-                        Rect {
-                            x: rect.x,
-                            y: rect.y + 18.0 * s,
-                            w: rect.w,
-                            h: 44.0 * s,
-                        },
+                        rect,
                         30.0 * s,
-                        color,
+                        primary,
                         &mut budget,
                     )?;
                 } else if card.style == CardStyle::HomeAction {
@@ -2618,41 +2703,46 @@ mod android {
                             active || !card.enabled,
                         );
                     }
-                    self.text(
+                    self.centered_text(
                         fonts,
                         &card.title,
                         Rect {
                             x: rect.x + 62.0 * s,
-                            y: rect.y + (rect.h - 36.0 * s) * 0.5,
+                            y: rect.y,
                             w: (rect.w - 78.0 * s).max(0.0),
-                            h: 36.0 * s,
+                            h: rect.h,
                         },
                         24.0 * s,
                         color,
                         &mut budget,
                     )?;
                 } else if !card.subtitle.is_empty()
-                    && matches!(card.style, CardStyle::SettingTile | CardStyle::GlassButton)
+                    && matches!(
+                        card.style,
+                        CardStyle::SettingTile | CardStyle::GlassButton | CardStyle::FilterAction
+                    )
                 {
-                    self.text(
+                    self.centered_text(
                         fonts,
                         &card.title,
                         Rect {
-                            h: 40.0 * s,
-                            ..rect.inset(14.0 * s)
+                            x: rect.x + 14.0 * s,
+                            y: rect.y + 8.0 * s,
+                            w: rect.w - 28.0 * s,
+                            h: 34.0 * s,
                         },
                         22.0 * s,
                         color,
                         &mut budget,
                     )?;
-                    self.text(
+                    self.centered_text(
                         fonts,
                         &card.subtitle,
                         Rect {
                             x: rect.x + 14.0 * s,
-                            y: rect.y + 48.0 * s,
+                            y: rect.y + 46.0 * s,
                             w: rect.w - 28.0 * s,
-                            h: 32.0 * s,
+                            h: (rect.h - 52.0 * s).max(24.0 * s),
                         },
                         18.0 * s,
                         material.secondary,
@@ -4050,7 +4140,7 @@ void main(){
                     transaction.0,
                     self.refs.control,
                     buffer.raw,
-                    fence.into_raw_fd(),
+                    fence.map_or(-1, |fence| fence.into_raw_fd()),
                 );
             }
             let previous = self.current.replace(buffer.clone());

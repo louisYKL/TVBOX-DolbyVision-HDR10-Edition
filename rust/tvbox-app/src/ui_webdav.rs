@@ -91,11 +91,21 @@ impl DavListing {
         self.entries.iter().all(|entry| {
             !entry.name.is_empty()
                 && entry.name.len() <= 8192
+                // Control characters and replacement glyphs can corrupt the
+                // card layout and are not valid display names for playback
+                // titles. Reject them before the listing reaches the UI.
+                && entry
+                    .name
+                    .chars()
+                    .all(|ch| !ch.is_control() && ch != '\u{FFFD}')
                 && entry.url.as_str().len() <= 8192
                 && entry
                     .content_type
                     .as_ref()
-                    .is_none_or(|value| value.len() <= 8192)
+                    .is_none_or(|value| {
+                        value.len() <= 8192
+                            && value.chars().all(|ch| !ch.is_control() && ch != '\u{FFFD}')
+                    })
                 && validate_mount_target(&root, &entry.url).is_ok()
                 && (self.mode != DavMode::SubtitlePicker
                     || (!entry.directory && is_subtitle(&entry.name)))
@@ -273,7 +283,9 @@ impl DavState {
         {
             return false;
         }
-        let pending = self.pending.take().unwrap();
+        let Some(pending) = self.pending.take() else {
+            return false;
+        };
         match pending.navigation {
             Navigation::Root => {
                 self.parents.clear();

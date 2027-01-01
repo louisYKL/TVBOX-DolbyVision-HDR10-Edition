@@ -61,17 +61,43 @@ pub fn video_icon() -> &'static DecodedPoster {
             .bytes()
             .filter(|byte| !byte.is_ascii_whitespace());
         let mut rgba = Vec::with_capacity((SIDE * SIDE * 4) as usize);
-        let hex = |byte: u8| (byte as char).to_digit(16).expect("embedded icon hex") as u8;
+        let hex = |byte: u8| (byte as char).to_digit(16).map(|value| value as u8);
+        let mut valid = true;
         while let Some(first) = bytes.next() {
-            let count = hex(first) * 16 + hex(bytes.next().expect("embedded icon count"));
-            let alpha = hex(bytes.next().expect("embedded icon alpha")) * 16
-                + hex(bytes.next().expect("embedded icon alpha"));
-            assert!(count > 0 && rgba.len() + usize::from(count) * 4 <= (SIDE * SIDE * 4) as usize);
+            let Some(second) = bytes.next() else {
+                valid = false;
+                break;
+            };
+            let Some(alpha_high) = bytes.next() else {
+                valid = false;
+                break;
+            };
+            let Some(alpha_low) = bytes.next() else {
+                valid = false;
+                break;
+            };
+            let (Some(high), Some(low), Some(alpha_high), Some(alpha_low)) =
+                (hex(first), hex(second), hex(alpha_high), hex(alpha_low))
+            else {
+                valid = false;
+                break;
+            };
+            let count = high * 16 + low;
+            let alpha = alpha_high * 16 + alpha_low;
+            if count == 0
+                || rgba.len().saturating_add(usize::from(count) * 4) > (SIDE * SIDE * 4) as usize
+            {
+                valid = false;
+                break;
+            }
             for _ in 0..count {
                 rgba.extend_from_slice(&[alpha, alpha, alpha, alpha]);
             }
         }
-        assert_eq!(rgba.len(), (SIDE * SIDE * 4) as usize);
+        if !valid || rgba.len() != (SIDE * SIDE * 4) as usize {
+            rgba.clear();
+            rgba.resize((SIDE * SIDE * 4) as usize, 0);
+        }
         DecodedPoster {
             width: SIDE,
             height: SIDE,

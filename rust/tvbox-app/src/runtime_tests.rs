@@ -265,6 +265,192 @@ fn navigation_subscription_page_follows_clipboard_config_url() {
 }
 
 #[test]
+fn navigation_subscription_page_follows_inline_config_url_literals() {
+    let url = "https://example.test/navigation";
+    let html = br#"<script>const sources=['https://cdn.example.test/aiwex.json','https://static.example.test/app.js'];</script>"#;
+    assert_eq!(
+        navigation_candidates(html, url),
+        vec!["https://cdn.example.test/aiwex.json"]
+    );
+}
+
+#[test]
+fn accepted_subscription_loads_the_selected_home_before_returning() {
+    let server = LocalServer::bind("127.0.0.1:0", 1, 4, |request: &LocalRequest| {
+        if request.path == "/config.json" {
+            LocalResponse::ok_json(
+                r#"{"sites":[{"key":"fixture-source","name":"饭太硬","type":1,"api":"./api"}]}"#
+                    .as_bytes()
+                    .to_vec(),
+            )
+        } else {
+            LocalResponse::ok_json(
+                r#"{"class":[{"type_id":"1","type_name":"电影"}],"list":[{"vod_id":"v1","vod_name":"推荐影片"}]}"#
+                    .as_bytes()
+                    .to_vec(),
+            )
+        }
+    })
+    .unwrap();
+    let directory = TestDirectory::new();
+    let mut backend = directory.backend();
+    backend.user.set_setting("home_rec", json!(1)).unwrap();
+    let url = format!("http://{}/config.json", server.local_addr());
+    let event = backend
+        .run(
+            103,
+            Command::Subscription { url },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    let (generation, data, message) = match event {
+        Event::Home {
+            generation,
+            data,
+            message,
+        } => (generation, data, message),
+        Event::Items { message, .. } => panic!("home fallback: {message}"),
+        _ => panic!("accepted subscription should return the loaded home"),
+    };
+    assert_eq!(generation, 103);
+    assert_eq!(data.name, "饭太硬");
+    assert_eq!(data.categories.len(), 1);
+    assert_eq!(data.recommendations.len(), 1);
+    assert!(message.contains("订阅已更新"));
+}
+
+#[test]
+fn subscription_skips_a_failed_first_source_and_loads_the_next_home() {
+    let server = LocalServer::bind("127.0.0.1:0", 1, 4, |request: &LocalRequest| {
+        if request.path == "/config.json" {
+            return LocalResponse::ok_json(
+                r#"{"sites":[
+                    {"key":"offline-source","name":"失效源","type":1,"api":"./offline"},
+                    {"key":"working-source","name":"可用源","type":1,"api":"./working"}
+                ]}"#
+                    .as_bytes()
+                    .to_vec(),
+            );
+        }
+        if request.path.starts_with("/offline") {
+            return LocalResponse {
+                status: 503,
+                reason: "Service Unavailable",
+                headers: Vec::new(),
+                body: b"offline".to_vec(),
+            };
+        }
+        LocalResponse::ok_json(
+            r#"{"class":[{"type_id":"1","type_name":"电影"}],"list":[{"vod_id":"v1","vod_name":"可用推荐"}]}"#
+                .as_bytes()
+                .to_vec(),
+        )
+    })
+    .unwrap();
+    let directory = TestDirectory::new();
+    let mut backend = directory.backend();
+    backend.user.set_setting("home_rec", json!(1)).unwrap();
+    let url = format!("http://{}/config.json", server.local_addr());
+    let event = backend
+        .run(
+            104,
+            Command::Subscription { url },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    let Event::Home {
+        generation, data, ..
+    } = event
+    else {
+        panic!("a later usable source should open the home page");
+    };
+    assert_eq!(generation, 104);
+    assert_eq!(data.source, "working-source");
+    assert_eq!(data.name, "可用源");
+    assert_eq!(data.recommendations.len(), 1);
+}
+
+#[test]
+fn persisted_douban_home_cache_is_reused_before_network() {
+    let directory = TestDirectory::new();
+    let mut backend = directory.backend();
+    let day = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 86_400;
+    backend
+        .user
+        .set_settings(vec![
+            ("home_hot_day".into(), json!(day)),
+            (
+                "home_hot".into(),
+                json!({
+                    "data": [{"title": "缓存热播", "rate": "9.1", "cover": "https://img.test/cache.jpg"}]
+                }),
+            ),
+        ])
+        .unwrap();
+    let items = backend
+        .remote_home_recommendations(&CancellationToken::new())
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].card.title, "缓存热播");
+}
+
+#[test]
+fn first_search_source_toggle_normalizes_legacy_empty_array_setting() {
+    let server = LocalServer::bind("127.0.0.1:0", 1, 4, |request: &LocalRequest| {
+        if request.path == "/config.json" {
+            LocalResponse::ok_json(
+                r#"{"sites":[{"key":"fixture-source","name":"饭太硬","type":1,"api":"./api"}]}"#
+                    .as_bytes()
+                    .to_vec(),
+            )
+        } else {
+            LocalResponse::ok_json(
+                r#"{"class":[{"type_id":"1","type_name":"电影"}],"list":[]}"#
+                    .as_bytes()
+                    .to_vec(),
+            )
+        }
+    })
+    .unwrap();
+    let directory = TestDirectory::new();
+    let mut backend = directory.backend();
+    let url = format!("http://{}/config.json", server.local_addr());
+    backend
+        .run(
+            104,
+            Command::Subscription { url },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        backend.user.setting("search_sources").unwrap(),
+        Some(json!([]))
+    );
+    let event = backend
+        .run(
+            105,
+            Command::ToggleSearchSource("fixture-source".into()),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(matches!(
+        event,
+        Event::Items {
+            page: Page::SearchSources,
+            ..
+        }
+    ));
+    assert_eq!(
+        backend.user.setting("search_sources").unwrap(),
+        Some(json!({"fixture-source": false}))
+    );
+}
+
+#[test]
 fn startup_fetches_builtin_subscription_when_runtime_state_is_empty() {
     let server = LocalServer::bind("127.0.0.1:0", 1, 4, |_request: &LocalRequest| {
         LocalResponse::ok_json(
@@ -297,6 +483,20 @@ fn startup_fetches_builtin_subscription_when_runtime_state_is_empty() {
         backend.configuration.read().unwrap().unwrap()["url"],
         format!("http://{}/config.json", server.local_addr())
     );
+}
+
+#[test]
+fn malformed_cached_subscription_does_not_block_backend_startup() {
+    let directory = TestDirectory::new();
+    {
+        let backend = directory.backend();
+        backend
+            .configuration
+            .write(&json!({"url":"https://example.test/config.json"}))
+            .unwrap();
+    }
+    let reopened = directory.backend();
+    assert!(reopened.subscription.is_none());
 }
 
 #[test]
@@ -389,9 +589,19 @@ fn configuration_pair_applies_both_fields_in_one_generation() {
             &CancellationToken::new(),
         )
         .unwrap();
-    assert!(
-        matches!(event, Event::Items { generation:72, page:Page::Sources, ref message, .. } if message.contains("直播地址已保存"))
-    );
+    assert!(match event {
+        Event::Home {
+            generation: 72,
+            ref message,
+            ..
+        }
+        | Event::Items {
+            generation: 72,
+            ref message,
+            ..
+        } => message.contains("直播地址已保存") || message.contains("订阅已更新"),
+        _ => false,
+    });
     assert!(backend
         .subscription
         .as_ref()

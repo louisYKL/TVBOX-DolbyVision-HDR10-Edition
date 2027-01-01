@@ -30,8 +30,10 @@ impl UiRect {
     }
 }
 /// Framework window/layout pixels, never the decoder's output-buffer size.
-/// The original design is fitted uniformly inside the available content area;
-/// wide/tall windows do not stretch fonts, icons or poster aspect ratios.
+/// The original design coordinates are mapped into the content area with one
+/// uniform scale. This preserves the 1280 x 720 proportions from the parity
+/// reference on wide, narrow, and cutout displays. Any spare pixels become
+/// symmetric letterboxing inside the safe content rectangle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UiViewport {
     pub width: u32,
@@ -72,13 +74,17 @@ impl UiViewport {
         self
     }
     pub fn scale(self) -> f32 {
-        (self.content.w / 1280.0).min(self.content.h / 720.0)
+        let scale_x = self.content.w / 1280.0;
+        let scale_y = self.content.h / 720.0;
+        scale_x.min(scale_y).max(0.0)
     }
     pub fn design_rect(self, x: f32, y: f32, w: f32, h: f32) -> UiRect {
         let scale = self.scale();
+        let origin_x = self.content.x + (self.content.w - 1280.0 * scale).max(0.0) * 0.5;
+        let origin_y = self.content.y + (self.content.h - 720.0 * scale).max(0.0) * 0.5;
         UiRect {
-            x: self.content.x + (self.content.w - 1280.0 * scale) * 0.5 + x * scale,
-            y: self.content.y + (self.content.h - 720.0 * scale) * 0.5 + y * scale,
+            x: origin_x + x * scale,
+            y: origin_y + y * scale,
             w: w * scale,
             h: h * scale,
         }
@@ -103,7 +109,12 @@ impl UiViewport {
         }
     }
     pub fn point_to(self, width: u32, height: u32, x: f32, y: f32) -> Option<(f32, f32)> {
-        if self.width == 0 || self.height == 0 || !self.content.contains(x, y) {
+        if self.width == 0
+            || self.height == 0
+            || width == 0
+            || height == 0
+            || !self.content.contains(x, y)
+        {
             return None;
         }
         Some((
@@ -153,9 +164,16 @@ impl UiLayout {
             let n = *number;
             *number += 1;
             let rect = match &scene.kind {
-                SceneKind::Home { .. } => match card.style {
+                SceneKind::Home {
+                    recommendation_grid,
+                    ..
+                } => match card.style {
                     CardStyle::HeaderAction => UiRect {
-                        x: 76.0,
+                        // The text renderer keeps an 8px inset for ordinary
+                        // labels. Start the non-focusable tvName card at 68px
+                        // so the visible glyph begins at the XML padding edge
+                        // x=76px inside the top bar.
+                        x: 68.0,
                         y: 20.0,
                         w: 600.0,
                         h: 70.0,
@@ -171,24 +189,47 @@ impl UiLayout {
                         tab_x += w + 26.0;
                         r
                     }
+                    CardStyle::FilterAction => {
+                        let w = (label_width(&card.title, 20.0) + 64.0).clamp(132.0, 300.0);
+                        let r = UiRect {
+                            // Filter choices continue the same horizontal
+                            // category rail. This keeps them out of the
+                            // poster waterfall while retaining touch/DPAD
+                            // activation for the selected filter request.
+                            x: tab_x,
+                            y: 104.0,
+                            w,
+                            h: 64.0,
+                        };
+                        tab_x += w + 26.0;
+                        r
+                    }
                     CardStyle::HomeAction => UiRect {
                         x: 34.0 + n as f32 * (1280.0 - 56.0) / 7.0,
                         y: 184.0,
                         w: (1280.0 - 56.0) / 7.0 - 12.0,
                         h: 90.0,
                     },
-                    _ => UiRect {
-                        x: 52.0 + (n % 5) as f32 * 240.4,
-                        y: (if quick_count > 0 { 296.0 } else { 190.0 }) + (n / 5) as f32 * 326.0,
-                        w: 214.4,
-                        h: 300.0,
-                    },
+                    _ => {
+                        let column = if *recommendation_grid { n % 5 } else { n };
+                        let row = if *recommendation_grid { n / 5 } else { 0 };
+                        UiRect {
+                            x: 52.0 + column as f32 * 240.4,
+                            y: (if quick_count > 0 { 296.0 } else { 190.0 }) + row as f32 * 302.0,
+                            w: 214.0,
+                            h: 280.0,
+                        }
+                    }
                 },
                 SceneKind::Detail(header) => match card.style {
                     CardStyle::DetailAction => UiRect {
-                        x: 624.0 + n as f32 * 139.0,
+                        // Original detailActionsRow starts after the 520px
+                        // poster plus its 24px end margin. Four equal weight
+                        // buttons fill the remaining 616px metadata column
+                        // with three 10px gaps.
+                        x: 604.0 + n as f32 * 146.5,
                         y: 308.0,
-                        w: 129.0,
+                        w: 146.5,
                         h: 52.0,
                     },
                     CardStyle::Tab => {
@@ -242,9 +283,12 @@ impl UiLayout {
                         h: 50.0,
                     },
                     CardStyle::SearchAction => UiRect {
-                        x: 60.0 + n as f32 * 191.0,
+                        // Keep all three actions inside the left search pane.
+                        // The previous 181px cards placed the third action
+                        // across the hot-word pane on 16:9 and wider screens.
+                        x: 60.0 + n as f32 * 121.0,
                         y: 146.0,
-                        w: 181.0,
+                        w: 115.0,
                         h: 50.0,
                     },
                     CardStyle::KeyCap if n < 2 => UiRect {
@@ -274,15 +318,18 @@ impl UiLayout {
                 },
                 SceneKind::Settings { .. } => match card.style {
                     CardStyle::SettingCategory => UiRect {
+                        // activity_setting.xml places the menu inside the
+                        // 24px panel inset, with the adapter's 4px top margin
+                        // and 64px item height.
                         x: 60.0,
-                        y: 190.0 + n as f32 * 72.0,
+                        y: 157.0 + n as f32 * 88.0,
                         w: 222.0,
-                        h: 60.0,
+                        h: 64.0,
                     },
                     _ => UiRect {
-                        x: 350.0 + (n % 2) as f32 * 438.0,
+                        x: 326.0 + (n % 2) as f32 * 454.0,
                         y: 166.0 + (n / 2) as f32 * 106.0,
-                        w: 418.0,
+                        w: 430.0,
                         h: 90.0,
                     },
                 },
@@ -294,15 +341,25 @@ impl UiLayout {
                         CardStyle::LiveGroup => UiRect {
                             x: 48.0,
                             y: 172.0 + n as f32 * 50.0,
-                            w: 180.0,
-                            h: 44.0,
+                            w: 220.0,
+                            h: 50.0,
                         },
-                        _ => UiRect {
-                            x: 246.0,
-                            y: 172.0 + n as f32 * 50.0,
-                            w: 286.0,
-                            h: 44.0,
-                        },
+                        _ => {
+                            // Channels and the live settings controls use
+                            // different card styles but share one right hand
+                            // rail. Count that rail globally so appending a
+                            // setting cannot overlap the first channel row.
+                            let row = scene.items[..index]
+                                .iter()
+                                .filter(|entry| entry.style != CardStyle::LiveGroup)
+                                .count();
+                            UiRect {
+                                x: 278.0,
+                                y: 172.0 + row as f32 * 50.0,
+                                w: 340.0,
+                                h: 50.0,
+                            }
+                        }
                     }
                 }
                 SceneKind::Player(_) => UiRect {
@@ -654,11 +711,12 @@ mod tests {
     fn legacy_home_uses_seven_actions_and_1280_design_units() {
         let mut scene = UiScene::notice(1, "影视仓", "");
         scene.kind = SceneKind::Home {
-            tabs: vec!["我的".into()],
+            tabs: vec!["主页".into()],
             active_tab: 0,
             source_name: String::new(),
             clock_text: String::new(),
             quick_count: 7,
+            recommendation_grid: false,
         };
         scene.items = Arc::from(
             (0..7)
@@ -719,7 +777,8 @@ mod tests {
                 );
             }
             let square = viewport.design_rect(100.0, 100.0, 40.0, 40.0);
-            assert_eq!(square.w, square.h); // icons are not stretched to the screen ratio
+            assert!((square.w - square.h).abs() < 0.01);
+            assert!((square.w - 40.0 * viewport.scale()).abs() < 0.01);
         }
     }
     #[test]
@@ -776,6 +835,32 @@ mod tests {
         assert_eq!(layout.rect(8).unwrap().y, layout.rect(2).unwrap().y + 50.0);
         assert_eq!(layout.directional(2, 20), Some(8));
         assert_eq!(layout.hit_test(f32::NAN, 0.0), None);
+    }
+
+    #[test]
+    fn search_actions_stay_inside_the_left_panel() {
+        let mut scene = UiScene::notice(1, "搜索", "");
+        scene.kind = SceneKind::Search {
+            keyword: String::new(),
+            source_filter: String::new(),
+            result_start: 0,
+        };
+        scene.items = Arc::from(
+            ["搜索", "清空", "刷新"]
+                .into_iter()
+                .map(|title| UiCard::glass(title, "").styled(CardStyle::SearchAction))
+                .collect::<Vec<_>>(),
+        );
+        let layout = UiLayout::new(1280, 720, &scene);
+        let panel_right = 456.0;
+        for index in 0..3 {
+            let rect = layout.rect(index).unwrap();
+            assert!(rect.x + rect.w <= panel_right);
+            if index > 0 {
+                let previous = layout.rect(index - 1).unwrap();
+                assert!(previous.x + previous.w <= rect.x);
+            }
+        }
     }
 
     #[test]

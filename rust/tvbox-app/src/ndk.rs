@@ -3,6 +3,21 @@
 
 use std::ffi::{c_char, c_int, c_void};
 
+#[cfg(target_os = "android")]
+pub(crate) fn android_log(message: &str) {
+    use std::ffi::CString;
+    let Ok(message) = CString::new(message) else {
+        return;
+    };
+    // Keep the tag short because several Android TV builds truncate long tags.
+    unsafe {
+        __android_log_write(4, b"TVBoxRust\0".as_ptr().cast(), message.as_ptr());
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn android_log(_: &str) {}
+
 #[repr(C)]
 pub(crate) struct NativeActivity {
     pub callbacks: *mut NativeActivityCallbacks,
@@ -108,6 +123,12 @@ extern "C" {
     pub(crate) fn AAsset_getLength64(asset: *mut c_void) -> i64;
     pub(crate) fn AAsset_read(asset: *mut c_void, buf: *mut c_void, count: usize) -> c_int;
     pub(crate) fn AAsset_close(asset: *mut c_void);
+}
+
+#[cfg(target_os = "android")]
+#[link(name = "log")]
+extern "C" {
+    fn __android_log_write(priority: c_int, tag: *const c_char, text: *const c_char) -> c_int;
 }
 
 #[cfg(target_os = "android")]

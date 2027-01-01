@@ -234,7 +234,11 @@ impl ManagementBridge {
         if probe.is_none() {
             return false;
         }
-        let _ = fs::remove_file(probe.expect("permission probe"));
+        if let Some(probe) = probe {
+            let _ = fs::remove_file(probe);
+        } else {
+            return false;
+        }
         self.0
             .state
             .lock()

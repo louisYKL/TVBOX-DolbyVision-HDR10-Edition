@@ -49,7 +49,13 @@ impl FocusMotion {
                 started: now,
             });
         }
-        let elapsed = now.saturating_duration_since(self.key.as_ref().unwrap().started);
+        let Some(key) = self.key.as_ref() else {
+            return FocusFrame {
+                progress: 1.0,
+                needs_frame: false,
+            };
+        };
+        let elapsed = now.saturating_duration_since(key.started);
         let phase = (elapsed.as_secs_f32() / FOCUS_DURATION.as_secs_f32()).clamp(0.0, 1.0);
         let inverse = 1.0 - phase;
         FocusFrame {
@@ -64,19 +70,38 @@ pub const RELEASE_DURATION: Duration = Duration::from_millis(180);
 
 pub const PAGE_DURATION: Duration = Duration::from_millis(260);
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PageFrame { pub progress: f32, pub needs_frame: bool }
-struct PageKey { generation: u64, started: Instant }
+pub struct PageFrame {
+    pub progress: f32,
+    pub needs_frame: bool,
+}
+struct PageKey {
+    generation: u64,
+    started: Instant,
+}
 #[derive(Default)]
-pub struct PageMotion { key: Option<PageKey> }
+pub struct PageMotion {
+    key: Option<PageKey>,
+}
 impl PageMotion {
     pub fn sample(&mut self, scene: &UiScene, now: Instant) -> PageFrame {
-        if self.key.as_ref().is_none_or(|key| key.generation != scene.generation) {
-            self.key = Some(PageKey { generation: scene.generation, started: now });
+        if self
+            .key
+            .as_ref()
+            .is_none_or(|key| key.generation != scene.generation)
+        {
+            self.key = Some(PageKey {
+                generation: scene.generation,
+                started: now,
+            });
         }
         let key = self.key.as_ref().expect("page key initialized");
         let phase = (now.saturating_duration_since(key.started).as_secs_f32()
-            / PAGE_DURATION.as_secs_f32()).clamp(0.0, 1.0);
-        PageFrame { progress: 1.0 - (1.0 - phase).powi(3), needs_frame: phase < 1.0 }
+            / PAGE_DURATION.as_secs_f32())
+        .clamp(0.0, 1.0);
+        PageFrame {
+            progress: 1.0 - (1.0 - phase).powi(3),
+            needs_frame: phase < 1.0,
+        }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]

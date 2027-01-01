@@ -75,7 +75,7 @@ impl fmt::Display for PgsError {
                 Self::NoFrames => "PGS contains no bitmap frames",
                 Self::InvalidFrame => "invalid PGS frame index",
                 Self::StaleGeneration => "PGS generation is stale",
-                Self::UnsupportedSegment(_) => unreachable!(),
+                Self::UnsupportedSegment(_) => "unsupported PGS segment",
             }),
         }
     }

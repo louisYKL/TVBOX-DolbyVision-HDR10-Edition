@@ -226,8 +226,12 @@ impl ShellState {
         if bytes.len() != 16 || &bytes[..4] != b"TVRS" || bytes[4..8] != 1u32.to_le_bytes() {
             return false;
         }
-        let page = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        let index = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let Some(page) = bytes[8..12].try_into().ok().map(u32::from_le_bytes) else {
+            return false;
+        };
+        let Some(index) = bytes[12..16].try_into().ok().map(u32::from_le_bytes) else {
+            return false;
+        };
         if self.lifecycle == TVBOX_SHELL_LIFECYCLE_DESTROYED
             || page > TVBOX_SHELL_PAGE_ERROR
             || index >= focus_count(page)
